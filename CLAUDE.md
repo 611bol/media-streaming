@@ -118,7 +118,18 @@ fine for proving the ingest path is up, and misleading for anything else: an OBS
 not exercise the audio-only stream shape, the per-Listener bandwidth budget, or the
 codec set that production actually uses. For those, use the ffmpeg test tone above.
 
-⚠️ **iOS Listeners cannot rely on a browser page.** WebKit pauses tab media when the
-screen locks, and this is not fixed by a PWA, by HTTPS, or by any player library. A
-congregation member pocketing their phone mid-sermon loses audio. See the Q4 analysis in
-`docs/research/transports.md`; the resolution is likely the existing native mobile app.
+⚠️ **The stream is Opus, and Apple's HLS does not support Opus.** This is unverified on a
+real device and is the single highest-risk open item in the project — if it holds, iOS
+Listeners hear *nothing at all*, foreground or background. Apple's own Media Engineer:
+"Opus audio is only supported beginning in iOS 17, and only in MP4 files... Opus is not
+listed as a supported codec in either the Guidelines or the Tech Specs." MediaMTX will
+happily mux Opus into LL-HLS and warns about none of this. WHIP ingest can only deliver
+Opus or G.711, so there is no publish-side fix — closing this means transcoding to AAC.
+**Test this on a real iPhone before writing any client code**; see
+`docs/issues/ios-opus-playback.md`.
+
+**Background audio on iOS is a solved problem, and does not need a native app.** HTML5
+`<audio>`/`<video>` media elements keep playing when Safari is backgrounded or the screen
+locks, with Now Playing controls. What iOS suspends is the *Web Audio API* and *WebRTC* —
+different mechanisms. So the Listen Page should attach a real `<audio>` element and let
+Safari play HLS natively, rather than driving playback through a library on iOS.
