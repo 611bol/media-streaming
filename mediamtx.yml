@@ -69,6 +69,25 @@ hlsSegmentDuration: 4s     # default 1s
 hlsAllowOrigins: ['*']
 
 ###############################################
+# Publisher behaviour.
+#
+# Upstream default is `true`: a second publisher to a path DISCONNECTS
+# the first and takes over. On a Sunday that means an Interpreter can be
+# cut off mid-sentence, silently, by someone selecting the wrong Channel
+# in a dropdown. We refuse the second publisher instead.
+#
+# The cost is a recovery window: an Interpreter whose browser crashed
+# cannot retake their own Channel until the stale WebRTC session times
+# out on ICE disconnect (~30s). That is a much better failure than
+# cutting a live translation.
+#
+# Kicking a publisher deliberately is NOT a feature. If it is ever
+# wanted it needs its own ADR — see docs/issues/.
+
+pathDefaults:
+  overridePublisher: false
+
+###############################################
 # Channels.
 #
 # One entry per language. A path that is not listed here cannot be

@@ -101,10 +101,26 @@ one-line placeholders and there is no JavaScript in the project. Still to build:
   conference calls and will pump and duck a sermon), then `RTCPeerConnection` → POST the
   offer to `/<channel>/whip`, keeping the returned session URL to `DELETE` on stop.
   The Channel is chosen from a dropdown and persisted client-side, so a machine comes back
-  up on the Channel it was last used for. **Guard the change, not the initial pick:**
-  `overridePublisher` defaults to `true`, so switching to a Channel that is already Live
-  silently kicks that Interpreter off air. Changing the selection while Live — or
-  selecting a Channel that is already Live — needs a confirmation step.
+  up on the Channel it was last used for.
+
+  **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
+  `mediamtx.yml`, so MediaMTX refuses a second publisher outright — there is no way to
+  kick a Live Interpreter from the UI, deliberately or by accident. The page must match
+  that: when the selected Channel is already Live, **disable the go-live button** and show
+  *"Someone is already broadcasting on this channel. If you wish to broadcast, you have to
+  request them to end their session first."*
+
+  To know that before the interpreter clicks, poll `/hls/<channel>/index.m3u8` on this
+  same `:8443` origin — 200 means occupied, 404 means free. That route is mirrored into
+  the broadcast site in the `Caddyfile` for exactly this, and it needs no control-API
+  exposure, so ADR 0004 is untouched. Treat it as **advisory**: the playlist appears
+  slightly after a publisher starts and lingers briefly after one drops, so a stale answer
+  is possible. The real enforcement is `overridePublisher: false`; the poll only drives
+  the UI.
+
+  Deliberate kicking, and any management panel that would toggle Channels or end someone
+  else's session, is explicitly **not** a feature. It gets its own ADR if it is ever
+  wanted.
 - **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>/index.m3u8`,
   and distinguish the **two** failure states that are actually distinguishable: "not
   broadcasting" (the Interpreter has not started, or has dropped — these are the same 404

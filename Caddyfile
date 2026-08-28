@@ -27,6 +27,18 @@ https://:8443 {
 		reverse_proxy mediamtx:8889
 	}
 
+	# Liveness hint for the Broadcast Page. It asks for a Channel's HLS
+	# playlist: 200 means someone is already publishing, 404 means the
+	# Channel is free. This needs NO control-API exposure — it reads the
+	# same public playlist any Listener can read, so ADR 0004 is intact.
+	# The route is mirrored here because this page is HTTPS and the
+	# mixed-content rule forbids it fetching the plain-http :8080 origin.
+	handle_path /hls/* {
+		reverse_proxy mediamtx:8888 {
+			header_down Location "^/(.*)$" "/hls/$1"
+		}
+	}
+
 	handle {
 		root * /srv/broadcast
 		file_server
