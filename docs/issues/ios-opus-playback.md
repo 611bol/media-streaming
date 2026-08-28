@@ -29,6 +29,18 @@ It also weakens a load-bearing line in ADR 0003, which justifies LL-HLS partly o
 The congregation will include iPhones. WHEP has open Safari bugs; HLS is native there."*
 HLS is native there **for AAC**.
 
+## This does not reopen the transport choice
+
+**LL-HLS stays.** Transport and codec are orthogonal: LL-HLS is how audio is delivered,
+Opus-vs-AAC is what rides inside it. Every option below keeps LL-HLS — the transcode
+sidecar publishes AAC *over LL-HLS*, and even the native-app option plays LL-HLS with its
+own decoder. Nothing here brings WHEP or MoQ back; the other three justifications in
+ADR 0003 (roaming survival, no per-Listener server state, spec finality) are all
+codec-independent and unaffected.
+
+What is in question is one supporting bullet in ADR 0003 — "iOS... HLS is native there" —
+which is true for AAC and not for Opus.
+
 ## Step 1 — verify before building anything
 
 Ten minutes, no code. Do not build a transcode pipeline on the strength of a forum post.
