@@ -24,13 +24,25 @@ and should not be changed.
 ADR 0004 says this is "worth a line in whatever runbook exists." No runbook exists. This
 issue is it.
 
-## Needed input
+## Status
 
-- [ ] **Which languages are being added?** Each needs an `id` (lowercase ASCII, used in
-      URLs and as the MediaMTX path name), a `label` in its own script, and a `labelEn`.
-- [ ] **Does each new Channel get its own Interpreter machine?** Concurrent Live Channels
-      drive both the number of publish stations and total AP bandwidth (~53 kbps per
-      Listener per Channel).
+**Done — the three pending languages are landed.** Tagalog (Filipino), Indonesian and
+Japanese were added to both files and the config was validated against MediaMTX v1.20.1
+(six paths accepted; HLS, WebRTC and API listeners all start). The Channel set is now:
+
+`mandarin`, `cantonese`, `english`, `tagalog`, `indonesian`, `japanese`.
+
+**None of the six is guaranteed Live in a given service (崇拜).** Whether a Channel has
+audio depends on which Interpreters are present that week. A Channel with no Interpreter
+is not a fault — see the `Live` entry in `CONTEXT.md`.
+
+## Still open
+
+- [ ] **Does each Channel get its own Interpreter machine?** CLAUDE.md still says "the
+      three Interpreter machines", written when there were three Channels. There are now
+      six. This number is not cosmetic: it sets how many hosts the firewall rule for
+      `:8443` and `:8189/udp` must admit, and how many concurrent publishers the AP has
+      to carry.
 
 ## Procedure to add a Channel
 

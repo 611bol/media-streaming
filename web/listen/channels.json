@@ -1,7 +1,10 @@
 {
   "channels": [
-    { "id": "mandarin",  "label": "普通话",   "labelEn": "Mandarin" },
-    { "id": "cantonese", "label": "廣東話", "labelEn": "Cantonese" },
-    { "id": "english",   "label": "English",  "labelEn": "English" }
+    { "id": "mandarin",   "label": "普通话",           "labelEn": "Mandarin" },
+    { "id": "cantonese",  "label": "廣東話",           "labelEn": "Cantonese" },
+    { "id": "english",    "label": "English",          "labelEn": "English" },
+    { "id": "tagalog",    "label": "Tagalog",          "labelEn": "Tagalog (Filipino)" },
+    { "id": "indonesian", "label": "Bahasa Indonesia", "labelEn": "Indonesian" },
+    { "id": "japanese",   "label": "日本語",            "labelEn": "Japanese" }
   ]
 }

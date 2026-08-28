@@ -87,6 +87,12 @@ paths:
     record: false
   english:
     record: false
+  tagalog:
+    record: false
+  indonesian:
+    record: false
+  japanese:
+    record: false
 
   # Recording (Q18): flip `record: true` on a path above, or patch it at
   # runtime via POST /v3/config/paths/patch/{name} with no restart.

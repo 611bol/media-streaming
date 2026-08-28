@@ -99,11 +99,18 @@ one-line placeholders and there is no JavaScript in the project. Still to build:
   `noiseSuppression` and `autoGainControl` all set to `false` (they are tuned for
   conference calls and will pump and duck a sermon), then `RTCPeerConnection` → POST the
   offer to `/<channel>/whip`, keeping the returned session URL to `DELETE` on stop.
+  The Channel is chosen from a dropdown and persisted client-side, so a machine comes back
+  up on the Channel it was last used for. **Guard the change, not the initial pick:**
+  `overridePublisher` defaults to `true`, so switching to a Channel that is already Live
+  silently kicks that Interpreter off air. Changing the selection while Live — or
+  selecting a Channel that is already Live — needs a confirmation step.
 - **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>/index.m3u8`,
   and distinguish the **two** failure states that are actually distinguishable: "not
   broadcasting" (the Interpreter has not started, or has dropped — these are the same 404
   and cannot be told apart, see ADR 0004) and "this phone is offline". Show a retry
-  countdown and a manual retry button.
+  countdown and a manual retry button. Back off 2s → 4s → 8s → 15s and hold at 15s;
+  never stop retrying while the page is open. A manual retry **resets the backoff to 2s**,
+  because a tap means someone is watching and expects the next attempt to be prompt.
 
 **OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
 no audio-only output mode, so its WHIP output always carries a video track. That makes it
