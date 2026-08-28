@@ -1,0 +1,56 @@
+# LAN Translation Broadcast
+
+A pair of browser UIs wrapping a MediaMTX server, used inside a single church building.
+An interpreter speaks a live translation into one page; congregation members on the same
+LAN hear it in another. Nothing leaves the building and nothing is remembered between
+services.
+
+## Language
+
+### The audio
+
+**Floor**:
+The original, untranslated speech in the room — the preacher at the pulpit. The reference
+signal every Channel lags behind. This project never carries the Floor; it is what
+listeners hear acoustically with their own ears.
+_Avoid_: source audio, original, main feed
+
+**Channel**:
+One language's live audio stream, carrying an Interpreter's translation of the Floor.
+Exactly one Interpreter publishes to a Channel at a time; many Listeners subscribe.
+Roughly three exist concurrently.
+_Avoid_: stream, path, room, feed, station
+
+**Live**:
+The state of a Channel that currently has an Interpreter publishing to it. A Channel that
+is not Live still exists as a name in configuration — it simply has no audio.
+_Avoid_: online, active, broadcasting, up
+
+### The people
+
+**Interpreter**:
+The person speaking a translation into a Channel. Publishes from a dedicated machine at
+the sound desk, fed a line signal from the mixer.
+_Avoid_: broadcaster, publisher, speaker, host, translator
+
+**Listener**:
+A congregation member receiving a Channel on their own phone. Anonymous and never
+identified, counted, or recorded — the system learns nothing about who is listening.
+_Avoid_: viewer, subscriber, client, audience member, user
+
+### The two pages
+
+**Broadcast Page**:
+The UI an Interpreter uses to choose an audio input device and go Live on a Channel.
+Reachable only from the Interpreter's own machine.
+_Avoid_: publisher page, admin, studio, sender
+
+**Listen Page**:
+The UI a Listener opens to pick a Channel and hear it. Reachable by anything on the LAN.
+_Avoid_: player page, viewer, receiver, client page
+
+**Channel List**:
+The configuration naming which Channels exist and how each is labelled to Listeners. It
+is authored by hand, not discovered from the server, and it is the only thing that decides
+what a Listener can choose from.
+_Avoid_: catalog, registry, directory, manifest
