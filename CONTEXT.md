@@ -21,6 +21,19 @@ Live. Nothing in the system records or configures which language the Floor is; i
 known only to the people in the room.
 _Avoid_: source audio, original, main feed
 
+**On-Stage Translation**:
+A translation delivered aloud in the room rather than carried by a Channel — a second
+interpreter at the front, or the preacher switching languages. Like the Floor it reaches
+people acoustically. **It is outside this project's scope**: the system neither carries it
+nor knows it is happening, and nothing in configuration records which services have it.
+
+It earns a name only because it draws the boundary of who this is for. A language group
+that already has On-Stage Translation is not the target audience; **the target audience is
+the language groups that have none.** A language covered by On-Stage Translation needs no
+Live Channel that week, and a Channel sitting idle for that reason is not a fault.
+_Avoid_: live interpretation (ambiguous — an Interpreter works live too), stage feed,
+front translation
+
 **Channel**:
 One language's live audio stream, carrying an Interpreter's translation of the Floor.
 Exactly one Interpreter publishes to a Channel at a time; many Listeners subscribe.

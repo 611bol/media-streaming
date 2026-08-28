@@ -18,6 +18,7 @@ break the design.
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
 | `docs/research/` | Primary-source research behind the above, with citations and an explicit unverified section. |
+| `docs/research/codecs.md` | Opus vs AAC. Why ingest has no codec choice, and what to do if iOS can't play Opus. |
 
 ## Architecture
 
