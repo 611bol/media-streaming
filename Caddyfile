@@ -1,0 +1,59 @@
+{
+	# We supply our own certificate and use non-standard ports, so Caddy's
+	# automatic ACME/Let's Encrypt machinery must be off. It would fail
+	# anyway: this server has no public DNS name.
+	auto_https off
+	admin off
+}
+
+################################################################
+# BROADCAST PAGE  —  https, interpreter Macs only
+#
+# HTTPS is mandatory here and nowhere else: getUserMedia only exists in
+# a secure context. Cert is a local CA (mkcert), whose root is installed
+# once on each of the three interpreter Macs.
+################################################################
+https://:8443 {
+	tls /certs/broadcast.crt /certs/broadcast.key
+
+	# WHIP is matched at the ROOT, not under a prefix, on purpose.
+	# A WHIP POST returns a Location header pointing at the session
+	# resource (/<channel>/whip/<session-id>), which the browser then
+	# PATCHes and DELETEs. Under a stripped prefix that Location would
+	# point somewhere Caddy no longer routes, and teardown would 404.
+	# Matching at root means the session URL matches the same rule.
+	@whip path_regexp ^/[^/]+/whip(/.*)?$
+	handle @whip {
+		reverse_proxy mediamtx:8889
+	}
+
+	handle {
+		root * /srv/broadcast
+		file_server
+	}
+}
+
+################################################################
+# LISTEN PAGE  —  plain http, congregation phones
+#
+# No TLS by design. Listeners only receive; MSE and WebRTC playback
+# both work on an insecure origin (verified, Chrome 151). Requiring a
+# certificate here would mean installing trust on ~50 unmanaged phones.
+################################################################
+http://:8080 {
+	# MediaMTX's HLS server issues a "cookieCheck" 302 whose Location is
+	# root-relative and prefix-unaware (Location: /<channel>/index.m3u8
+	# ?cookieCheck=1). Followed as-is that lands in the static file server
+	# and 404s, so the prefix must be re-added on the way back out.
+	# Relative URLs *inside* the playlist are fine and need no rewriting.
+	handle_path /hls/* {
+		reverse_proxy mediamtx:8888 {
+			header_down Location "^/(.*)$" "/hls/$1"
+		}
+	}
+
+	handle {
+		root * /srv/listen
+		file_server
+	}
+}

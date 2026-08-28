@@ -1,0 +1,52 @@
+# Church LAN translation broadcast.
+#
+# Two containers on one private network:
+#   caddy    — serves both pages, terminates TLS, proxies to mediamtx
+#   mediamtx — the media server; reachable ONLY by caddy
+#
+# NOTE ON macOS: `network_mode: host` is not supported (MediaMTX's install
+# docs: the flag "is not compatible with Windows, macOS and Kubernetes").
+# Hence bridge networking, which is why webrtcIPsFromInterfaces: false and
+# webrtcAdditionalHosts are mandatory in mediamtx.yml.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    restart: unless-stopped
+    depends_on: [mediamtx]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web/broadcast:/srv/broadcast:ro
+      - ./web/listen:/srv/listen:ro
+      - ./certs:/certs:ro
+      - caddy_data:/data
+    ports:
+      - "8443:8443"   # Broadcast Page (HTTPS) — restrict to the interpreter
+                      # room subnet at the network layer, per Q7
+      - "8080:8080"   # Listen Page (HTTP) — the congregation
+
+  mediamtx:
+    image: bluenviron/mediamtx:1
+    container_name: mediamtx
+    restart: unless-stopped
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+      # Uncomment when recording is switched on (Q18):
+      # - ./recordings:/recordings
+    ports:
+      # 8888 (HLS), 8889 (WHIP) and 9997 (API) are deliberately NOT
+      # published. Caddy reaches them over the compose network by service
+      # name; nothing on the LAN can touch them at all. This is stronger
+      # than the earlier loopback-binding plan.
+      #
+      # Uncomment ONLY if you need the control API from the host, e.g. to
+      # toggle recording. Host-loopback only — never 0.0.0.0.
+      # - "127.0.0.1:9997:9997"
+
+      # The one exception: WebRTC media is UDP and cannot be proxied by
+      # Caddy, so the interpreter Macs must reach this port directly.
+      - "8189:8189/udp"
+
+volumes:
+  caddy_data:

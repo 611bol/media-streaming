@@ -1,0 +1,96 @@
+###############################################
+# MediaMTX — church LAN translation broadcast
+#
+# Only the keys that differ from upstream defaults are listed.
+# Full reference: https://mediamtx.org/docs/references/configuration-file
+###############################################
+
+logLevel: info
+
+###############################################
+# Protocols we do NOT use — turned off on purpose.
+# Every one of these is an open port and an attack surface we
+# have no use for. Defaults are all `true`, so this matters.
+
+rtsp: false        # default true
+rtmp: false        # default true
+srt: false         # default true
+moq: false         # default true — see docs/research/transports.md for why
+playback: false    # default false already; pinned so it stays off
+
+###############################################
+# Control API — MUST stay on loopback.
+# This API can kick sessions and patch config. Anything that can
+# reach it can boot the whole congregation off mid-service.
+
+# NOTE: these bind 0.0.0.0 INSIDE the container. That is not a hole —
+# isolation now comes from docker-compose simply not publishing these
+# ports to the host, so only Caddy (on the shared compose network) can
+# reach them. Binding 127.0.0.1 here would break that: container-loopback
+# is not reachable from another container.
+api: true
+apiAddress: :9997
+
+###############################################
+# WHIP ingest (interpreter Macs -> server)
+# Signalling is proxied by Caddy over HTTPS; MediaMTX itself
+# speaks plain HTTP on loopback. Media is DTLS-SRTP regardless.
+
+webrtc: true
+webrtcAddress: :8889
+webrtcEncryption: false
+
+# THE most important two lines in this file.
+# In Docker the container only sees its bridge IP (172.x.x.x), which is
+# useless to a LAN client — advertising it causes ICE to fail silently.
+# So: stop gathering interface IPs, and state the real LAN IP explicitly.
+# ---> CHANGE THIS to the server Mac's actual static LAN IP. <---
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [192.168.1.50]
+
+# UDP port carrying the actual audio. Must be reachable from the
+# interpreter Macs; cannot be proxied by Caddy (Caddy speaks HTTP only).
+webrtcLocalUDPAddress: :8189
+
+###############################################
+# LL-HLS read (server -> congregation phones)
+# Proxied by Caddy over plain HTTP.
+
+hls: true
+hlsAddress: :8888
+hlsVariant: lowLatency
+
+# Latency dial (Q16: start conservative, measure on the real WiFi).
+# Client buffer target is PART-HOLD-BACK = 3 x hlsPartDuration.
+# Lower these to cut latency; raise them if phones stutter on a busy AP.
+hlsPartDuration: 1s        # default 200ms
+hlsSegmentDuration: 4s     # default 1s
+
+hlsAllowOrigins: ['*']
+
+###############################################
+# Channels.
+#
+# One entry per language. A path that is not listed here cannot be
+# published to at all — note there is deliberately NO `all_others`
+# entry, which is what upstream ships by default. That means a typo
+# in a broadcast URL fails loudly instead of silently creating a
+# phantom channel nobody is listening to.
+#
+# KEEP IN SYNC with channels.json, which is what Listeners actually
+# see. These are two separate lists and nothing enforces agreement.
+
+paths:
+  mandarin:
+    record: false
+  cantonese:
+    record: false
+  english:
+    record: false
+
+  # Recording (Q18): flip `record: true` on a path above, or patch it at
+  # runtime via POST /v3/config/paths/patch/{name} with no restart.
+  # If you do, ALSO set recordDeleteAfter — it defaults to 1d, which
+  # means last Sunday's recording deletes itself on Monday.
+  #
+  # recordDeleteAfter: 0s   # 0s = keep forever
