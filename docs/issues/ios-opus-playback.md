@@ -43,27 +43,77 @@ which is true for AAC and not for Opus.
 
 ## Step 1 — verify before building anything
 
-Ten minutes, no code. Do not build a transcode pipeline on the strength of a forum post.
+Ten minutes. Do not build a transcode pipeline on the strength of a forum post.
+`web/listen/codec-test.html` performs the whole test; it is a diagnostic page, not part of
+the product, and should be deleted once the answer is recorded in ADR 0003.
 
-1. Push the test tone from CLAUDE.md to `mandarin`, extending `-t 30` to something longer.
-2. On a real iPhone on the church LAN, open `http://<server>:8080/hls/mandarin/index.m3u8`
-   directly in Safari.
-3. Record: does it play? iOS version? Any error in the Web Inspector when tethered?
-4. Repeat with an `<audio src="...m3u8">` element on a test page, and with hls.js
-   (which uses ManagedMediaSource on iOS 17.1+, and therefore the same platform decoders).
+1. `docker compose up -d`, and note the server's LAN IP.
+2. Push the test tone from CLAUDE.md to `mandarin`, extending `-t 30` to `-t 1800` so the
+   stream is still up while you walk to a phone.
+3. **Server-side sanity check first:**
+   `curl -sL http://localhost:8080/hls/mandarin/index.m3u8` — expect 200 and
+   `CODECS="opus"`. If this fails, stop; the problem is upstream of any device.
+4. **Control:** open `http://<LAN-IP>:8080/codec-test.html` on **Android Chrome or a
+   desktop browser** and confirm it plays. This proves the stream is good, so a later
+   iPhone failure is attributable to iOS rather than to a broken stream. Skipping this
+   step is how you spend a weekend fixing the wrong thing.
+5. **The actual test:** open the same URL on a real iPhone on the same LAN.
+6. Record the iOS version and what each of the page's three sections reports.
+7. For the real error text, tether the iPhone to a Mac and use Safari →
+   Develop → [iPhone] → Web Inspector. `MEDIA_ERR_SRC_NOT_SUPPORTED` (code 4) is what an
+   undecodable codec looks like.
 
 Test on the **oldest** iPhone anyone in the congregation plausibly still uses, not the
-newest — Opus-in-MP4 only arrived in iOS 17 and HLS is not MP4 anyway.
+newest — Opus-in-MP4 only arrived in iOS 17, and HLS is not MP4 anyway.
+
+### Simulators cannot answer this
+
+**Do not use the iOS Simulator.** It does not share a real device's media stack — VideoToolbox
+is unavailable there, and media that works in the Simulator is known to fail on real
+hardware and vice versa. Because the Simulator runs on macOS and leans on the host's
+frameworks, it can return a **false pass** (macOS decodes something iOS will not) as
+easily as a false fail. Either way the result is not evidence.
+
+Two acceptable substitutes if no iPhone is to hand, in order:
+
+- **Borrow one.** This is a church; there will be dozens on a Sunday. This is the only
+  authoritative answer.
+- **Safari on macOS** as a weak proxy. It is WebKit over AVFoundation, so a *failure*
+  there is strong evidence iOS will fail too. A *pass* is inconclusive, because macOS
+  supports codecs iOS does not — which is exactly the trap the Simulator falls into.
 
 ## Step 2 — if it fails, transcode to AAC
 
 There is no publish-side fix: WHIP cannot deliver AAC. Options, roughly in order:
 
-- **Transcode Opus → AAC and serve AAC to everyone.** An ffmpeg sidecar reads each Live
-  Channel from MediaMTX and republishes an AAC path. One output codec for all platforms;
-  Chrome plays AAC-in-HLS without complaint. Costs a third container (breaking the
-  deliberate two-container shape), CPU per Live Channel — cheap for audio — and some added
-  latency that eats into the 2-5s budget.
+- **Transcode Opus → AAC and serve AAC to everyone.** *(recommended)* An ffmpeg sidecar
+  reads each Live Channel from MediaMTX and republishes an AAC path. One output codec for
+  all platforms; Chrome plays AAC-in-HLS without complaint. Costs a third container
+  (breaking the deliberate two-container shape), CPU per Live Channel — cheap for audio —
+  and some added latency that eats into the 2-5s budget.
+
+  **The sidecar is server-side**, a third container on the private compose network
+  alongside MediaMTX and Caddy. Nothing on the LAN reaches it; it talks to MediaMTX by
+  service name, exactly as Caddy does:
+
+  ```
+  Interpreter ──WHIP──► Caddy:8443 ──► mediamtx  path: mandarin       (Opus, ingest)
+                                          │
+                          transcoder ◄────┘  reads mandarin
+                              └──publishes──► mediamtx  path: mandarin-aac  (AAC, mono)
+                                                            │
+  Phone ──────HTTP──────► Caddy:8080 ──────────────────────►┘  /hls/mandarin-aac/…
+  ```
+
+  Note this means **12 paths in `mediamtx.yml`** — six Opus ingest, six AAC output — but
+  `channels.json` stays at **six**, because it names Channels and not codecs. The Listen
+  Page derives the URL. ADR 0004's hand-maintenance burden does not double.
+
+  **Client-side transcoding is not an option**, and it is worth knowing why: you could
+  decode Opus in WASM in the browser, but the decoded audio then has to reach the speakers
+  through the Web Audio API — which iOS suspends the moment the screen locks. That trades
+  the codec problem for the background-audio problem this whole line of investigation
+  exists to avoid.
 - **Serve both**, Opus for Chrome and AAC for iOS. Avoids a quality loss for Android but
   doubles the paths and gives every Channel two names, which ADR 0004's hand-authored
   `channels.json` will have to model.

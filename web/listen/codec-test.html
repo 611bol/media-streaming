@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codec test — can this device play the stream?</title>
+
+<!--
+  DIAGNOSTIC PAGE. Not the Listen Page, not part of the product.
+  Exists to answer one question on a real phone: can this device decode
+  the Opus LL-HLS stream MediaMTX produces? See docs/issues/ios-opus-playback.md
+
+  Delete once the question is answered and recorded in ADR 0003.
+-->
+
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 1.25rem; max-width: 40rem; }
+  h1 { font-size: 1.25rem; }
+  section { border: 1px solid #ccc; border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
+  h2 { font-size: 1rem; margin: 0 0 .5rem; }
+  audio { width: 100%; }
+  .v { font-family: ui-monospace, monospace; font-size: .8rem; word-break: break-all;
+       background: #f4f4f4; padding: .5rem; border-radius: .25rem; white-space: pre-wrap; }
+  .ok   { color: #0a0; font-weight: 600; }
+  .bad  { color: #c00; font-weight: 600; }
+  label { display: block; margin-bottom: .5rem; }
+  input { width: 100%; font-size: 1rem; padding: .4rem; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #eee; }
+    section { border-color: #444; }
+    .v { background: #1e1e1e; }
+  }
+</style>
+
+<h1>Codec test</h1>
+<p>Open this on a <strong>real iPhone</strong> on the church LAN. Simulators do not
+share a real device's media stack and will not answer the question.</p>
+
+<section>
+  <label for="ch">Channel</label>
+  <input id="ch" value="mandarin">
+  <p><small>Push the test tone to this Channel first — see CLAUDE.md.</small></p>
+  <div class="v" id="url"></div>
+</section>
+
+<section>
+  <h2>1. Native playback (the one that matters)</h2>
+  <p>Safari plays HLS natively here, with no library. This is the path the Listen Page
+  will use on iOS, and the one that keeps playing when the screen locks.</p>
+  <audio id="native" controls preload="auto"></audio>
+  <div class="v" id="nativeStatus">not started</div>
+</section>
+
+<section>
+  <h2>2. hls.js</h2>
+  <p>On iOS 17.1+ this routes through ManagedMediaSource, which uses the same platform
+  decoders — so it is expected to agree with test 1, not rescue it.</p>
+  <audio id="mse" controls></audio>
+  <div class="v" id="mseStatus">not started</div>
+</section>
+
+<section>
+  <h2>3. What this device reports</h2>
+  <div class="v" id="env"></div>
+</section>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const chEl = $("ch");
+
+  const streamUrl = () => `${location.origin}/hls/${encodeURIComponent(chEl.value.trim())}/index.m3u8`;
+
+  function setUrl() {
+    $("url").textContent = streamUrl();
+    $("native").src = streamUrl();
+  }
+  chEl.addEventListener("change", setUrl);
+
+  // ---- test 1: native ----
+  const native = $("native");
+  const ns = $("nativeStatus");
+  const okEvents  = ["loadedmetadata", "canplay", "playing"];
+  const badEvents = ["error", "stalled", "abort"];
+  okEvents.forEach(e => native.addEventListener(e, () => {
+    ns.innerHTML = `<span class="ok">${e}</span> — the device is decoding this stream.`;
+  }));
+  badEvents.forEach(e => native.addEventListener(e, () => {
+    const err = native.error;
+    ns.innerHTML = `<span class="bad">${e}</span>` +
+      (err ? ` — code ${err.code}: ${err.message || "(no message)"}` : "") +
+      `\nMEDIA_ERR_SRC_NOT_SUPPORTED is code 4, and is what an undecodable codec looks like.`;
+  }));
+
+  // ---- test 3: environment ----
+  const canPlay = t => native.canPlayType(t) || "(empty = no)";
+  $("env").textContent = [
+    `userAgent:            ${navigator.userAgent}`,
+    `isSecureContext:      ${window.isSecureContext}`,
+    `ManagedMediaSource:   ${"ManagedMediaSource" in window}`,
+    `MediaSource:          ${"MediaSource" in window}`,
+    `canPlayType HLS:      ${canPlay("application/vnd.apple.mpegurl")}`,
+    `canPlayType mp4/opus: ${canPlay('audio/mp4; codecs="opus"')}`,
+    `canPlayType mp4/aac:  ${canPlay('audio/mp4; codecs="mp4a.40.2"')}`,
+  ].join("\n");
+
+  setUrl();
+</script>
+
+<!-- hls.js is loaded last and is optional: test 1 must work with no network dependency. -->
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.1/dist/hls.min.js"></script>
+<script>
+  const ms = document.getElementById("mseStatus");
+  if (typeof Hls === "undefined") {
+    ms.textContent = "hls.js did not load (no internet?). Test 1 is the one that matters.";
+  } else if (!Hls.isSupported()) {
+    ms.textContent = "hls.js reports isSupported() === false on this device.";
+  } else {
+    const hls = new Hls();
+    hls.loadSource(streamUrl());
+    hls.attachMedia(document.getElementById("mse"));
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { ms.innerHTML = '<span class="ok">manifest parsed</span>'; });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      ms.innerHTML = `<span class="bad">${d.type} / ${d.details}</span>` +
+        (d.fatal ? " (fatal)" : "") + `\n${d.error ? d.error.message : ""}`;
+    });
+  }
+</script>
