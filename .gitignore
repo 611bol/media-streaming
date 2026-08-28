@@ -1,0 +1,7 @@
+# TLS material — private keys must never be committed.
+certs/
+
+# Recordings (ADR 0001: off by default; enabling writes audio of identifiable voices)
+recordings/
+
+.DS_Store
