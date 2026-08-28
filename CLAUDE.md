@@ -1,0 +1,110 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Live translation audio for a church, on the building's own LAN. An interpreter speaks; the
+congregation listens on their phones. Nothing leaves the building.
+
+## Where things are decided
+
+Read these before changing architecture. They exist to stop plausible "fixes" that would
+break the design.
+
+| Doc | Decides |
+|---|---|
+| `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Floor, Live. |
+| `docs/adr/0001` | No database, no accounts. What "stateless" does and does not mean here. |
+| `docs/adr/0002` | **Listeners get plain HTTP, deliberately.** Read before touching TLS. |
+| `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
+| `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
+| `docs/research/` | Primary-source research behind the above, with citations and an explicit unverified section. |
+
+## Architecture
+
+Two containers. **Caddy is the only thing the network can reach**; MediaMTX's HTTP ports
+are published nowhere and are reachable only over the private compose network.
+
+```
+Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
+                └──DTLS-SRTP/UDP────────────────► host :8189      (media, direct)
+
+Phone ──────────HTTP──────────► Caddy :8080 ──► mediamtx:8888   (LL-HLS)
+```
+
+The split on the top two lines is the thing to understand. **WebRTC signalling is proxied;
+WebRTC media is not.** After the SDP exchange the browser sends audio straight to
+`8189/udp` over ICE, because Caddy speaks HTTP and media is not HTTP. This is why
+`8189/udp` is the one MediaMTX port published to the host, and why `webrtcAdditionalHosts`
+must name the server's real LAN IP.
+
+Only the three Interpreter machines need `8443` and `8189/udp`. Listeners need `8080`
+alone, so the congregation's subnet should reach nothing else.
+
+## Gotchas that cost real time
+
+- **`webrtcAdditionalHosts` must be the server's actual LAN IP.** Wrong value fails as a
+  silent five-second DTLS timeout: MediaMTX logs a created session, then nothing. It does
+  not look like a config error. It is the most common cause of "WebRTC just doesn't
+  connect".
+- **Editing `Caddyfile` requires `docker compose restart caddy`.** It is read at startup,
+  unlike `./web`, which is a bind mount and updates live. A change that appears to have no
+  effect is usually this.
+- **MediaMTX's HLS server issues a `cookieCheck` 302 whose `Location` is prefix-unaware.**
+  The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
+  listeners into the static file server and 404s.
+- **`certs/` holds an openssl self-signed placeholder**, generated only so the stack would
+  boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
+  Interpreter Mac.
+- **Adding a language is a two-file edit** — `paths:` in `mediamtx.yml` and
+  `web/listen/channels.json`. Nothing enforces agreement; see ADR 0004 for why.
+
+## Working on this
+
+Validate a MediaMTX config change without disturbing the stack — it exits immediately on a
+bad config, and logs exactly which listeners came up:
+
+```sh
+docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1
+```
+
+Push a test tone, when you need a Live Channel but have no interpreter. Its WHIP muxer
+rejects mono, so keep `-ac 2`:
+
+```sh
+docker run --rm --network media-streaming_default --entrypoint ffmpeg \
+  bluenviron/mediamtx:1-ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+  -ac 2 -c:a libopus -b:a 32k -t 30 -f whip "http://mediamtx:8889/mandarin/whip"
+```
+
+Then confirm it is flowing. A 200 with `CODECS="opus"` means the whole chain works:
+
+```sh
+curl -sL http://localhost:8080/hls/mandarin/index.m3u8
+```
+
+Latency is a dial, not a constant: `hlsPartDuration` sets the floor at roughly
+3 × its value (measured `PART-HOLD-BACK=2.5s` at `hlsPartDuration: 1s`). Lower it for less
+lag, raise it if phones stutter on a congested access point. Budget ~53 kbps per Listener.
+
+## State of the work
+
+Infrastructure is built and exercised end to end: WHIP ingest accepted audio-only, LL-HLS
+served master → variant → init segment over plain HTTP, MediaMTX confirmed unreachable
+from the LAN.
+
+**No client code exists.** `web/broadcast/index.html` and `web/listen/index.html` are
+one-line placeholders and there is no JavaScript in the project. Still to build:
+
+- **Broadcast Page** — device picker, then `getUserMedia` with `echoCancellation`,
+  `noiseSuppression` and `autoGainControl` all set to `false` (they are tuned for
+  conference calls and will pump and duck a sermon), then `RTCPeerConnection` → POST the
+  offer to `/<channel>/whip`, keeping the returned session URL to `DELETE` on stop.
+- **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>/index.m3u8`,
+  and distinguish three failure states a Listener cannot otherwise tell apart: not started
+  yet, Interpreter dropped, own phone lost WiFi. Show a retry countdown and a manual retry
+  button.
+
+⚠️ **One decision is open and it changes scope.** OBS is not a browser, so the
+secure-context rule that forces HTTPS on the Broadcast Page does not apply to it. If all
+three rooms publish via OBS, the Broadcast Page, the `:8443` site and the whole local-CA
+step are all unnecessary. Settle this before building the Broadcast Page.
