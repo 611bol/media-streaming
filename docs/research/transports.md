@@ -130,3 +130,75 @@ This is very close to, but sharpens, the "WHIP in, LL-HLS out" architecture alre
 - It buys **nothing measurable** over WHIP for this project's specific shape (3 known Chrome publishers) and **nothing measurable** over LL-HLS for this project's specific shape (50 listeners, 2-5s tolerance, unmanaged phones) — its selling points (relay-based massive fan-out, sub-second latency at internet scale) are aimed at problems this project doesn't have.
 
 Revisit MoQ when `draft-ietf-moq-transport` reaches RFC, when MediaMTX's MoQ implementation has gone a few releases without open crash/timing bugs, and when it's clear which of moq-transport/moq-lite the ecosystem actually consolidates around — none of which is likely inside this project's build timeline.
+
+---
+
+# Decision summary: which transport for a LAN audio broadcast
+
+Added after the ADRs were written, in response to "compare latency, bandwidth, resource
+usage, max concurrent listeners, maturity, upload vs download." The detailed evidence for
+every cell is in the sections above; this is the compressed answer for the *specific*
+shape of this project — one publisher per Channel, ~50 Listeners, one LAN, audio only.
+
+## Read side (server → phones)
+
+| | **LL-HLS** | **WebRTC / WHEP** | **MoQ** |
+|---|---|---|---|
+| **Latency** | **A dial, not a constant.** Floor ≈ 3 × `hlsPartDuration`. Measured `PART-HOLD-BACK=2.5s` at the conservative `hlsPartDuration: 1s` now in `mediamtx.yml`; MediaMTX's own default of `200ms` puts the floor near ~0.6s if the WiFi tolerates it. | **Best, ~100–300ms**, and not tunable because it doesn't need to be. | Sub-second claimed; **not measured here**, and MediaMTX's implementation is months old. |
+| **Bandwidth / Listener** | ~53 kbps measured. Opus payload is ~32 kbps; the rest is segment + playlist + HTTP header overhead, and LL-HLS polls the playlist. | ~40 kbps. Lower framing overhead, but adds SRTP + RTCP. | Comparable to WebRTC. |
+| | *At 50 Listeners the spread is ~2.0 vs 2.7 Mbps total. **Not decision-relevant.*** | | |
+| **Server CPU** | **Cheapest by a wide margin.** One shared muxer; every Listener is a plain HTTP GET of a segment generated once. | One `RTCPeerConnection` + DTLS context + ICE state machine + per-Listener SRTP encryption. Real CPU, per head. | Per-Listener QUIC/WebTransport session. Same order as WebRTC. |
+| **Ceiling on Listeners** | Highest — stateless and cacheable. | Lowest — per-Listener state and crypto. | Low; MediaMTX's relay/fan-out architecture is **not implemented yet** (#5877). |
+| | ***None of these is the real ceiling.*** MediaMTX forwards without re-encoding, and its own scalability doc says the bottleneck is "bandwidth between server and readers". At ~53 kbps × 50 = **2.7 Mbps**, the constraint is the church's access points, not the protocol or the server. | | |
+| **Maturity** | **Highest.** HLS is RFC 8216 (2017); `draft-pantos-hls-rfc8216bis-22` is *Sent to the RFC Editor*. | **Middle.** `RTCPeerConnection` is a W3C REC, but WHEP is `draft-ietf-wish-whep-04`, *Waiting for WG Chair Go-Ahead* with a blocking WG issue. | **Lowest.** `draft-ietf-moq-transport` rev 19, no RFC, and the ecosystem is forked: MediaMTX speaks the WG's `moq-transport`, the best client speaks `moq-lite`. |
+| **Works on iOS Safari** | **Yes, natively**, and via hls.js on 17.1+ through ManagedMediaSource. | Open MediaMTX Safari bugs (#3917). | No — `serverCertificateHashes` is unsupported on iOS Safari, and WebTransport support is thin. |
+| **Survives a phone roaming between APs** | **Yes** — it just requests the next segment. | **No** — needs application-level reconnect logic (#5097). | QUIC has connection migration in principle; unproven in browsers. |
+| **Needs TLS** | **No.** | No (verified, Chrome 151). | **Yes, mandatory** — WebTransport is secure-context-only. |
+
+## Write side (interpreter → server)
+
+| | **WHIP** | **LL-HLS** | **MoQ** |
+|---|---|---|---|
+| **Can a browser publish?** | **Yes** — `fetch` + `RTCPeerConnection`, no library. | **No, structurally.** There is no publish direction in the HLS spec family and none in MediaMTX. Not a "not yet". | Yes, but **Chrome only** (needs `MediaStreamTrackProcessor`; Firefox has none), and HTTPS is mandatory. |
+| **Maturity** | **RFC 9725**, Standards Track, March 2025. The only finalized spec of the three. | n/a | Draft 19, no RFC. |
+| **Audio-only** | First-class. | n/a | Supported. |
+
+## What actually decides it
+
+Latency is the dimension everyone looks at first and it is **not** what decides this. Three
+hard constraints do, and each one alone is sufficient:
+
+1. **MoQ cannot run without TLS.** That reintroduces a certificate in front of ~50
+   unmanaged phones — precisely what [ADR 0002](../adr/0002-no-tls-for-listeners.md)
+   exists to avoid. MoQ is out on this line alone.
+2. **iOS.** A church congregation is roughly half iPhones. HLS is the only one of the
+   three that is natively supported there.
+3. **Roaming.** People walk in late and sit down. WebRTC needs reconnect logic for that;
+   HLS does not notice.
+
+So: **WHIP in, LL-HLS out** — which is what [ADR 0003](../adr/0003-whip-in-ll-hls-out.md)
+already says. The write side was never a real contest (HLS structurally cannot publish,
+MoQ is Chrome-only and draft-19); the read side comes down to the three constraints above
+rather than to the millisecond count.
+
+**If 2.5 seconds turns out to feel too slow, change `hlsPartDuration` before changing
+protocol.** Dropping it from `1s` toward MediaMTX's `200ms` default closes most of the gap
+to WHEP and costs nothing but WiFi headroom. Reaching for a different transport to buy
+latency you can get from a config dial would trade all three constraints above for
+something you already have.
+
+## Supersession notes
+
+Two recommendations earlier in this file were made before the ADRs were written and were
+deliberately overridden. They are left in place as the record of what the research found,
+but do not follow them:
+
+- *"Use LL-HLS only as an explicit fallback path, not the default"* (mediamtx.md §
+  recommendations) — **superseded by [ADR 0003](../adr/0003-whip-in-ll-hls-out.md)**,
+  which weighs iOS support, AP roaming and spec finality. Those outrank the latency
+  advantage that recommendation was based on.
+- *"TLS is... the pragmatic default for everyone... one HTTPS endpoint for the whole app
+  is operationally simpler"* — **superseded by
+  [ADR 0002](../adr/0002-no-tls-for-listeners.md)**. It is operationally simpler only if
+  you ignore the cost of establishing trust on ~50 unmanaged devices, which is the
+  dominant cost here.

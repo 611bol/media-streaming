@@ -28,3 +28,11 @@ version control alongside everything else — consistent with
 - The Listen Page cannot know whether a Channel is currently Live without trying it.
   Liveness is therefore discovered by attempting playback and reporting failure — which
   the page has to handle anyway, since an Interpreter can drop mid-service.
+- **There are two distinguishable failure states, not three.** "The Interpreter has not
+  started yet" and "the Interpreter dropped" both surface as a 404 on the playlist once
+  the muxer drains: same status, same event, and by [0001](./0001-no-persistent-state.md)
+  there is no server-side memory that could tell them apart. Only "this phone is offline"
+  is separable, because it fails at the transport layer instead of returning a status.
+  The Listen Page must therefore collapse the first two into one honest message rather
+  than guess between them. Anyone who "fixes" this by reading the control API has
+  reintroduced exactly the hazard this ADR exists to prevent.

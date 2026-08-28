@@ -38,7 +38,12 @@ instead, which is where it was always going to be controlled.
 - Do not "fix" the missing HTTPS on the Listen Page. It is load-bearing.
 - MoQ is unusable for Listeners for exactly this reason — see
   [0003](./0003-whip-in-ll-hls-out.md).
-- **Open question:** OBS is not a browser and is not bound by the secure-context rule. If
-  all three Interpreter rooms publish via OBS rather than the Broadcast Page, the TLS story
-  disappears entirely and this ADR simplifies to "no TLS anywhere." That decision is not
-  yet made.
+- **The OBS escape hatch was considered and closed.** OBS is not a browser and is not
+  bound by the secure-context rule, so publishing from OBS in all three rooms would have
+  deleted the Broadcast Page, the `:8443` site and the local-CA step outright. It is not
+  being taken: OBS has no audio-only output mode, so its WHIP output always carries a
+  video track — which would push a video encoder onto each Interpreter Mac, break the
+  ~53 kbps per-Listener budget in [0003](./0003-whip-in-ll-hls-out.md), and put video
+  into the HLS output that fifty phones then decode for nothing. OBS remains useful as a
+  **debugging publisher** before the Broadcast Page exists; see the caveat in CLAUDE.md
+  about what that does and does not exercise. TLS on `:8443` therefore stays.

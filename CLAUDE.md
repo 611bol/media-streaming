@@ -100,11 +100,18 @@ one-line placeholders and there is no JavaScript in the project. Still to build:
   conference calls and will pump and duck a sermon), then `RTCPeerConnection` → POST the
   offer to `/<channel>/whip`, keeping the returned session URL to `DELETE` on stop.
 - **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>/index.m3u8`,
-  and distinguish three failure states a Listener cannot otherwise tell apart: not started
-  yet, Interpreter dropped, own phone lost WiFi. Show a retry countdown and a manual retry
-  button.
+  and distinguish the **two** failure states that are actually distinguishable: "not
+  broadcasting" (the Interpreter has not started, or has dropped — these are the same 404
+  and cannot be told apart, see ADR 0004) and "this phone is offline". Show a retry
+  countdown and a manual retry button.
 
-⚠️ **One decision is open and it changes scope.** OBS is not a browser, so the
-secure-context rule that forces HTTPS on the Broadcast Page does not apply to it. If all
-three rooms publish via OBS, the Broadcast Page, the `:8443` site and the whole local-CA
-step are all unnecessary. Settle this before building the Broadcast Page.
+**OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
+no audio-only output mode, so its WHIP output always carries a video track. That makes it
+fine for proving the ingest path is up, and misleading for anything else: an OBS test does
+not exercise the audio-only stream shape, the per-Listener bandwidth budget, or the
+codec set that production actually uses. For those, use the ffmpeg test tone above.
+
+⚠️ **iOS Listeners cannot rely on a browser page.** WebKit pauses tab media when the
+screen locks, and this is not fixed by a PWA, by HTTPS, or by any player library. A
+congregation member pocketing their phone mid-sermon loses audio. See the Q4 analysis in
+`docs/research/transports.md`; the resolution is likely the existing native mobile app.

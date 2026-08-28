@@ -13,6 +13,12 @@ services.
 The original, untranslated speech in the room — the preacher at the pulpit. The reference
 signal every Channel lags behind. This project never carries the Floor; it is what
 listeners hear acoustically with their own ears.
+
+**The Floor is not a fixed language.** It varies service by service — Mandarin one week,
+English or Cantonese another. A Channel therefore does not have a permanent relationship
+to the Floor: in a week when the Floor is English, the `english` Channel simply is not
+Live. Nothing in the system records or configures which language the Floor is; it is
+known only to the people in the room.
 _Avoid_: source audio, original, main feed
 
 **Channel**:

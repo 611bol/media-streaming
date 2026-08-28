@@ -1,0 +1,71 @@
+# Add the pending languages, and make the two-file edit hard to get wrong
+
+**Labels:** config, docs
+**Relates to:** ADR 0004 (the Channel list is hand-authored config, not discovered)
+
+## Problem
+
+More languages are pending. Today the Channel set is `mandarin`, `cantonese`, `english`,
+and adding one is a **two-file edit with nothing enforcing agreement** — deliberately, per
+ADR 0004, because the alternative is exposing MediaMTX's control API to every phone on the
+network.
+
+The two files:
+
+| File | Declares | Failure if you miss it |
+|---|---|---|
+| `mediamtx.yml` → `paths:` | what may be published | a menu entry that leads nowhere |
+| `web/listen/channels.json` | what Listeners see | a Channel nobody can select |
+
+There is deliberately no `all_others` path in `mediamtx.yml`, so a typo in a broadcast URL
+fails loudly rather than silently creating a phantom Channel. That is working as intended
+and should not be changed.
+
+ADR 0004 says this is "worth a line in whatever runbook exists." No runbook exists. This
+issue is it.
+
+## Needed input
+
+- [ ] **Which languages are being added?** Each needs an `id` (lowercase ASCII, used in
+      URLs and as the MediaMTX path name), a `label` in its own script, and a `labelEn`.
+- [ ] **Does each new Channel get its own Interpreter machine?** Concurrent Live Channels
+      drive both the number of publish stations and total AP bandwidth (~53 kbps per
+      Listener per Channel).
+
+## Procedure to add a Channel
+
+1. Add the path to `mediamtx.yml`:
+   ```yaml
+   paths:
+     <id>:
+       record: false
+   ```
+2. Add the matching entry to `web/listen/channels.json`:
+   ```json
+   { "id": "<id>", "label": "<native script>", "labelEn": "<English name>" }
+   ```
+3. Validate the config without disturbing the running stack — it exits immediately on a
+   bad config:
+   ```sh
+   docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1
+   ```
+4. `docker compose up -d mediamtx`. (`./web` is a bind mount and updates live; only
+   `Caddyfile` changes need a `restart caddy`.)
+5. Prove the round trip with the test tone from CLAUDE.md, substituting the new `<id>`,
+   then confirm `curl -sL http://localhost:8080/hls/<id>/index.m3u8` returns 200 with
+   `CODECS="opus"`.
+
+## Optional hardening
+
+A CI check — or a line in the compose healthcheck — asserting that the `id` set in
+`channels.json` equals the key set under `paths:` in `mediamtx.yml`. This keeps ADR 0004's
+security property intact (nothing reads the control API; it compares two files in the
+repo) while removing the drift failure mode the ADR accepts. Worth doing once the list is
+long enough that a human diff stops catching it.
+
+## Note on the Floor
+
+The Floor language varies by service, and some services already have on-stage live
+translation covering part of the set. A Channel therefore does not need to be Live every
+week — an unused Channel is simply a name in configuration with no audio, which is the
+defined behaviour and not a fault. Nothing needs to change per service.
