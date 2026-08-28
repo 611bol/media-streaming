@@ -1,0 +1,7 @@
+{
+  "channels": [
+    { "id": "mandarin",  "label": "普通话",   "labelEn": "Mandarin" },
+    { "id": "cantonese", "label": "廣東話", "labelEn": "Cantonese" },
+    { "id": "english",   "label": "English",  "labelEn": "English" }
+  ]
+}
