@@ -116,7 +116,20 @@ share a real device's media stack and will not answer the question.</p>
     const hls = new Hls();
     hls.loadSource(streamUrl());
     hls.attachMedia(document.getElementById("mse"));
-    hls.on(Hls.Events.MANIFEST_PARSED, () => { ms.innerHTML = '<span class="ok">manifest parsed</span>'; });
+    // MANIFEST_PARSED alone is NOT a pass — it means the playlist was read, not that a
+    // single sample decoded. Report actual playback separately.
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      ms.innerHTML = 'manifest parsed (not yet a pass — waiting for audio)';
+    });
+    const mseEl = document.getElementById("mse");
+    mseEl.addEventListener("playing", () => {
+      ms.innerHTML = '<span class="ok">playing</span> — hls.js is decoding this stream.';
+    });
+    mseEl.addEventListener("error", () => {
+      const e = mseEl.error;
+      ms.innerHTML = `<span class="bad">element error</span>` +
+        (e ? ` — code ${e.code}: ${e.message || "(no message)"}` : "");
+    });
     hls.on(Hls.Events.ERROR, (_, d) => {
       ms.innerHTML = `<span class="bad">${d.type} / ${d.details}</span>` +
         (d.fatal ? " (fatal)" : "") + `\n${d.error ? d.error.message : ""}`;

@@ -26,6 +26,15 @@ explicitly accepted as a requirement, and spending that budget buys:
   state machine each. Not decisive at ~50 Listeners, but it is strictly simpler.
 - **iOS.** The congregation will include iPhones. WHEP has open Safari bugs
   ([#3917](https://github.com/bluenviron/mediamtx/issues/3917)); HLS is native there.
+  **But native only for AAC — not for the Opus this stack produces.** Verified on a real
+  iPhone (iOS 26.6, WebKit) against this stack: native playback fails with
+  `MEDIA_ERR_DECODE`, and the device reports
+  `canPlayType('audio/mp4; codecs="opus")` → empty, `…codecs="mp4a.40.2"` → `probably`.
+  This does **not** change the transport decision — every alternative is worse for the
+  reasons above, and the failure is codec-level, not transport-level — but it means
+  reaching iOS requires transcoding Opus to AAC on the server. See
+  [`docs/research/codecs.md`](../research/codecs.md) and
+  [`docs/issues/ios-opus-playback.md`](../issues/ios-opus-playback.md).
 - **Spec finality.** `draft-pantos-hls-rfc8216bis-22` is "Sent to the RFC Editor". WHEP is
   still blocked on an open working-group issue, not yet even in Last Call.
 

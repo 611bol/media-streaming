@@ -3,6 +3,33 @@
 **Labels:** blocker, listen-page, needs-real-device
 **Relates to:** ADR 0003 (WHIP in, LL-HLS out)
 
+## VERDICT: confirmed. iOS cannot play this stream.
+
+Tested 2026-09-01 on a real iPhone, **iOS 26.6** — i.e. current, not a legacy device.
+
+| Test | Result |
+|---|---|
+| Native `<audio>` playback | **FAIL** — `error code 3: Media failed to decode` |
+| `canPlayType('audio/mp4; codecs="opus"')` | **empty** (= no) |
+| `canPlayType('audio/mp4; codecs="mp4a.40.2"')` | `probably` |
+| `ManagedMediaSource` | `true` |
+| `MediaSource` | `false` |
+| `isSecureContext` | `false` — playback over plain HTTP is fine, as ADR 0002 says |
+
+Two caveats on the run, neither of which changes the verdict:
+
+- The browser was **Chrome for iOS** (`CriOS/152`), not Safari. On iOS every browser is
+  WebKit over the same AVFoundation decoders, so the codec result holds — but a 30-second
+  re-run in Safari proper is worth doing for the record.
+- The hls.js section reported only `manifest parsed`, which is **not** a pass — the page as
+  first written did not listen for actual playback there. Given `canPlayType` reports no
+  Opus support, hls.js via ManagedMediaSource uses the same platform decoders and will not
+  have produced audio. The page has since been fixed to report real playback.
+
+**Action: build the Opus → AAC transcode sidecar and serve AAC to everyone**, per the
+recommendation in [`docs/research/codecs.md`](../research/codecs.md). This is no longer
+contingent.
+
 ## The problem
 
 The whole chain is Opus. WHIP ingest can carry **only** Opus or G.711 — that is a WebRTC

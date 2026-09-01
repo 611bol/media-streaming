@@ -135,15 +135,18 @@ fine for proving the ingest path is up, and misleading for anything else: an OBS
 not exercise the audio-only stream shape, the per-Listener bandwidth budget, or the
 codec set that production actually uses. For those, use the ffmpeg test tone above.
 
-⚠️ **The stream is Opus, and Apple's HLS does not support Opus.** This is unverified on a
-real device and is the single highest-risk open item in the project — if it holds, iOS
-Listeners hear *nothing at all*, foreground or background. Apple's own Media Engineer:
+⚠️ **The stream is Opus, and Apple's HLS does not support Opus. Confirmed on hardware.**
+Tested on a real iPhone running **iOS 26.6**: native playback fails with
+`MEDIA_ERR_DECODE`, and the device reports no Opus support
+(`canPlayType('audio/mp4; codecs="opus"')` → empty) while AAC returns `probably`.
+**iPhone Listeners currently hear nothing at all**, foreground or background. Reaching
+them requires a server-side Opus → AAC transcode; see `docs/research/codecs.md`.
+Apple's own Media Engineer:
 "Opus audio is only supported beginning in iOS 17, and only in MP4 files... Opus is not
 listed as a supported codec in either the Guidelines or the Tech Specs." MediaMTX will
 happily mux Opus into LL-HLS and warns about none of this. WHIP ingest can only deliver
 Opus or G.711, so there is no publish-side fix — closing this means transcoding to AAC.
-**Test this on a real iPhone before writing any client code**; see
-`docs/issues/ios-opus-playback.md`.
+See `docs/issues/ios-opus-playback.md` for the full result and the remedy.
 
 **Background audio on iOS is a solved problem, and does not need a native app.** HTML5
 `<audio>`/`<video>` media elements keep playing when Safari is backgrounded or the screen
