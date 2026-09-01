@@ -153,3 +153,20 @@ See `docs/issues/ios-opus-playback.md` for the full result and the remedy.
 locks, with Now Playing controls. What iOS suspends is the *Web Audio API* and *WebRTC* —
 different mechanisms. So the Listen Page should attach a real `<audio>` element and let
 Safari play HLS natively, rather than driving playback through a library on iOS.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub issues in `611bol/media-streaming`, managed with the `gh` CLI.
+See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five canonical triage roles, each label string equal to its name.
+See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` and `docs/adr/` at the repo root.
+See `docs/agents/domain.md`.
