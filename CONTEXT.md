@@ -37,12 +37,24 @@ front translation
 **Channel**:
 One language's live audio stream, carrying an Interpreter's translation of the Floor.
 Exactly one Interpreter publishes to a Channel at a time; many Listeners subscribe.
-Roughly three exist concurrently.
+Six exist.
+
+**A Channel is a language, not a stream URL.** One Channel may be carried by more than one
+path on the server — the same translation encoded more than one way, because not every
+device can decode every codec. Those are encodings of a single Channel, not separate
+Channels. The Channel List names Channels and never encodings; a Listener chooses a
+language and is never asked to choose a codec.
 _Avoid_: stream, path, room, feed, station
 
 **Live**:
 The state of a Channel that currently has an Interpreter publishing to it. A Channel that
 is not Live still exists as a name in configuration — it simply has no audio.
+
+**Liveness is defined by the Interpreter, not by any encoding being ready.** A Channel is
+Live the moment an Interpreter publishes, whether or not a given encoding has caught up or
+is working at all. This makes "Live, but Listeners hear nothing" a nameable fault rather
+than a contradiction — and it is why liveness is determined from the Interpreter's own
+path rather than from whichever path a Listener happens to play.
 _Avoid_: online, active, broadcasting, up
 
 ### The people
