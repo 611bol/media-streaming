@@ -30,6 +30,16 @@ services:
     image: bluenviron/mediamtx:1
     container_name: mediamtx
     restart: unless-stopped
+    environment:
+      # The single most common failure in this project is this value being
+      # wrong: WHIP publishing dies as a silent five-second DTLS timeout with
+      # nothing useful in the logs. MTX_* env vars override mediamtx.yml, so
+      # each machine can set its own without editing tracked config:
+      #
+      #   LAN_IP=192.168.1.106 docker compose up -d
+      #
+      # The fallback is the production server's static IP in mediamtx.yml.
+      MTX_WEBRTCADDITIONALHOSTS: ${LAN_IP:-192.168.1.50}
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
       # Uncomment when recording is switched on (Q18):
