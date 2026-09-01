@@ -14,6 +14,59 @@ So this entire comparison is about **one leg only**: server → Listener, inside
 it is only a live question if the iPhone test in
 [`docs/issues/ios-opus-playback.md`](../issues/ios-opus-playback.md) fails.
 
+## Why not just publish AAC and skip the transcode entirely?
+
+The obvious question, and the answer is a hard constraint rather than a preference.
+
+**WHIP is WebRTC, and WebRTC has no AAC.** RFC 7874 (*WebRTC Audio Codec and Processing
+Requirements*) mandates exactly two: Opus and G.711 (PCMA/PCMU). AAC is not in the set,
+and no browser implements an AAC RTP payload for sending. Every major browser encodes
+microphone audio as Opus by default.
+
+MediaMTX confirms this from its own side. The complete list of audio codecs it advertises
+for **incoming** WHIP tracks (`internal/protocols/webrtc/inbound_track.go`) is:
+
+1. `audio/multiopus` — 3-8 channel Opus
+2. `audio/opus` — 48 kHz stereo, the one every browser actually picks
+3. `audio/G722`
+4. `audio/PCMU`, `audio/PCMA`
+5. `audio/L16` — uncompressed PCM
+
+**No AAC anywhere on that list.** Not an omission MediaMTX could fix; there is nothing for
+it to accept.
+
+### So what would AAC ingest actually require?
+
+Protocols that *do* carry AAC — RTMP, SRT, RTSP — are all publishable, and all three share
+one disqualifying property: **none can be published from a browser.** Choosing AAC ingest
+therefore means:
+
+- The Broadcast Page cannot exist. Publishing moves to a native tool on each Interpreter
+  Mac.
+- OBS does not rescue this. Its lack of an audio-only output mode applies to its RTMP
+  output too, not just WHIP — see [ADR 0002](../adr/0002-no-tls-for-listeners.md). You
+  would be building and maintaining a purpose-built native publisher for three machines,
+  driven by volunteers, to replace a web page.
+- As a side effect [ADR 0002](../adr/0002-no-tls-for-listeners.md) would collapse to "no
+  TLS anywhere", since without `getUserMedia` there is no secure-context requirement. That
+  is a genuine simplification, and it is not worth what it costs.
+
+WebCodecs can encode AAC in the browser, but it needs a transport to carry it — which
+means MoQ, rejected in [ADR 0003](../adr/0003-whip-in-ll-hls-out.md) on three independent
+grounds. G.711 is not an escape either: 8 kHz narrowband at 64 kbps is worse than Opus at
+32 kbps, and being neither AAC nor Opus it would still need transcoding for iOS.
+
+### The cost of keeping Opus, stated honestly
+
+One real thing is lost: **tandem coding.** Opus at 32 kbps decoded and re-encoded to AAC is
+two lossy passes where AAC end-to-end would be one. For a single speaking voice off a
+mixer line feed at these bitrates this is acceptable, but it is not free, and it is the
+strongest argument for the AAC-ingest side.
+
+It loses anyway. The transcode is one server-side process that costs nothing when idle;
+AAC ingest costs a native application on three machines and the loss of browser
+publishing, which is the whole shape of the Broadcast Page.
+
 ## Comparison
 
 | | **Opus** | **AAC-LC** |
