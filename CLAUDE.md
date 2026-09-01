@@ -17,6 +17,7 @@ break the design.
 | `docs/adr/0002` | **Listeners get plain HTTP, deliberately.** Read before touching TLS. |
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
+| `docs/adr/0005` | **RTSP is on again, deliberately.** Read before turning it back off. |
 | `docs/research/` | Primary-source research behind the above, with citations and an explicit unverified section. |
 | `docs/research/codecs.md` | Opus vs AAC. Why ingest has no codec choice, and what to do if iOS can't play Opus. |
 
@@ -41,6 +42,11 @@ must name the server's real LAN IP.
 Only the three Interpreter machines need `8443` and `8189/udp`. Listeners need `8080`
 alone, so the congregation's subnet should reach nothing else.
 
+MediaMTX also listens on `8554` for RTSP, over TCP only. It is published nowhere. It is
+the input the Opus → AAC transcode will read, from inside the MediaMTX container; the
+transcode itself is not built yet, so nothing reads it today. See ADR 0005, and do not add
+it to `docker-compose.yml`.
+
 ## Gotchas that cost real time
 
 - **`webrtcAdditionalHosts` must be the server's actual LAN IP.** Wrong value fails as a
@@ -58,6 +64,11 @@ alone, so the congregation's subnet should reach nothing else.
   Interpreter Mac.
 - **Adding a language is a two-file edit** — `paths:` in `mediamtx.yml` and
   `web/listen/channels.json`. Nothing enforces agreement; see ADR 0004 for why.
+- **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
+  `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
+  gather offers `127.0.0.1` first, which inside the publishing container is the publisher
+  itself. It fails as the same silent handshake timeout as a wrong `webrtcAdditionalHosts`,
+  from a completely different cause.
 
 ## Working on this
 
@@ -65,8 +76,17 @@ Validate a MediaMTX config change without disturbing the stack — it exits imme
 bad config, and logs exactly which listeners came up:
 
 ```sh
-docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1
+docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
 ```
+
+Or run the whole suite, which does that and then exercises the stack end to end:
+
+```sh
+./test/run.sh
+```
+
+The tests publish on `18080` and `18443`, and suffix their container names, so they run
+beside a stack left up for a service. They need Docker and nothing else.
 
 Push a test tone, when you need a Live Channel but have no interpreter. Its WHIP muxer
 rejects mono, so keep `-ac 2`:

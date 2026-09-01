@@ -12,11 +12,41 @@ logLevel: info
 # Every one of these is an open port and an attack surface we
 # have no use for. Defaults are all `true`, so this matters.
 
-rtsp: false        # default true
 rtmp: false        # default true
 srt: false         # default true
 moq: false         # default true — see docs/research/transports.md for why
 playback: false    # default false already; pinned so it stays off
+
+###############################################
+# RTSP — ON, and it used to be OFF. Do not turn it back off.
+#
+# `rtsp: false` sat in the block above, for the block's stated reason: an
+# open port we had no use for. We now have a use for it.
+#
+# The stream is Opus and Apple's HLS cannot decode Opus, so iPhone
+# Listeners hear silence. The fix is to transcode each Channel to AAC on
+# the server, and a transcode has to read the Live Channel back out of this
+# same server. RTSP is the only low-latency way in: reading the Channel
+# back over HLS would stack the whole playlist delay onto the transcode
+# input and roughly double end-to-end lag.
+#
+# The transcode itself is not built yet. This listener is the input it will
+# read from, and nothing reads it today.
+#
+# The attack surface did not come back. Exactly like the control API
+# above, docker-compose publishes this port nowhere, so only containers on
+# the private compose network reach it. Nothing on the LAN can.
+#
+# TCP only, on purpose. The UDP transport opens two further listeners, RTP
+# and RTCP, and the only reader this will ever have is a process inside this
+# very container.
+#
+# Full reasoning: docs/adr/0005-internal-rtsp-for-transcoding.md
+
+rtsp: true
+rtspAddress: :8554
+rtspTransports: [tcp]
+rtspEncryption: 'no'   # default; the stream never leaves the compose network
 
 ###############################################
 # Control API — MUST stay on loopback.

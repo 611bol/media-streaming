@@ -1,0 +1,46 @@
+# Test-only overlay. Layered on top of docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f test/docker-compose.test.yml ...
+#
+# It changes WebRTC candidate gathering, and nothing else that matters.
+# Production
+# advertises the server's real LAN IP, because the interpreter Macs are on
+# the LAN. The test publisher is a container on the compose network, and
+# 192.168.1.50 means nothing to it, so ICE would fail with the silent
+# five-second DTLS timeout this project keeps warning about.
+#
+# Gathering interface IPs gives the container its bridge address, which the
+# test publisher can reach directly. The gather is restricted to `eth0`
+# because ffmpeg's WHIP muxer tries only the first candidate it is offered,
+# and an unrestricted gather offers 127.0.0.1 first — which, inside the
+# publisher container, is the publisher itself. That fails as the same silent
+# handshake timeout, from a different cause.
+#
+# The container names and the published ports are also moved aside, so a test
+# run cannot collide with a stack the volunteer left running. The service
+# names are untouched, so the test publisher still reaches the server at
+# `mediamtx` exactly as Caddy does. The image and the config files are left
+# exactly as production runs them.
+#
+# MediaMTX publishes no port at all here. Production publishes 8189/udp for
+# the interpreter Macs on the LAN; the test publisher is on the compose
+# network and needs nothing published. That also keeps the test honest about
+# the ports this project does not publish.
+
+# `!override` on a list replaces it instead of appending to it. It needs
+# Docker Compose 2.24.4 or newer.
+
+services:
+  mediamtx:
+    container_name: mediamtx-test
+    environment:
+      MTX_WEBRTCIPSFROMINTERFACES: "yes"
+      MTX_WEBRTCIPSFROMINTERFACESLIST: "eth0"
+      MTX_WEBRTCADDITIONALHOSTS: ""
+    ports: !override []
+
+  caddy:
+    container_name: caddy-test
+    ports: !override
+      - "18080:8080"
+      - "18443:8443"

@@ -27,7 +27,10 @@ services:
       - "8080:8080"   # Listen Page (HTTP) — the congregation
 
   mediamtx:
-    image: bluenviron/mediamtx:1
+    # The -ffmpeg variant, not the base image. The Opus -> AAC transcode will
+    # run inside MediaMTX, as a process tied to a Channel's lifetime, so
+    # ffmpeg has to be on the media server's PATH. See ADR 0005.
+    image: bluenviron/mediamtx:1-ffmpeg
     container_name: mediamtx
     restart: unless-stopped
     environment:
@@ -45,10 +48,14 @@ services:
       # Uncomment when recording is switched on (Q18):
       # - ./recordings:/recordings
     ports:
-      # 8888 (HLS), 8889 (WHIP) and 9997 (API) are deliberately NOT
-      # published. Caddy reaches them over the compose network by service
+      # 8888 (HLS), 8889 (WHIP), 9997 (API) and 8554 (RTSP) are deliberately
+      # NOT published. Caddy reaches them over the compose network by service
       # name; nothing on the LAN can touch them at all. This is stronger
       # than the earlier loopback-binding plan.
+      #
+      # 8554 is the transcode's input and is read only by a process inside
+      # the mediamtx container. Publishing it would put a full media server
+      # on the congregation's network. Do not add it here. See ADR 0005.
       #
       # Uncomment ONLY if you need the control API from the host, e.g. to
       # toggle recording. Host-loopback only — never 0.0.0.0.
