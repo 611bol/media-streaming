@@ -31,13 +31,16 @@ CHANNEL=mandarin
 AAC=mandarin-aac
 LISTEN=http://localhost:18080
 TONE=mediastreaming-test-tone
+# The media server container, named by the test overlay. Two checks below
+# have to look inside it.
+SERVER=mediamtx-test
 
 # How many transcode processes the media server is running. The transcode is
 # a process with a lifetime, and two of this ticket's acceptance criteria are
 # about that lifetime rather than about audio, so they are not observable at
 # the Listener seam. This is the same exception the RTSP checks below make.
 transcodes_running() {
-	docker exec mediamtx-test ps 2>/dev/null | grep -c '[f]fmpeg' | tr -d ' '
+	docker exec "$SERVER" ps 2>/dev/null | grep -c '[f]fmpeg' | tr -d ' '
 }
 
 cleanup() {
@@ -226,7 +229,7 @@ assert_not_contains "a Live Channel is NOT readable over RTSP from off the priva
 # behaviour, which has a ticket of its own; this catches the two values being
 # swapped.
 path_config() {
-	docker exec mediamtx-test wget -qO- "http://127.0.0.1:9997/v3/config/paths/get/$1" 2>/dev/null
+	docker exec "$SERVER" wget -qO- "http://127.0.0.1:9997/v3/config/paths/get/$1" 2>/dev/null
 }
 
 INGEST_CONFIG=$(path_config "$CHANNEL")

@@ -53,8 +53,11 @@ Apple's HLS cannot decode Opus, so the server encodes a Live Channel a second ti
 AAC-LC. `mandarin` is encoded today; the other five are not yet.
 
 ```
-mandarin  ──runOnAvailable──►  ffmpeg  ──RTSP──►  mandarin-aac  ──LL-HLS──►  iPhone
- (Opus)                     (AAC-LC mono 64k)
+mandarin ──RTSP──► ffmpeg ──RTSP──► mandarin-aac ──LL-HLS──► iPhone
+ (Opus)      (AAC-LC mono 64k)
+
+   `runOnAvailable` on the mandarin path starts that ffmpeg when the
+   Interpreter goes Live, and stops it when the Channel stops.
 ```
 
 Four things about it cost real time if they are got wrong:
