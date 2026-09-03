@@ -87,8 +87,15 @@ the product, and should be deleted once the answer is recorded in ADR 0003.
 5. **The actual test:** open the same URL on a real iPhone on the same LAN.
 6. Record the iOS version and what each of the page's three sections reports.
 7. For the real error text, tether the iPhone to a Mac and use Safari →
-   Develop → [iPhone] → Web Inspector. `MEDIA_ERR_SRC_NOT_SUPPORTED` (code 4) is what an
-   undecodable codec looks like.
+   Develop → [iPhone] → Web Inspector.
+
+   **Expect code 3, not code 4.** This was written expecting
+   `MEDIA_ERR_SRC_NOT_SUPPORTED` (code 4), and the actual iOS result above was
+   `MEDIA_ERR_DECODE` (code 3). Code 4 turns out to have a different and much more
+   common cause on this stack — see
+   [`hls-playback-dies-on-rapid-replay.md`](hls-playback-dies-on-rapid-replay.md) — so
+   reading a code 4 as "this device cannot decode the codec" will send you after the
+   wrong fault.
 
 Test on the **oldest** iPhone anyone in the congregation plausibly still uses, not the
 newest — Opus-in-MP4 only arrived in iOS 17, and HLS is not MP4 anyway.

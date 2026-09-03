@@ -25,8 +25,37 @@ NETWORK="${PROJECT}_default"
 COMPOSE=(docker compose -p "$PROJECT" -f docker-compose.yml -f test/docker-compose.test.yml)
 FFMPEG_IMAGE=$(mediamtx_image)
 CHANNEL=mandarin
+# The AAC encoding of that same Channel. Not a Channel of its own: it carries
+# the same translation, it is absent from the Channel List, and a Listener
+# never chooses it by name.
+AAC=mandarin-aac
 LISTEN=http://localhost:18080
 TONE=mediastreaming-test-tone
+# The media server container, named by the test overlay. Two checks below
+# have to look inside it.
+SERVER=mediamtx-test
+
+# How many transcode processes the media server is running. The transcode is
+# a process with a lifetime, and two of this ticket's acceptance criteria are
+# about that lifetime rather than about audio, so they are not observable at
+# the Listener seam. This is the same exception the RTSP checks below make.
+transcodes_running() {
+	docker exec "$SERVER" ps 2>/dev/null | grep -c '[f]fmpeg' | tr -d ' '
+}
+
+# The conditions the waits below are waiting for, named so that a wait reads as
+# the thing it is waiting for rather than as a loop.
+served_playlist() {
+	curl -sfL --max-time 3 "$1" | grep -q '#EXTM3U'
+}
+
+answers_404() {
+	[ "$(curl -sL -o /dev/null -w '%{http_code}' --max-time 3 "$1")" = 404 ]
+}
+
+no_transcode_running() {
+	[ "$(transcodes_running)" = "0" ]
+}
 
 cleanup() {
 	docker rm -f "$TONE" >/dev/null 2>&1
@@ -43,10 +72,7 @@ if ! "${COMPOSE[@]}" up -d >/dev/null 2>&1; then
 	exit 1
 fi
 
-for _ in $(seq 30); do
-	if curl -sf -o /dev/null --max-time 2 "$LISTEN/channels.json"; then break; fi
-	sleep 1
-done
+poll_until 30 curl -sf -o /dev/null --max-time 2 "$LISTEN/channels.json"
 
 # --- with nobody publishing --------------------------------------------
 
@@ -58,6 +84,10 @@ assert_http_status "an idle Channel is 404, so the Listen Page can say 'not broa
 
 CHANNEL_COUNT=$(curl -s --max-time 5 "$LISTEN/channels.json" | grep -o '"id"' | wc -l | tr -d ' ')
 assert_eq "the Channel List still offers six Channels" "$CHANNEL_COUNT" "6"
+
+# The transcode is publisher-driven, so with no Interpreter it must not exist.
+# A process left running between services burns CPU for an audience of nobody.
+assert_eq "no transcode runs while no Interpreter is Live" "$(transcodes_running)" "0"
 
 # The RTSP listener is internal. Nothing on the host or the LAN may reach it.
 PUBLISHED=$("${COMPOSE[@]}" port mediamtx 8554 2>/dev/null)
@@ -82,14 +112,8 @@ docker run --rm -d --name "$TONE" --network "$NETWORK" --entrypoint ffmpeg "$FFM
 # Wait for the master playlist itself, not merely for a response. MediaMTX
 # answers the moment a publisher connects, with a cookie redirect, well before
 # the muxer has written a segment. Polling the status alone races that.
-LIVE=no
-for _ in $(seq 40); do
-	if curl -sfL --max-time 3 "$LISTEN/hls/$CHANNEL/index.m3u8" | grep -q '#EXTM3U'; then
-		LIVE=yes
-		break
-	fi
-	sleep 1
-done
+LIVE=yes
+poll_until 40 served_playlist "$LISTEN/hls/$CHANNEL/index.m3u8" || LIVE=no
 
 # A test tone that never goes Live makes every assertion below fail for the
 # same uninformative reason, so say so once and show what the publisher did.
@@ -122,6 +146,58 @@ else
 	fi
 fi
 
+# --- the AAC encoding of that same Channel ------------------------------
+#
+# The Channel is Opus, and Apple's HLS cannot decode Opus, so iPhone Listeners
+# hear silence. The server therefore encodes the Live Channel a second time as
+# AAC. Everything below is asserted at the Listener seam, because that is where
+# an iPhone meets it.
+
+# The transcode starts when the Channel becomes available, so its playlist
+# appears a little after the Channel's own. Poll for the playlist itself, for
+# the same reason the Opus poll above does.
+poll_until 40 served_playlist "$LISTEN/hls/$AAC/index.m3u8"
+
+AAC_MASTER=$(curl -sL --max-time 20 "$LISTEN/hls/$AAC/index.m3u8")
+assert_contains "the AAC encoding serves a master playlist" "$AAC_MASTER" "#EXTM3U"
+assert_contains "the AAC encoding declares AAC-LC, which an iPhone can decode" \
+	"$AAC_MASTER" "mp4a.40.2"
+assert_not_contains "the AAC encoding carries no Opus" "$AAC_MASTER" "opus"
+
+AAC_VARIANT=$(printf '%s\n' "$AAC_MASTER" | tr -d '\r' | grep -v '^#' | grep -v '^$' | tail -n 1)
+if [ -z "$AAC_VARIANT" ]; then
+	_fail "the AAC variant playlist is fetchable" "the master playlist named no variant"
+	_fail "the AAC initialisation segment is fetchable, so the muxer produced real output" \
+		"the master playlist named no variant"
+else
+	assert_http_status "the AAC variant playlist is fetchable" \
+		"$LISTEN/hls/$AAC/$AAC_VARIANT" 200
+
+	AAC_INIT=$(curl -sL --max-time 10 "$LISTEN/hls/$AAC/$AAC_VARIANT" |
+		sed -n 's/.*#EXT-X-MAP:URI="\([^"]*\)".*/\1/p' | head -n 1)
+	if [ -z "$AAC_INIT" ]; then
+		_fail "the AAC initialisation segment is fetchable, so the muxer produced real output" \
+			"the variant playlist named no initialisation segment"
+	else
+		assert_http_status "the AAC initialisation segment is fetchable, so the muxer produced real output" \
+			"$LISTEN/hls/$AAC/$AAC_INIT" 200
+	fi
+fi
+
+# Exactly one. The trigger that starts the transcode is attached to the
+# Channel and to nothing else. Were it attached globally, or by a pattern, the
+# AAC path becoming available would start a transcode of the AAC path, whose
+# output would start another, without end.
+assert_eq "exactly one transcode runs, so nothing transcodes its own output" \
+	"$(transcodes_running)" "1"
+
+# The same fact from the outside: an encoding of the encoding does not exist.
+# Its path is not configured at all, which MediaMTX answers with an error
+# rather than the 404 an idle Channel gets, so assert on the body instead of
+# the status: what matters is that no playlist comes back.
+RECURSED=$(curl -sL --max-time 10 "$LISTEN/hls/$AAC-aac/index.m3u8")
+assert_not_contains "an encoding of the encoding is not served" "$RECURSED" "#EXTM3U"
+
 # The internal RTSP listener has to be present and carrying a Live Channel,
 # and has to stay unreachable from anywhere else. Reading it from a container
 # on the compose network is the only way to observe that pair of facts.
@@ -140,5 +216,51 @@ PROBE_HOST=$(docker run --rm --entrypoint ffprobe "$FFMPEG_IMAGE" \
 	"rtsp://host.docker.internal:8554/$CHANNEL" 2>&1)
 assert_not_contains "a Live Channel is NOT readable over RTSP from off the private network" \
 	"$PROBE_HOST" "opus"
+
+# --- publisher override, by path role -----------------------------------
+#
+# The two roles want opposite answers, and getting them the wrong way round is
+# silent. On a Channel the second publisher is a person, so refusing them
+# keeps a Live Interpreter from being cut off mid-sentence. On the AAC path
+# the second publisher is the transcode restarting against its own stale
+# session, so refusing it would leave the Interpreter Live while every
+# Listener heard silence.
+#
+# Asserted against the running server's effective configuration, over the
+# control API from inside the container. That is one step short of proving the
+# behaviour, which has a ticket of its own; this catches the two values being
+# swapped.
+path_config() {
+	docker exec "$SERVER" wget -qO- "http://127.0.0.1:9997/v3/config/paths/get/$1" 2>/dev/null
+}
+
+INGEST_CONFIG=$(path_config "$CHANNEL")
+AAC_CONFIG=$(path_config "$AAC")
+
+assert_contains "an Interpreter cannot be displaced on their Channel" \
+	"$INGEST_CONFIG" '"overridePublisher":false'
+assert_contains "the transcode can retake its own AAC path after a restart" \
+	"$AAC_CONFIG" '"overridePublisher":true'
+
+# --- after the Interpreter stops ----------------------------------------
+#
+# The transcode's lifetime is the Interpreter's, not a Listener's. When the
+# Channel stops, the process it started must stop with it.
+
+echo
+echo "== after the Interpreter stops"
+
+docker stop -t 5 "$TONE" >/dev/null 2>&1
+
+# The publisher is killed rather than asked to leave, so MediaMTX waits out
+# the WebRTC session before the Channel goes away. Poll for that.
+poll_until 60 answers_404 "$LISTEN/hls/$CHANNEL/index.m3u8"
+
+assert_http_status "a stopped Channel is 404 again, so 'not broadcasting' still reads correctly" \
+	"$LISTEN/hls/$CHANNEL/index.m3u8" 404
+
+# Give the hook a moment to reap the process it started.
+poll_until 20 no_transcode_running
+assert_eq "the transcode stops with the Interpreter" "$(transcodes_running)" "0"
 
 summary "stack-test"

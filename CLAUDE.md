@@ -43,9 +43,35 @@ Only the three Interpreter machines need `8443` and `8189/udp`. Listeners need `
 alone, so the congregation's subnet should reach nothing else.
 
 MediaMTX also listens on `8554` for RTSP, over TCP only. It is published nowhere. It is
-the input the Opus → AAC transcode will read, from inside the MediaMTX container; the
-transcode itself is not built yet, so nothing reads it today. See ADR 0005, and do not add
-it to `docker-compose.yml`.
+both the input and the output of the Opus → AAC transcode, which runs as an ffmpeg
+process inside the MediaMTX container. See ADR 0005, and do not add it to
+`docker-compose.yml`.
+
+## The AAC transcode
+
+Apple's HLS cannot decode Opus, so the server encodes a Live Channel a second time as
+AAC-LC. `mandarin` is encoded today; the other five are not yet.
+
+```
+mandarin ──RTSP──► ffmpeg ──RTSP──► mandarin-aac ──LL-HLS──► iPhone
+ (Opus)      (AAC-LC mono 64k)
+
+   `runOnAvailable` on the mandarin path starts that ffmpeg when the
+   Interpreter goes Live, and stops it when the Channel stops.
+```
+
+Four things about it cost real time if they are got wrong:
+
+- **`runOnAvailable`, not `runOnDemand`.** The trigger is the Interpreter, not a Listener.
+  On-demand would hold the first Listener of the service waiting for ffmpeg to start.
+- **The trigger belongs to the ingest path alone.** Move it into `pathDefaults`, or onto a
+  pattern that matches everything, and the AAC path becoming available triggers a
+  transcode of the AAC path. The server then transcodes its own output without end.
+- **`overridePublisher` is inverted on the AAC path,** to `true`. There the second
+  publisher is the transcode restarting against its own stale session, not a person.
+  It stays `false` on every ingest path, where the second publisher is a person.
+- **`-aac` paths go in `mediamtx.yml` only, never in `channels.json`.** They are second
+  encodings of a Channel, not Channels.
 
 ## Gotchas that cost real time
 
@@ -63,7 +89,8 @@ it to `docker-compose.yml`.
   boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
   Interpreter Mac.
 - **Adding a language is a two-file edit** — `paths:` in `mediamtx.yml` and
-  `web/listen/channels.json`. Nothing enforces agreement; see ADR 0004 for why.
+  `web/listen/channels.json`. Nothing enforces agreement; see ADR 0004 for why. A Channel
+  that needs iPhone Listeners takes a third edit: its `-aac` path, in `mediamtx.yml` only.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -111,7 +138,8 @@ lag, raise it if phones stutter on a congested access point. Budget ~53 kbps per
 
 Infrastructure is built and exercised end to end: WHIP ingest accepted audio-only, LL-HLS
 served master → variant → init segment over plain HTTP, MediaMTX confirmed unreachable
-from the LAN.
+from the LAN. `mandarin` also serves an AAC encoding, which `./test/run.sh` exercises from
+publish to initialisation segment. The other five Channels are Opus only.
 
 **No client code exists.** `web/broadcast/index.html` and `web/listen/index.html` are
 one-line placeholders and there is no JavaScript in the project. Still to build:
@@ -155,7 +183,9 @@ fine for proving the ingest path is up, and misleading for anything else: an OBS
 not exercise the audio-only stream shape, the per-Listener bandwidth budget, or the
 codec set that production actually uses. For those, use the ffmpeg test tone above.
 
-⚠️ **The stream is Opus, and Apple's HLS does not support Opus. Confirmed on hardware.**
+⚠️ **The Channel itself is Opus, and Apple's HLS does not support Opus. Confirmed on
+hardware.** The AAC transcode above answers this, and `mandarin` is served in AAC today.
+The Listen Page does not exist yet, so no iPhone reaches that encoding in practice.
 Tested on a real iPhone running **iOS 26.6**: native playback fails with
 `MEDIA_ERR_DECODE`, and the device reports no Opus support
 (`canPlayType('audio/mp4; codecs="opus"')` → empty) while AAC returns `probably`.
