@@ -120,11 +120,12 @@ pathDefaults:
 ###############################################
 # Channels.
 #
-# One entry per language. A path that is not listed here cannot be
-# published to at all — note there is deliberately NO `all_others`
-# entry, which is what upstream ships by default. That means a typo
-# in a broadcast URL fails loudly instead of silently creating a
-# phantom channel nobody is listening to.
+# One path, per language, all six enumerated literally inside a single
+# regular-expression key. A path that does not match one of the six names
+# cannot be published to at all — note there is deliberately NO `all_others`
+# entry, which is what upstream ships by default. That means a typo in a
+# broadcast URL fails loudly instead of silently creating a phantom channel
+# nobody is listening to.
 #
 # KEEP IN SYNC with channels.json, which is what Listeners actually
 # see. These are two separate lists and nothing enforces agreement.
@@ -134,13 +135,33 @@ pathDefaults:
 # A Listener never picks one from a list.
 
 paths:
-  mandarin:
+  # The six Channels, named literally inside one regular expression instead
+  # of six separate entries. A `~`-prefixed key is a MediaMTX regex path
+  # name (https://mediamtx.org/docs/references/configuration-file: "it's
+  # possible to use regular expressions by using a tilde as prefix, for
+  # example '~^(test1|test2)$' will match both 'test1' and 'test2'"), so
+  # this still enumerates every name by hand — a seventh, mistyped name
+  # never matches, exactly as a missing literal entry would refuse it.
+  #
+  # The trailing `$` is load-bearing: without it this pattern would also
+  # match `mandarin-aac`, `cantonese-aac`, and so on, and the comment on
+  # `runOnAvailable` below explains why that is fatal.
+  "~^(mandarin|cantonese|english|tagalog|indonesian|japanese)$":
     record: false
 
-    # Opus -> AAC. Apple's HLS cannot decode Opus, so an iPhone Listener on
-    # this Channel hears nothing at all. This encodes the same translation a
-    # second time, as AAC, into the path below. It is not a new Channel: it is
-    # absent from channels.json and no Listener picks it from a list.
+    # Opus -> AAC, once, for whichever of the six Channels just went Live.
+    # Apple's HLS cannot decode Opus, so an iPhone Listener on any Channel
+    # hears nothing at all without this. This encodes the same translation a
+    # second time, as AAC, into a `-aac` path below. It is not a new Channel:
+    # it is absent from channels.json and no Listener picks it from a list.
+    #
+    # `$MTX_PATH` is the actual path name MediaMTX matched — "mandarin",
+    # "cantonese", whichever Channel just triggered this — substituted into
+    # one command shared by all six, so the command exists once, not six
+    # times. (`$G1` names the same value here, since the whole alternation
+    # is one capture group; `$MTX_PATH` is used because the one-Channel
+    # version of this file already used it, and it does not depend on how
+    # many groups the pattern has.)
     #
     # `runOnAvailable` and NOT `runOnDemand`, deliberately. On-demand is fired
     # by a reader, which would hold the first Listener of the service waiting
@@ -150,10 +171,12 @@ paths:
     # first phone asks for it. MediaMTX kills the process when the Channel
     # stops, so nothing runs between services.
     #
-    # This key lives on THIS path and must never move into `pathDefaults` or
-    # onto a pattern that matches everything. The AAC path below also becomes
-    # ready, so a global trigger would transcode the server's own output, on
-    # and on. That is the easiest way to get this change badly wrong.
+    # This key lives on THIS pattern and must never move into `pathDefaults`
+    # or onto a pattern that also matches the `-aac` paths below (see the `$`
+    # anchor above). Either mistake makes the AAC path becoming available
+    # trigger a transcode of the AAC path, and the server transcodes its own
+    # output, on and on. That is the easiest way to get this change badly
+    # wrong.
     #
     # The input is read over RTSP on loopback INSIDE this container (ADR
     # 0005), because reading the Channel back over HLS would stack the whole
@@ -171,8 +194,10 @@ paths:
       -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/$MTX_PATH-aac
     runOnAvailableRestart: true
 
-  # The AAC encoding of `mandarin`. Written by the process above, read by
-  # Listeners over LL-HLS exactly like any other path.
+  # The AAC encoding of each Channel above. Written by the one transcode
+  # command, read by Listeners over LL-HLS exactly like any other path. One
+  # entry per Channel, because each is a distinct path a Listener's player
+  # opens — the sharing lives in the command above, not in these entries.
   #
   # `overridePublisher: true` here, against the global default, and the
   # difference is on purpose. On a Channel the second publisher is a person,
@@ -183,17 +208,21 @@ paths:
   mandarin-aac:
     record: false
     overridePublisher: true
-
-  cantonese:
+  cantonese-aac:
     record: false
-  english:
+    overridePublisher: true
+  english-aac:
     record: false
-  tagalog:
+    overridePublisher: true
+  tagalog-aac:
     record: false
-  indonesian:
+    overridePublisher: true
+  indonesian-aac:
     record: false
-  japanese:
+    overridePublisher: true
+  japanese-aac:
     record: false
+    overridePublisher: true
 
   # Recording (Q18): flip `record: true` on a path above, or patch it at
   # runtime via POST /v3/config/paths/patch/{name} with no restart.

@@ -46,26 +46,47 @@ is not a fault — see the `Live` entry in `CONTEXT.md`.
 
 ## Procedure to add a Channel
 
-1. Add the path to `mediamtx.yml`:
-   ```yaml
-   paths:
-     <id>:
-       record: false
-   ```
+Since #4, every Channel gets an AAC encoding, and that transcode command is shared by all
+six Channels through one regular-expression path in `mediamtx.yml` rather than repeated per
+Channel. So a new Channel touches `mediamtx.yml` in two spots, not one — still a hand-authored
+edit, still no code, but worth spelling out so the second spot isn't missed.
+
+1. Add the id to `mediamtx.yml`, in two places:
+   - the alternation that names every ingest Channel, so the new id is accepted for
+     publishing and gets the AAC transcode for free:
+     ```yaml
+     paths:
+       "~^(mandarin|cantonese|english|tagalog|indonesian|japanese|<id>)$":
+         record: false
+         runOnAvailable: ...   # unchanged — one command, shared by every name above
+         runOnAvailableRestart: true
+     ```
+   - a new `<id>-aac` entry, so the transcode's output has a path to land on:
+     ```yaml
+       <id>-aac:
+         record: false
+         overridePublisher: true
+     ```
+   Forgetting the first bullet makes the new Channel Opus-only, silently — its own Listeners
+   just never hear it on an iPhone. Forgetting the second makes the transcode fail to start,
+   loudly, in the MediaMTX log.
 2. Add the matching entry to `web/listen/channels.json`:
    ```json
    { "id": "<id>", "label": "<native script>", "labelEn": "<English name>" }
    ```
+   The `-aac` path is not a Channel and does NOT get an entry here — see the note on `-aac`
+   paths above.
 3. Validate the config without disturbing the running stack — it exits immediately on a
    bad config:
    ```sh
-   docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1
+   docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
    ```
 4. `docker compose up -d mediamtx`. (`./web` is a bind mount and updates live; only
    `Caddyfile` changes need a `restart caddy`.)
 5. Prove the round trip with the test tone from CLAUDE.md, substituting the new `<id>`,
    then confirm `curl -sL http://localhost:8080/hls/<id>/index.m3u8` returns 200 with
-   `CODECS="opus"`.
+   `CODECS="opus"`, and `curl -sL http://localhost:8080/hls/<id>-aac/index.m3u8` returns 200
+   with `CODECS="mp4a.40.2"` once the transcode has started.
 
 ## Optional hardening
 
