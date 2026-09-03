@@ -1,5 +1,6 @@
 # HLS playback dies on a rapid pause-and-play, and the error looks like a codec fault
 
+**Tracked as:** [#18](https://github.com/611bol/media-streaming/issues/18)
 **Labels:** listen-page, needs-real-device
 **Relates to:** #12 (the Listen Page's failure states), [`ios-opus-playback.md`](ios-opus-playback.md)
 
@@ -110,6 +111,9 @@ ticket has to handle:
   surfacing the error.
 
 ## Acceptance
+
+Tracked on [#18](https://github.com/611bol/media-streaming/issues/18). This file holds the
+evidence; the issue holds the state.
 
 - [ ] The same double-click tested on a real iPhone, on both encodings, and the result
       recorded here.
