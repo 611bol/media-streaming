@@ -8,15 +8,15 @@
     "inputLabel": "Audio input",
     "levelLabel": "Input level",
     "goLive": "Go live",
-    "stop": "Stop broadcasting",
-    "statusIdle": "You are not broadcasting.",
+    "stop": "Stop",
+    "statusIdle": "You are not live.",
     "statusStarting": "Connecting to the server.",
     "statusLive": "You are live. The congregation can hear you.",
     "occupied": "Someone is already broadcasting on this channel. If you wish to broadcast, you have to request them to end their session first.",
-    "connectionFailed": "The connection to the server failed. You are not broadcasting. Press Go live to try again.",
+    "connectionFailed": "The connection to the server failed. You are not live. Press Go live to try again.",
     "noMicrophone": "This page was given no microphone. Allow the microphone in the browser, then reload the page.",
     "channelsUnavailable": "The channel list could not be loaded. Reload the page.",
-    "occupancyUnknown": "The page cannot tell whether this channel is free. The server refuses a second broadcaster in any case.",
+    "occupancyUnknown": "The page cannot tell whether this channel is free. The server allows only one person on a channel in any case.",
     "recoveryNote": "If your browser has just crashed, your own channel stays occupied for about thirty seconds. Wait, then try again."
   },
   "zh-Hans": {
@@ -36,7 +36,7 @@
     "connectionFailed": "与服务器的连接失败。您没有在广播。请按「开始广播」重试。",
     "noMicrophone": "本页面没有获得麦克风。请在浏览器中允许使用麦克风，然后重新加载页面。",
     "channelsUnavailable": "无法加载频道列表。请重新加载页面。",
-    "occupancyUnknown": "页面无法确定这个频道是否空闲。无论如何，服务器都会拒绝第二位广播者。",
+    "occupancyUnknown": "页面无法确定这个频道是否空闲。无论如何，服务器都只允许一个人使用一个频道。",
     "recoveryNote": "如果您的浏览器刚刚崩溃，您自己的频道会保持占用约三十秒。请稍候再试。"
   },
   "zh-Hant": {
@@ -56,7 +56,7 @@
     "connectionFailed": "同伺服器嘅連接失敗。你冇喺度廣播。請㩒「開始廣播」再試。",
     "noMicrophone": "呢個頁面攞唔到麥克風。請喺瀏覽器允許使用麥克風，然後重新載入頁面。",
     "channelsUnavailable": "無法載入頻道清單。請重新載入頁面。",
-    "occupancyUnknown": "呢個頁面無法確定呢個頻道係咪空閒。無論點樣，伺服器都會拒絕第二位廣播者。",
+    "occupancyUnknown": "呢個頁面無法確定呢個頻道係咪空閒。無論點樣，伺服器都只容許一個人用一個頻道。",
     "recoveryNote": "如果你嘅瀏覽器啱啱當咗機，你自己嘅頻道會維持佔用大約三十秒。請等一陣再試。"
   },
   "tl": {
@@ -76,7 +76,7 @@
     "connectionFailed": "Nabigo ang koneksyon sa server. Hindi ka nagbo-broadcast. Pindutin ang Magsimula upang subukan muli.",
     "noMicrophone": "Walang mikropono ang naibigay sa pahinang ito. Payagan ang mikropono sa browser, pagkatapos ay i-reload ang pahina.",
     "channelsUnavailable": "Hindi ma-load ang listahan ng channel. I-reload ang pahina.",
-    "occupancyUnknown": "Hindi matukoy ng pahina kung libre ang channel na ito. Tatanggihan pa rin ng server ang pangalawang broadcaster.",
+    "occupancyUnknown": "Hindi matukoy ng pahina kung libre ang channel na ito. Isang tao lang ang pinapayagan ng server sa bawat channel.",
     "recoveryNote": "Kung nag-crash lang ang iyong browser, mananatiling okupado ang sarili mong channel nang mga tatlumpung segundo. Maghintay, pagkatapos ay subukan muli."
   },
   "id": {
@@ -96,7 +96,7 @@
     "connectionFailed": "Koneksi ke server gagal. Anda tidak sedang menyiarkan. Tekan Mulai siaran untuk mencoba lagi.",
     "noMicrophone": "Halaman ini tidak diberi mikrofon. Izinkan mikrofon di peramban, lalu muat ulang halaman.",
     "channelsUnavailable": "Daftar saluran tidak dapat dimuat. Muat ulang halaman.",
-    "occupancyUnknown": "Halaman tidak dapat memastikan apakah saluran ini kosong. Server tetap menolak penyiar kedua.",
+    "occupancyUnknown": "Halaman tidak dapat memastikan apakah saluran ini kosong. Server hanya mengizinkan satu orang di satu saluran.",
     "recoveryNote": "Jika peramban Anda baru saja berhenti bekerja, saluran Anda sendiri tetap terisi sekitar tiga puluh detik. Tunggu, lalu coba lagi."
   },
   "ja": {
@@ -116,7 +116,7 @@
     "connectionFailed": "サーバーへの接続に失敗しました。配信は行われていません。「配信を開始」を押して、もう一度お試しください。",
     "noMicrophone": "このページはマイクを取得できませんでした。ブラウザでマイクの使用を許可してから、ページを再読み込みしてください。",
     "channelsUnavailable": "チャンネル一覧を読み込めませんでした。ページを再読み込みしてください。",
-    "occupancyUnknown": "このチャンネルが空いているかどうかを、このページでは判断できません。いずれにせよ、サーバーは二人目の配信者を拒否します。",
+    "occupancyUnknown": "このチャンネルが空いているかどうかを、このページでは判断できません。いずれにせよ、サーバーは一つのチャンネルに一人しか許可しません。",
     "recoveryNote": "ブラウザが今クラッシュした場合、ご自分のチャンネルは約三十秒間、使用中のままになります。少し待ってから、もう一度お試しください。"
   }
 }

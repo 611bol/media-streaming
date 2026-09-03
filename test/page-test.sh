@@ -202,6 +202,12 @@ assert_not_contains "the audio inputs are named as the machine names them, not b
 assert_eq "the level meter keeps reading the input, so a live input never looks dead" \
 	"$(probe_value "$CONTROLS" levelIsRead)" "true"
 
+# Nothing is occupied here, so the button an Interpreter came to press must be
+# pressable. The occupied case is asserted further down; this is the other half
+# of it, and without it a page that disabled the button always would pass.
+assert_eq "the go-live button is enabled on a free Channel" \
+	"$(probe_value "$CONTROLS" goLiveDisabled)" "false"
+
 # --- an Interpreter goes Live --------------------------------------------
 
 echo

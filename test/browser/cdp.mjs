@@ -209,7 +209,6 @@ class Browser {
 				const text =
 					message.params.exceptionDetails?.exception?.description ??
 					message.params.exceptionDetails?.text;
-				process.stderr?.write?.("");
 				console.error(`  [page error] ${text}`);
 			}
 		});

@@ -31,7 +31,7 @@ playback: false    # default false already; pinned so it stays off
 # input and roughly double end-to-end lag.
 #
 # The transcode reads this listener, and writes its AAC result back to it.
-# One Channel is encoded so far; see the `mandarin` path below.
+# Every Channel is encoded; see the ingest pattern under `paths` below.
 #
 # The attack surface did not come back. Exactly like the control API
 # above, docker-compose publishes this port nowhere, so only containers on
