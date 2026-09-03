@@ -8,14 +8,17 @@ Six Channels exist: Mandarin, Cantonese, English, Tagalog, Indonesian, and Japan
 
 ## Status
 
-The infrastructure works end to end. **No client code exists yet.**
-`web/broadcast/index.html` and `web/listen/index.html` are one-line placeholders.
+The infrastructure works end to end, and **the Broadcast Page is built**. An Interpreter
+opens it, picks an audio input, picks a Channel, and goes Live. The page is translated
+into all six languages. **The Listen Page does not exist yet**;
+`web/listen/index.html` is still a one-line placeholder.
 
-⚠️ **iPhone Listeners still hear nothing, but the server side of the remedy exists.** A
-Channel is Opus, and Apple's HLS cannot decode Opus. The server now encodes `mandarin` a
-second time as Advanced Audio Coding (AAC), which an iPhone can decode. The other five
-Channels are Opus only, and no page plays the AAC encoding yet, so no Listener reaches it.
-See `docs/issues/ios-opus-playback.md`.
+⚠️ **iPhone Listeners still hear nothing, but the whole server side of the remedy exists.**
+A Channel is Opus, and Apple's HLS cannot decode Opus. The server now encodes every
+Channel a second time as Advanced Audio Coding (AAC), which an iPhone can decode. No page
+plays the AAC encoding yet, so no Listener reaches it. See
+`docs/issues/ios-opus-playback.md`, and `docs/adr/0006` for why every Listener will play
+AAC rather than only iPhones.
 
 ## Architecture
 
@@ -111,7 +114,14 @@ Run the full suite. It validates the config, then exercises the stack end to end
 ```
 
 The tests publish on `18080` and `18443` and suffix their container names. So they run
-beside a stack that is up for a service. They need Docker and nothing else.
+beside a stack that is up for a service. They run one after another, so they never contend
+for those ports.
+
+Three scripts run, at three seams. `test/config-test.sh` runs the media server against
+`mediamtx.yml`. `test/stack-test.sh` reads playlists through Caddy, as a phone does.
+`test/page-test.sh` drives a real browser at both origins and asserts what a page shows a
+person. The first two need Docker and nothing else. The third also needs `certs/`, and a
+browser image that it fetches once.
 
 Validate a MediaMTX config change alone. The server exits at once on a bad config:
 
@@ -140,13 +150,17 @@ Budget about 53 kilobits per second for each Listener.
 
 ## Add a language
 
-A new language is a two-file edit. Nothing enforces agreement between the two files, so do
-both:
+A new language is a two-file edit, and `mediamtx.yml` is touched twice. Nothing enforces
+agreement between the two files, so do all three steps:
 
-1. Add the path to `paths:` in `mediamtx.yml`.
-2. Add the entry to `web/listen/channels.json`.
+1. Add the name to the ingest pattern's alternation in `mediamtx.yml`, so the Channel may
+   be published to and gets its AAC encoding from the one shared transcode command.
+2. Add a matching `<id>-aac` path in `mediamtx.yml`, so that encoding has somewhere to
+   land. It is not a Channel, so it goes nowhere else.
+3. Add the entry to `web/listen/channels.json`.
 
 `docs/adr/0004` explains why the list is duplicated by hand.
+`docs/issues/adding-languages.md` gives the full procedure.
 
 ## Gotchas that cost real time
 
@@ -178,5 +192,6 @@ would break the design.
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the slower playback transport won. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand. |
 | `docs/adr/0005` | RTSP is on again, deliberately. Read before you turn it back off. |
+| `docs/adr/0006` | Every Listener plays AAC, Android included. Read before you serve Opus. |
 | `docs/research/` | Primary-source research, with citations. |
 | `docs/issues/` | Open problems, including the iOS Opus failure. |

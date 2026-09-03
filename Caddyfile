@@ -39,6 +39,24 @@ https://:8443 {
 		}
 	}
 
+	# The Channel List, served here from the one copy of it. Both pages build
+	# their Channel dropdown from the same hand-authored file, per ADR 0004, and
+	# a second copy under /srv/broadcast would be a second list to keep in sync
+	# — the exact cost that ADR warns about. So this origin is given a route to
+	# the file rather than a copy of it.
+	handle /channels.json {
+		root * /srv/listen
+		file_server
+	}
+
+	# The words both pages show, and the mechanism that picks a language. One
+	# copy, mirrored onto both origins, so that a translator works once and a
+	# message shared by the two pages is worded once.
+	handle /shared/* {
+		root * /srv
+		file_server
+	}
+
 	handle {
 		root * /srv/broadcast
 		file_server
@@ -62,6 +80,13 @@ http://:8080 {
 		reverse_proxy mediamtx:8888 {
 			header_down Location "^/(.*)$" "/hls/$1"
 		}
+	}
+
+	# The same shared words this origin's own page uses. See the note on the
+	# matching route in the broadcast site above.
+	handle /shared/* {
+		root * /srv
+		file_server
 	}
 
 	handle {

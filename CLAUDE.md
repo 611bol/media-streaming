@@ -18,6 +18,7 @@ break the design.
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
 | `docs/adr/0005` | **RTSP is on again, deliberately.** Read before turning it back off. |
+| `docs/adr/0006` | **Every Listener plays AAC, including Android.** Read before serving Opus to anyone. |
 | `docs/research/` | Primary-source research behind the above, with citations and an explicit unverified section. |
 | `docs/research/codecs.md` | Opus vs AAC. Why ingest has no codec choice, and what to do if iOS can't play Opus. |
 
@@ -50,23 +51,28 @@ process inside the MediaMTX container. See ADR 0005, and do not add it to
 ## The AAC transcode
 
 Apple's HLS cannot decode Opus, so the server encodes a Live Channel a second time as
-AAC-LC. `mandarin` is encoded today; the other five are not yet.
+AAC-LC. All six Channels are encoded, and **every Listener plays the AAC encoding on every
+device** — see ADR 0006 before serving Opus to anyone.
 
 ```
-mandarin ──RTSP──► ffmpeg ──RTSP──► mandarin-aac ──LL-HLS──► iPhone
- (Opus)      (AAC-LC mono 64k)
+<channel> ──RTSP──► ffmpeg ──RTSP──► <channel>-aac ──LL-HLS──► phone
+  (Opus)      (AAC-LC mono 64k)
 
-   `runOnAvailable` on the mandarin path starts that ffmpeg when the
-   Interpreter goes Live, and stops it when the Channel stops.
+   One `runOnAvailable` command, on one regular-expression path that names
+   all six Channels literally, starts an ffmpeg for whichever Channel goes
+   Live, and stops it when that Channel stops. `$MTX_PATH` puts the Channel
+   name into the one shared command, so it exists once and not six times.
 ```
 
 Four things about it cost real time if they are got wrong:
 
 - **`runOnAvailable`, not `runOnDemand`.** The trigger is the Interpreter, not a Listener.
   On-demand would hold the first Listener of the service waiting for ffmpeg to start.
-- **The trigger belongs to the ingest path alone.** Move it into `pathDefaults`, or onto a
-  pattern that matches everything, and the AAC path becoming available triggers a
-  transcode of the AAC path. The server then transcodes its own output without end.
+- **The trigger belongs to the ingest pattern alone, and its `$` anchor is load-bearing.**
+  Move it into `pathDefaults`, or drop the `$` from
+  `~^(mandarin|cantonese|...|japanese)$`, and the pattern also matches `mandarin-aac`. The
+  AAC path becoming available then triggers a transcode of the AAC path, and the server
+  transcodes its own output without end.
 - **`overridePublisher` is inverted on the AAC path,** to `true`. There the second
   publisher is the transcode restarting against its own stale session, not a person.
   It stays `false` on every ingest path, where the second publisher is a person.
@@ -88,9 +94,14 @@ Four things about it cost real time if they are got wrong:
 - **`certs/` holds an openssl self-signed placeholder**, generated only so the stack would
   boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
   Interpreter Mac.
-- **Adding a language is a two-file edit** — `paths:` in `mediamtx.yml` and
-  `web/listen/channels.json`. Nothing enforces agreement; see ADR 0004 for why. A Channel
-  that needs iPhone Listeners takes a third edit: its `-aac` path, in `mediamtx.yml` only.
+- **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
+  goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
+  beside it; then the Channel goes into `web/listen/channels.json`. Nothing enforces
+  agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the steps.
+- **`channels.json` is served on both origins from its one copy**, by a `handle` route in
+  the broadcast site of the `Caddyfile`. The same is true of `web/shared/`, which holds the
+  words both pages show. Copying either into `web/broadcast/` would create a second list to
+  keep in sync, which is the cost ADR 0004 exists to avoid.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -113,7 +124,22 @@ Or run the whole suite, which does that and then exercises the stack end to end:
 ```
 
 The tests publish on `18080` and `18443`, and suffix their container names, so they run
-beside a stack left up for a service. They need Docker and nothing else.
+beside a stack left up for a service. They run one after another, so they never contend
+for those ports.
+
+Three scripts, at three seams:
+
+| Script | Seam | Asserts |
+|---|---|---|
+| `config-test.sh` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
+| `stack-test.sh` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
+| `page-test.sh` | a real browser on both origins | what a page shows a person, and what a button does |
+
+`page-test.sh` needs `certs/` and a browser image, which it fetches once. It drives
+Chromium over the DevTools Protocol from `test/browser/cdp.mjs`, with no test framework
+and nothing installed at test time — `test/lib.sh` still holds the assertion vocabulary.
+A probe in `test/browser/probes.mjs` reports what it saw as `key=value` lines, and the
+shell asserts on those.
 
 Push a test tone, when you need a Live Channel but have no interpreter. Its WHIP muxer
 rejects mono, so keep `-ac 2`:
@@ -138,44 +164,44 @@ lag, raise it if phones stutter on a congested access point. Budget ~53 kbps per
 
 Infrastructure is built and exercised end to end: WHIP ingest accepted audio-only, LL-HLS
 served master → variant → init segment over plain HTTP, MediaMTX confirmed unreachable
-from the LAN. `mandarin` also serves an AAC encoding, which `./test/run.sh` exercises from
-publish to initialisation segment. The other five Channels are Opus only.
+from the LAN. All six Channels also serve an AAC encoding, which `./test/run.sh` exercises
+from publish to initialisation segment.
 
-**No client code exists.** `web/broadcast/index.html` and `web/listen/index.html` are
-one-line placeholders and there is no JavaScript in the project. Still to build:
+**The Broadcast Page is built.** `web/broadcast/` holds it, and `web/shared/` holds the
+words it shows and the code that picks a language. An Interpreter picks an input, watches
+a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
+and the interface language on that machine. `test/page-test.sh` drives a real browser
+against the running stack and proves the whole cycle, including that a browser publisher
+starts the AAC transcode.
 
-- **Broadcast Page** — device picker, then `getUserMedia` with `echoCancellation`,
-  `noiseSuppression` and `autoGainControl` all set to `false` (they are tuned for
-  conference calls and will pump and duck a sermon), then `RTCPeerConnection` → POST the
-  offer to `/<channel>/whip`, keeping the returned session URL to `DELETE` on stop.
-  The Channel is chosen from a dropdown and persisted client-side, so a machine comes back
-  up on the Channel it was last used for.
+Two things about it are worth knowing before changing it:
 
-  **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
-  `mediamtx.yml`, so MediaMTX refuses a second publisher outright — there is no way to
-  kick a Live Interpreter from the UI, deliberately or by accident. The page must match
-  that: when the selected Channel is already Live, **disable the go-live button** and show
-  *"Someone is already broadcasting on this channel. If you wish to broadcast, you have to
-  request them to end their session first."*
+- **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
+  `mediamtx.yml`, so MediaMTX refuses a second publisher outright. The page matches that:
+  on an occupied Channel the go-live button is disabled and the page says *"Someone is
+  already broadcasting on this channel. If you wish to broadcast, you have to request them
+  to end their session first."* Occupancy is read by polling `/hls/<channel>/index.m3u8`
+  on the page's own `:8443` origin — 200 means occupied, 404 means free — which needs no
+  control-API exposure, so ADR 0004 is untouched. It is **advisory**: the playlist appears
+  slightly after a publisher starts and lingers briefly after one drops. The real
+  enforcement is `overridePublisher: false`; the poll only drives the UI.
+- **Kicking is not a feature, anywhere.** No override, no force, no management panel, no
+  control that ends somebody else's session. If it is ever wanted it gets its own ADR.
 
-  To know that before the interpreter clicks, poll `/hls/<channel>/index.m3u8` on this
-  same `:8443` origin — 200 means occupied, 404 means free. That route is mirrored into
-  the broadcast site in the `Caddyfile` for exactly this, and it needs no control-API
-  exposure, so ADR 0004 is untouched. Treat it as **advisory**: the playlist appears
-  slightly after a publisher starts and lingers briefly after one drops, so a stale answer
-  is possible. The real enforcement is `overridePublisher: false`; the poll only drives
-  the UI.
+**The Listen Page does not exist.** `web/listen/index.html` is still a one-line
+placeholder. Still to build:
 
-  Deliberate kicking, and any management panel that would toggle Channels or end someone
-  else's session, is explicitly **not** a feature. It gets its own ADR if it is ever
-  wanted.
-- **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>/index.m3u8`,
+- **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>-aac/index.m3u8`
+  (ADR 0006: every Listener plays the AAC encoding, and liveness is read from the
+  Interpreter's own path),
   and distinguish the **two** failure states that are actually distinguishable: "not
   broadcasting" (the Interpreter has not started, or has dropped — these are the same 404
   and cannot be told apart, see ADR 0004) and "this phone is offline". Show a retry
   countdown and a manual retry button. Back off 2s → 4s → 8s → 15s and hold at 15s;
   never stop retrying while the page is open. A manual retry **resets the backoff to 2s**,
   because a tap means someone is watching and expects the next attempt to be prompt.
+  It shares `web/shared/` with the Broadcast Page, so a message both pages show is worded
+  once and a translator works once.
 
 **OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
 no audio-only output mode, so its WHIP output always carries a video track. That makes it
@@ -184,8 +210,9 @@ not exercise the audio-only stream shape, the per-Listener bandwidth budget, or 
 codec set that production actually uses. For those, use the ffmpeg test tone above.
 
 ⚠️ **The Channel itself is Opus, and Apple's HLS does not support Opus. Confirmed on
-hardware.** The AAC transcode above answers this, and `mandarin` is served in AAC today.
-The Listen Page does not exist yet, so no iPhone reaches that encoding in practice.
+hardware.** The AAC transcode above answers this, and all six Channels are served in AAC
+today. The Listen Page does not exist yet, so no iPhone reaches those encodings in
+practice.
 Tested on a real iPhone running **iOS 26.6**: native playback fails with
 `MEDIA_ERR_DECODE`, and the device reports no Opus support
 (`canPlayType('audio/mp4; codecs="opus"')` → empty) while AAC returns `probably`.

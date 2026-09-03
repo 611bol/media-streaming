@@ -1,0 +1,479 @@
+// The Broadcast Page: an Interpreter chooses an input and goes Live.
+//
+// Publishing is WHIP over the browser's own WebRTC. The page builds a peer
+// connection, posts the offer to the Channel's WHIP endpoint, and keeps the
+// session URL the response returns so it can delete it on stop. Only the
+// signalling travels through Caddy; after the exchange the audio goes straight
+// to the media server's UDP port. The page does not need to know that, and
+// whoever debugs it does.
+
+import {
+	FALLBACK,
+	applyTranslations,
+	bestLanguage,
+	loadMessages,
+	translator,
+} from "/shared/i18n.js";
+
+// How often the page asks whether the selected Channel is free. Two seconds is
+// short enough that an Interpreter waiting for a colleague to stop sees the
+// button enable without reloading, and long enough to be nothing on a LAN.
+//
+// The media server logs one line per ask, and the page stops asking while its
+// own Interpreter is Live. So an idle Broadcast Page left open all morning is
+// the loudest thing in that log. That is log volume, not load.
+const OCCUPANCY_INTERVAL = 2000;
+
+// How often the level meter is read. A meter driven by requestAnimationFrame
+// stops when the tab is not visible, and an Interpreter minimising the window
+// mid-service must not make the meter look like a dead input.
+const LEVEL_INTERVAL = 100;
+
+// What this machine remembers, and where. Client-side only: ADR 0001 is about
+// server-side state, and a desk that is always the Mandarin desk should not
+// need setting up every week.
+const REMEMBERED_CHANNEL = "broadcast.channel";
+const REMEMBERED_LANGUAGE = "broadcast.language";
+
+const el = {
+	language: document.querySelector("#language"),
+	channel: document.querySelector("#channel"),
+	input: document.querySelector("#input"),
+	level: document.querySelector("#level"),
+	levelFill: document.querySelector("#level-fill"),
+	goLive: document.querySelector("#golive"),
+	stop: document.querySelector("#stop"),
+	status: document.querySelector("#status"),
+	note: document.querySelector("#note"),
+};
+
+// Everything the page knows. `live` is the fact the whole page turns on: while
+// it is true the Channel is occupied by this Interpreter, and the occupancy
+// poll must not read that as somebody else.
+const state = {
+	messages: null,
+	translate: (key) => key,
+	language: FALLBACK,
+	stream: null,
+	// The level meter's graph. Held here so that nothing in it is collected;
+	// see meter() for why that matters.
+	audio: null,
+	analyser: null,
+	samples: null,
+	source: null,
+	silence: null,
+	levelTimer: null,
+	connection: null,
+	sessionUrl: null,
+	live: false,
+	starting: false,
+	occupied: false,
+	occupancyKnown: false,
+	message: "statusIdle",
+};
+
+function remember(key, value) {
+	try {
+		localStorage.setItem(key, value);
+	} catch {
+		// A browser with storage refused still works; it just forgets.
+	}
+}
+
+function recall(key) {
+	try {
+		return localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+// --- what the page says -------------------------------------------------
+
+// One place decides what the page shows, from what the page knows. Every other
+// function changes the facts and calls this, so the controls and the words can
+// never disagree with each other.
+function render() {
+	const t = state.translate;
+
+	document.title = t("pageTitle");
+	document.documentElement.lang = state.language;
+	applyTranslations(document, t);
+
+	el.goLive.hidden = state.live;
+	el.stop.hidden = !state.live;
+
+	// The button is disabled on an occupied Channel, before it is pressed. The
+	// server refuses a second publisher outright, so offering the button anyway
+	// would produce a confusing failure at the worst possible moment.
+	el.goLive.disabled = state.starting || (!state.live && state.occupied) || !state.stream;
+
+	el.status.textContent = t(state.message);
+	el.status.dataset.state = state.live ? "live" : "idle";
+
+	// The recovery window is stated rather than left as a surprise. An
+	// Interpreter whose browser crashed meets their own stale session here.
+	el.note.textContent = state.occupied && !state.live ? t("recoveryNote") : "";
+}
+
+function say(message) {
+	state.message = message;
+	render();
+}
+
+// --- the language -------------------------------------------------------
+
+// The interface language is chosen explicitly and remembered on this machine.
+// It does not follow the selected Channel: an Interpreter machine is a fixed
+// desk used by the same person each week, and re-translating the page while
+// somebody browses the Channel dropdown would be worse than a setting they set
+// once.
+function useLanguage(language) {
+	state.language = language;
+	state.translate = translator(state.messages, language);
+	el.language.value = language;
+	render();
+}
+
+function fillLanguages() {
+	const available = Object.keys(state.messages);
+	for (const language of available) {
+		const option = document.createElement("option");
+		option.value = language;
+		// Each language names itself. A control reading "Chinese" in English
+		// helps nobody who needs it.
+		option.textContent = state.messages[language].languageName;
+		el.language.append(option);
+	}
+
+	const chosen = recall(REMEMBERED_LANGUAGE);
+	// Before any choice is made, open in the browser's preferred language where
+	// the page carries one, and in English otherwise.
+	useLanguage(
+		chosen && available.includes(chosen)
+			? chosen
+			: bestLanguage(available, navigator.languages),
+	);
+
+	el.language.addEventListener("change", () => {
+		remember(REMEMBERED_LANGUAGE, el.language.value);
+		useLanguage(el.language.value);
+	});
+}
+
+// --- the Channels -------------------------------------------------------
+
+async function fillChannels() {
+	const response = await fetch("/channels.json", { cache: "no-store" });
+	if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
+	const { channels } = await response.json();
+
+	for (const channel of channels) {
+		const option = document.createElement("option");
+		option.value = channel.id;
+		// The Channel List is the only source of Channel labels, per ADR 0004.
+		// The translation table must not restate them, which would be a second
+		// list to keep in sync.
+		option.textContent =
+			channel.labelEn && channel.labelEn !== channel.label
+				? `${channel.label} (${channel.labelEn})`
+				: channel.label;
+		el.channel.append(option);
+	}
+
+	const chosen = recall(REMEMBERED_CHANNEL);
+	if (chosen && channels.some((channel) => channel.id === chosen)) {
+		el.channel.value = chosen;
+	}
+
+	el.channel.addEventListener("change", () => {
+		remember(REMEMBERED_CHANNEL, el.channel.value);
+		state.occupancyKnown = false;
+		say("statusIdle");
+		checkOccupancy();
+	});
+}
+
+// --- the microphone -----------------------------------------------------
+
+// The single most consequential lines on this page. All three of these default
+// to on, they are tuned for conference calls, and on a sermon they pump and
+// duck. The congregation must hear the line feed from the mixer, not a
+// conference call filter's idea of it.
+function audioConstraints(deviceId) {
+	return {
+		audio: {
+			echoCancellation: false,
+			noiseSuppression: false,
+			autoGainControl: false,
+			...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+		},
+		video: false,
+	};
+}
+
+async function useInput(deviceId) {
+	const stream = await navigator.mediaDevices.getUserMedia(audioConstraints(deviceId));
+
+	// While Live, changing input must not interrupt the broadcast, so the track
+	// is swapped inside the existing connection rather than reconnecting.
+	const sender = state.connection?.getSenders().find((one) => one.track?.kind === "audio");
+	if (sender) await sender.replaceTrack(stream.getAudioTracks()[0]);
+
+	for (const track of state.stream?.getTracks() ?? []) track.stop();
+	state.stream = stream;
+	meter(stream);
+	render();
+}
+
+async function fillInputs() {
+	// A browser names no device until it has given the page a microphone, so
+	// the permission has to come first. That same stream drives the level
+	// meter, which is why the page has one from the moment it loads.
+	await useInput(null);
+
+	const devices = await navigator.mediaDevices.enumerateDevices();
+	el.input.replaceChildren();
+	for (const device of devices.filter((one) => one.kind === "audioinput")) {
+		const option = document.createElement("option");
+		option.value = device.deviceId;
+		// Named as the operating system names them. Nothing here is translated:
+		// these words come from the Interpreter's own machine.
+		option.textContent = device.label || device.deviceId;
+		el.input.append(option);
+	}
+
+	const active = state.stream.getAudioTracks()[0]?.getSettings().deviceId;
+	if (active) el.input.value = active;
+
+	el.input.addEventListener("change", () => {
+		useInput(el.input.value).catch(() => say("noMicrophone"));
+	});
+}
+
+// The level meter, driven from the same captured audio the Interpreter is
+// about to broadcast. It answers one question before they go Live: is this
+// input receiving sound at all?
+//
+// Every node it builds is held on `state`, and that is load-bearing rather
+// than tidy. A Web Audio graph whose nodes nothing references is collected
+// even while it is connected and running, and the meter then reads a steady
+// zero — which looks exactly like a dead input, at the one moment the meter
+// exists to rule that out.
+function meter(stream) {
+	state.audio ??= new AudioContext();
+	// A context may open suspended. Nothing is played out of it — this graph
+	// only measures — so there is no gesture to wait for.
+	state.audio.resume().catch(() => {});
+
+	if (!state.analyser) {
+		state.analyser = state.audio.createAnalyser();
+		state.analyser.fftSize = 1024;
+		state.samples = new Float32Array(state.analyser.fftSize);
+
+		// The analyser must lead somewhere, or it is never pulled and reads a
+		// steady silence — which looks exactly like the dead input this meter
+		// exists to rule out. So it runs on through a gain of zero to the
+		// speakers. Nothing is heard: the Interpreter's own voice coming back
+		// out of the machine at the sound desk would feed straight into the
+		// mixer.
+		state.silence = state.audio.createGain();
+		state.silence.gain.value = 0;
+		state.analyser.connect(state.silence);
+		state.silence.connect(state.audio.destination);
+	}
+
+	// Changing input re-points the meter at the new stream.
+	state.source?.disconnect();
+	state.source = state.audio.createMediaStreamSource(stream);
+	state.source.connect(state.analyser);
+
+	clearInterval(state.levelTimer);
+	state.levelTimer = setInterval(() => {
+		state.analyser.getFloatTimeDomainData(state.samples);
+		let sum = 0;
+		for (const sample of state.samples) sum += sample * sample;
+		// Root mean square, scaled so that ordinary speech fills much of the
+		// bar rather than a tenth of it.
+		const level = Math.min(100, Math.round(Math.sqrt(sum / state.samples.length) * 300));
+		el.level.dataset.level = String(level);
+		el.levelFill.style.width = `${level}%`;
+	}, LEVEL_INTERVAL);
+}
+
+// --- whether the Channel is free ----------------------------------------
+
+// Read from the Channel's own playlist on this page's own origin, not from the
+// control API, so ADR 0004 is untouched and no control API is exposed. A 200
+// means occupied and a 404 means free.
+//
+// This is ADVISORY. The playlist appears slightly after a publisher starts and
+// lingers briefly after one drops, so the answer can be stale. It drives the
+// UI only. The real enforcement is `overridePublisher: false` in the server
+// configuration, which refuses a second publisher outright.
+async function checkOccupancy() {
+	// While this Interpreter is Live the playlist is answering because of them.
+	// Reading that as somebody else would disable the page against its own user.
+	if (state.live || state.starting) return;
+
+	const channel = el.channel.value;
+	let occupied;
+	try {
+		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
+		occupied = response.ok;
+	} catch {
+		// The page could not ask. It must not claim the Channel is free, and it
+		// must not claim it is occupied either.
+		state.occupancyKnown = false;
+		state.occupied = false;
+		say("occupancyUnknown");
+		return;
+	}
+
+	// A Channel that has become free again since the last look, or a first
+	// answer, is news worth showing. An unchanged answer is not, so a message
+	// the Interpreter is reading is left alone.
+	const changed = !state.occupancyKnown || occupied !== state.occupied;
+	state.occupancyKnown = true;
+	state.occupied = occupied;
+	if (changed) say(occupied ? "occupied" : "statusIdle");
+	else render();
+}
+
+// --- going Live ---------------------------------------------------------
+
+// WHIP wants one offer carrying every candidate, so wait for the gathering to
+// finish. It is capped: a network that never finishes gathering must not leave
+// an Interpreter looking at a button that does nothing.
+function gathered(connection) {
+	if (connection.iceGatheringState === "complete") return Promise.resolve();
+	return new Promise((resolve) => {
+		const done = () => {
+			clearTimeout(cap);
+			connection.removeEventListener("icegatheringstatechange", check);
+			resolve();
+		};
+		const check = () => {
+			if (connection.iceGatheringState === "complete") done();
+		};
+		const cap = setTimeout(done, 5000);
+		connection.addEventListener("icegatheringstatechange", check);
+	});
+}
+
+async function goLive() {
+	if (state.live || state.starting || !state.stream) return;
+	state.starting = true;
+	say("statusStarting");
+
+	const channel = el.channel.value;
+	const connection = new RTCPeerConnection({ iceServers: [] });
+	state.connection = connection;
+
+	// A connection that drops must be reported in words. An Interpreter left
+	// speaking into a silent stall has no way to know.
+	connection.addEventListener("connectionstatechange", () => {
+		if (state.live && ["failed", "closed"].includes(connection.connectionState)) {
+			teardown();
+			say("connectionFailed");
+		}
+	});
+
+	try {
+		connection.addTrack(state.stream.getAudioTracks()[0], state.stream);
+		await connection.setLocalDescription(await connection.createOffer());
+		await gathered(connection);
+
+		const response = await fetch(`/${channel}/whip`, {
+			method: "POST",
+			headers: { "Content-Type": "application/sdp" },
+			body: connection.localDescription.sdp,
+		});
+
+		if (!response.ok) {
+			// The server refuses a second publisher. That is the enforcement the
+			// occupancy poll is only a hint about, so ask again and say which of
+			// the two things happened.
+			teardown();
+			state.starting = false;
+			await checkOccupancy();
+			if (!state.occupied) say("connectionFailed");
+			return;
+		}
+
+		// The session resource, to be deleted on stop. A session left behind
+		// holds the Channel until it times out on ICE disconnect, and during
+		// that time the Interpreter cannot retake their own Channel.
+		const location = response.headers.get("Location");
+		state.sessionUrl = location ? new URL(location, window.location.href).href : null;
+
+		await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
+
+		state.live = true;
+		state.starting = false;
+		say("statusLive");
+	} catch {
+		teardown();
+		state.starting = false;
+		say("connectionFailed");
+	}
+}
+
+function teardown() {
+	state.live = false;
+	state.sessionUrl = null;
+	if (state.connection) {
+		state.connection.close();
+		state.connection = null;
+	}
+}
+
+async function stop() {
+	const sessionUrl = state.sessionUrl;
+	teardown();
+	state.occupancyKnown = false;
+	say("statusIdle");
+	if (sessionUrl) {
+		await fetch(sessionUrl, { method: "DELETE" }).catch(() => {});
+	}
+	checkOccupancy();
+}
+
+// Closing the page ends the session too. Otherwise the Channel stays held
+// until the session times out, and the Interpreter cannot come back to it.
+// `keepalive` is what lets the request outlive the page.
+window.addEventListener("pagehide", () => {
+	if (state.sessionUrl) {
+		fetch(state.sessionUrl, { method: "DELETE", keepalive: true }).catch(() => {});
+	}
+});
+
+// --- start --------------------------------------------------------------
+
+el.goLive.addEventListener("click", goLive);
+el.stop.addEventListener("click", stop);
+
+async function start() {
+	state.messages = await loadMessages();
+	fillLanguages();
+
+	try {
+		await fillChannels();
+	} catch {
+		say("channelsUnavailable");
+		return;
+	}
+
+	try {
+		await fillInputs();
+	} catch {
+		say("noMicrophone");
+		return;
+	}
+
+	say("statusIdle");
+	await checkOccupancy();
+	setInterval(checkOccupancy, OCCUPANCY_INTERVAL);
+}
+
+start().catch(() => say("channelsUnavailable"));

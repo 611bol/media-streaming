@@ -19,6 +19,10 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./web/broadcast:/srv/broadcast:ro
       - ./web/listen:/srv/listen:ro
+      # The words both pages show, and the code that picks a language. One
+      # copy, mounted once and served on both origins by the Caddyfile, so a
+      # message either page shows is worded once.
+      - ./web/shared:/srv/shared:ro
       - ./certs:/certs:ro
       - caddy_data:/data
     ports:

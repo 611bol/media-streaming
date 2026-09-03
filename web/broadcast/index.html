@@ -1,1 +1,135 @@
-<!doctype html><meta charset=utf-8><title>Broadcast</title><h1>Broadcast Page placeholder</h1>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Broadcast</title>
+
+<!--
+  The Broadcast Page. An Interpreter opens this on the machine at the sound
+  desk, picks the input fed from the mixer, picks their language, and presses
+  one button to go Live.
+
+  No user-visible words are written here. Every one of them carries a
+  `data-message` key and is filled from web/shared/messages.json, so that a
+  translator works on data and never on markup. The one exception is the
+  <title> above, which the page rewrites in the chosen language as it loads.
+
+  Nothing is loaded from the internet. The building's LAN may have no route out.
+-->
+
+<style>
+	:root {
+		color-scheme: light dark;
+		--edge: #8884;
+	}
+
+	body {
+		font: 16px/1.5 system-ui, sans-serif;
+		margin: 0 auto;
+		padding: 1.5rem 1rem 3rem;
+		max-width: 34rem;
+	}
+
+	h1 { font-size: 1.5rem; margin: 0 0 1.5rem; }
+
+	.field { margin-bottom: 1.25rem; }
+
+	label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+
+	select {
+		font: inherit;
+		width: 100%;
+		padding: 0.6rem;
+		border: 1px solid var(--edge);
+		border-radius: 0.4rem;
+		background: Field;
+		color: FieldText;
+	}
+
+	/* The level meter. An Interpreter must be able to see that the input is
+	   receiving sound before going Live, or a whole service is broadcast into
+	   silence. */
+	.meter {
+		height: 1.25rem;
+		border: 1px solid var(--edge);
+		border-radius: 0.4rem;
+		overflow: hidden;
+	}
+
+	.meter-fill {
+		height: 100%;
+		width: 0;
+		background: currentColor;
+		transition: width 80ms linear;
+	}
+
+	button {
+		font: inherit;
+		font-weight: 600;
+		width: 100%;
+		padding: 0.9rem;
+		border: 0;
+		border-radius: 0.4rem;
+		background: Highlight;
+		color: HighlightText;
+	}
+
+	button[disabled] { opacity: 0.5; }
+
+	#stop { background: #b3261e; color: #fff; }
+
+	#status {
+		margin-top: 1.25rem;
+		padding: 0.9rem;
+		border: 1px solid var(--edge);
+		border-radius: 0.4rem;
+	}
+
+	#status[data-state="live"] { border-color: #b3261e; font-weight: 600; }
+
+	#note { margin-top: 0.75rem; font-size: 0.9rem; opacity: 0.75; }
+</style>
+</head>
+<body>
+
+<h1 data-message="heading"></h1>
+
+<div class="field">
+	<label for="language" data-message="languageLabel"></label>
+	<!-- Each language names itself, so an Interpreter can find theirs without
+	     reading a language they do not know. -->
+	<select id="language"></select>
+</div>
+
+<div class="field">
+	<label for="channel" data-message="channelLabel"></label>
+	<!-- Filled from the hand-authored Channel List, per ADR 0004. It offers the
+	     Channels that exist and nothing else, so a Channel cannot be invented by
+	     mistyping. Encodings never appear here: they are not Channels. -->
+	<select id="channel"></select>
+</div>
+
+<div class="field">
+	<label for="input" data-message="inputLabel"></label>
+	<!-- Named as the operating system names them, so the Interpreter can
+	     recognise the interface fed from the mixer. -->
+	<select id="input"></select>
+</div>
+
+<div class="field">
+	<label for="level" data-message="levelLabel"></label>
+	<div class="meter" id="level" data-level="0">
+		<div class="meter-fill" id="level-fill"></div>
+	</div>
+</div>
+
+<button id="golive" type="button" data-message="goLive" disabled></button>
+<button id="stop" type="button" data-message="stop" hidden></button>
+
+<p id="status" data-state="idle"></p>
+<p id="note"></p>
+
+<script type="module" src="./broadcast.js"></script>
+</body>
+</html>
