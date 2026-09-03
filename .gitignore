@@ -5,3 +5,6 @@ certs/
 recordings/
 
 .DS_Store
+
+# Claude Workspaces
+.claude/worktrees/*
