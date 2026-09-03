@@ -238,6 +238,13 @@ Safari play HLS natively, rather than driving playback through a library on iOS.
 Issues live as GitHub issues in `611bol/media-streaming`, managed with the `gh` CLI.
 See `docs/agents/issue-tracker.md`.
 
+**Tick a checkbox in an issue only when the work is done.** This applies to every
+checklist in an issue body, and most of all to *Acceptance criteria*. Tick an item when
+the code implements it and a test or a check proves it. Leave the item unticked when it
+is not implemented, when it is partly implemented, or when a person still has to decide
+or verify it. An unticked box is the honest state; a ticked box is a claim someone else
+acts on.
+
 ### Triage labels
 
 The five canonical triage roles, each label string equal to its name.
