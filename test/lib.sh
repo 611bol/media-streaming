@@ -53,6 +53,27 @@ assert_eq() {
 	fi
 }
 
+# poll_until <seconds> <command> [args...]
+#
+# Runs the command once a second until it succeeds, or the seconds run out.
+# Returns 0 if it succeeded, 1 if it never did.
+#
+# Every wait in these tests is a wait for the server to catch up, never a fixed
+# delay: a publisher is accepted before its playlist exists, and a stopped
+# publisher holds its Channel until the session times out. Sleeping a guessed
+# number of seconds instead would either race the server or waste the
+# difference on every run.
+poll_until() {
+	local seconds="$1"
+	shift
+	local _attempt
+	for _attempt in $(seq "$seconds"); do
+		if "$@"; then return 0; fi
+		sleep 1
+	done
+	return 1
+}
+
 # assert_http_status <name> <url> <expected-status>
 assert_http_status() {
 	local actual

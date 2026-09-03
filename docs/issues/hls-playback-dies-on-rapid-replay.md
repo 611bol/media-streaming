@@ -106,7 +106,7 @@ ticket has to handle:
 - A Listener who taps pause and play quickly loses audio and does not get it back. During a
   service, with a phone in a pocket, that is a plausible accident.
 - The page must not report a code 4 as a device or codec problem. Doing so would tell a
-  Listener their phone cannot play the stream when the stream is fine.
+  Listener their phone cannot play the Channel when the Channel is fine.
 - Recovery must be the page's job: refetch the playlist and rebuild playback, rather than
   surfacing the error.
 

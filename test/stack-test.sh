@@ -43,6 +43,20 @@ transcodes_running() {
 	docker exec "$SERVER" ps 2>/dev/null | grep -c '[f]fmpeg' | tr -d ' '
 }
 
+# The conditions the waits below are waiting for, named so that a wait reads as
+# the thing it is waiting for rather than as a loop.
+served_playlist() {
+	curl -sfL --max-time 3 "$1" | grep -q '#EXTM3U'
+}
+
+answers_404() {
+	[ "$(curl -sL -o /dev/null -w '%{http_code}' --max-time 3 "$1")" = 404 ]
+}
+
+no_transcode_running() {
+	[ "$(transcodes_running)" = "0" ]
+}
+
 cleanup() {
 	docker rm -f "$TONE" >/dev/null 2>&1
 	"${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1
@@ -58,10 +72,7 @@ if ! "${COMPOSE[@]}" up -d >/dev/null 2>&1; then
 	exit 1
 fi
 
-for _ in $(seq 30); do
-	if curl -sf -o /dev/null --max-time 2 "$LISTEN/channels.json"; then break; fi
-	sleep 1
-done
+poll_until 30 curl -sf -o /dev/null --max-time 2 "$LISTEN/channels.json"
 
 # --- with nobody publishing --------------------------------------------
 
@@ -101,14 +112,8 @@ docker run --rm -d --name "$TONE" --network "$NETWORK" --entrypoint ffmpeg "$FFM
 # Wait for the master playlist itself, not merely for a response. MediaMTX
 # answers the moment a publisher connects, with a cookie redirect, well before
 # the muxer has written a segment. Polling the status alone races that.
-LIVE=no
-for _ in $(seq 40); do
-	if curl -sfL --max-time 3 "$LISTEN/hls/$CHANNEL/index.m3u8" | grep -q '#EXTM3U'; then
-		LIVE=yes
-		break
-	fi
-	sleep 1
-done
+LIVE=yes
+poll_until 40 served_playlist "$LISTEN/hls/$CHANNEL/index.m3u8" || LIVE=no
 
 # A test tone that never goes Live makes every assertion below fail for the
 # same uninformative reason, so say so once and show what the publisher did.
@@ -151,10 +156,7 @@ fi
 # The transcode starts when the Channel becomes available, so its playlist
 # appears a little after the Channel's own. Poll for the playlist itself, for
 # the same reason the Opus poll above does.
-for _ in $(seq 40); do
-	if curl -sfL --max-time 3 "$LISTEN/hls/$AAC/index.m3u8" | grep -q '#EXTM3U'; then break; fi
-	sleep 1
-done
+poll_until 40 served_playlist "$LISTEN/hls/$AAC/index.m3u8"
 
 AAC_MASTER=$(curl -sL --max-time 20 "$LISTEN/hls/$AAC/index.m3u8")
 assert_contains "the AAC encoding serves a master playlist" "$AAC_MASTER" "#EXTM3U"
@@ -252,21 +254,13 @@ docker stop -t 5 "$TONE" >/dev/null 2>&1
 
 # The publisher is killed rather than asked to leave, so MediaMTX waits out
 # the WebRTC session before the Channel goes away. Poll for that.
-for _ in $(seq 60); do
-	if [ "$(curl -sL -o /dev/null -w '%{http_code}' --max-time 3 "$LISTEN/hls/$CHANNEL/index.m3u8")" = 404 ]; then
-		break
-	fi
-	sleep 1
-done
+poll_until 60 answers_404 "$LISTEN/hls/$CHANNEL/index.m3u8"
 
 assert_http_status "a stopped Channel is 404 again, so 'not broadcasting' still reads correctly" \
 	"$LISTEN/hls/$CHANNEL/index.m3u8" 404
 
 # Give the hook a moment to reap the process it started.
-for _ in $(seq 20); do
-	[ "$(transcodes_running)" = "0" ] && break
-	sleep 1
-done
+poll_until 20 no_transcode_running
 assert_eq "the transcode stops with the Interpreter" "$(transcodes_running)" "0"
 
 summary "stack-test"
