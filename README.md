@@ -11,9 +11,11 @@ Six Channels exist: Mandarin, Cantonese, English, Tagalog, Indonesian, and Japan
 The infrastructure works end to end. **No client code exists yet.**
 `web/broadcast/index.html` and `web/listen/index.html` are one-line placeholders.
 
-⚠️ **iPhone Listeners hear nothing.** The stream is Opus, and Apple's HLS cannot decode
-Opus. A server-side Opus to Advanced Audio Coding (AAC) transcode is the remedy, and it is
-not built. See `docs/issues/ios-opus-playback.md`.
+⚠️ **iPhone Listeners still hear nothing, but the server side of the remedy exists.** A
+Channel is Opus, and Apple's HLS cannot decode Opus. The server now encodes `mandarin` a
+second time as Advanced Audio Coding (AAC), which an iPhone can decode. The other five
+Channels are Opus only, and no page plays the AAC encoding yet, so no Listener reaches it.
+See `docs/issues/ios-opus-playback.md`.
 
 ## Architecture
 
@@ -37,7 +39,8 @@ HTTP. So `8189/udp` is the one MediaMTX port published to the host.
 | `8189/udp` | DTLS-SRTP | The three Interpreter Macs only. WebRTC media. |
 
 MediaMTX also listens on `8554` for Real Time Streaming Protocol (RTSP) over TCP. It is
-published nowhere. It is the input for the future transcode. See `docs/adr/0005`.
+published nowhere. It is both the input and the output of the AAC transcode, which runs as
+an ffmpeg process inside the MediaMTX container. See `docs/adr/0005`.
 
 ## Dependencies
 
@@ -53,7 +56,7 @@ The containers carry everything else:
 - `caddy:2-alpine` — serves both pages, terminates Transport Layer Security (TLS), proxies
   to MediaMTX.
 - `bluenviron/mediamtx:1-ffmpeg` — the media server. The `-ffmpeg` variant is required,
-  because the coming transcode runs inside this container.
+  because the AAC transcode runs inside this container.
 
 The project has no build step, no package manager, and no JavaScript dependencies today.
 
