@@ -30,8 +30,8 @@ playback: false    # default false already; pinned so it stays off
 # back over HLS would stack the whole playlist delay onto the transcode
 # input and roughly double end-to-end lag.
 #
-# The transcode itself is not built yet. This listener is the input it will
-# read from, and nothing reads it today.
+# The transcode reads this listener, and writes its AAC result back to it.
+# One Channel is encoded so far; see the `mandarin` path below.
 #
 # The attack surface did not come back. Exactly like the control API
 # above, docker-compose publishes this port nowhere, so only containers on
@@ -128,10 +128,62 @@ pathDefaults:
 #
 # KEEP IN SYNC with channels.json, which is what Listeners actually
 # see. These are two separate lists and nothing enforces agreement.
+#
+# The `-aac` paths are the exception. They are second encodings of a
+# Channel, not Channels, so they belong here and NOT in channels.json.
+# A Listener never picks one from a list.
 
 paths:
   mandarin:
     record: false
+
+    # Opus -> AAC. Apple's HLS cannot decode Opus, so an iPhone Listener on
+    # this Channel hears nothing at all. This encodes the same translation a
+    # second time, as AAC, into the path below. It is not a new Channel: it is
+    # absent from channels.json and no Listener picks it from a list.
+    #
+    # `runOnAvailable` and NOT `runOnDemand`, deliberately. On-demand is fired
+    # by a reader, which would hold the first Listener of the service waiting
+    # for ffmpeg to start, and would tie the encoding's lifetime to Listeners
+    # when the thing that actually decides it is the Interpreter. On-available
+    # fires when the Interpreter goes Live, so AAC is warm before the
+    # first phone asks for it. MediaMTX kills the process when the Channel
+    # stops, so nothing runs between services.
+    #
+    # This key lives on THIS path and must never move into `pathDefaults` or
+    # onto a pattern that matches everything. The AAC path below also becomes
+    # ready, so a global trigger would transcode the server's own output, on
+    # and on. That is the easiest way to get this change badly wrong.
+    #
+    # The input is read over RTSP on loopback INSIDE this container (ADR
+    # 0005), because reading the Channel back over HLS would stack the whole
+    # playlist delay onto the encoder's input.
+    #
+    # AAC-LC, mono, 64 kbps. Not HE-AAC: its SBR stage spends latency from a
+    # budget already committed, and one speaking voice off a line feed does
+    # not need it. Mono because the content is one voice — only the WHIP
+    # muxer's refusal to accept mono forces stereo on the way in.
+    # See docs/research/codecs.md.
+    runOnAvailable: >
+      ffmpeg -nostdin -hide_banner -loglevel warning
+      -rtsp_transport tcp -i rtsp://127.0.0.1:8554/$MTX_PATH
+      -vn -c:a aac -profile:a aac_low -ac 1 -b:a 64k
+      -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/$MTX_PATH-aac
+    runOnAvailableRestart: yes
+
+  # The AAC encoding of `mandarin`. Written by the process above, read by
+  # Listeners over LL-HLS exactly like any other path.
+  #
+  # `overridePublisher: true` here, against the global default, and the
+  # difference is on purpose. On a Channel the second publisher is a person,
+  # and refusing them protects a Live Interpreter from being cut off. Here the
+  # second publisher is this same transcode restarting, contending with its
+  # own stale session. Refusing that would leave the Interpreter Live while
+  # every Listener heard silence until the old session timed out.
+  mandarin-aac:
+    record: false
+    overridePublisher: true
+
   cantonese:
     record: false
   english:
