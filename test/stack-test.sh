@@ -362,31 +362,80 @@ FAULT_LOG=$(docker logs "$SERVER" 2>&1 | tail -n "+$((LOG_LINES + 1))" | grep 'c
 assert_contains "a transcode failure produces a log line naming the affected Channel" \
 	"$FAULT_LOG" "[path $CHANNEL]"
 
-# Fault two: the Interpreter's WiFi blips at the sound desk. The media stops for
-# long enough to break the transcode's input, the WebRTC session survives it,
-# and the media comes back. Pausing the publisher is that, exactly: the process
-# is alive and sending nothing.
+# Fault two: the Interpreter drops and reconnects. The publisher is killed
+# outright, so its WebRTC session is left stale, and the same Interpreter comes
+# back on the same Channel.
+#
+# The reconnect waits for that stale session to be reaped, and that wait is not
+# what this ticket is about: it is the ingest path's own documented behaviour,
+# because `overridePublisher: false` refuses a second publisher outright to keep
+# a Live Interpreter from being cut off mid-sentence. The AAC encoding is the
+# subject here, so its recovery is measured from the moment the Channel is Live
+# again — and at that moment the previous transcode's own session on the AAC
+# path may still be there. Being blocked by THAT is the defect this ticket
+# names, and `overridePublisher: true` on the AAC path is what prevents it.
+echo
+BEFORE_RECONNECT=$(newest_segment "$LISTEN/hls/$AAC")
+docker rm -f "$TONE" >/dev/null 2>&1
+
+if ! poll_until 90 answers_404 "$LISTEN/hls/$CHANNEL/index.m3u8"; then
+	echo "  the dropped Interpreter's session was never reaped; the reconnect cannot be tested" >&2
+fi
+
+docker run --rm -d --name "$TONE" --network "$NETWORK" --entrypoint ffmpeg "$FFMPEG_IMAGE" \
+	-re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+	-ac 2 -c:a libopus -b:a 32k -t 300 \
+	-f whip "http://mediamtx:8889/$CHANNEL/whip" >/dev/null 2>&1
+
+if poll_until 60 served_playlist "$LISTEN/hls/$CHANNEL/index.m3u8"; then
+	_pass "an Interpreter who dropped can take their own Channel again"
+else
+	_fail "an Interpreter who dropped can take their own Channel again" \
+		"the Channel never came back after the publisher returned"
+fi
+RECONNECTED_AT=$(date +%s)
+
+if poll_until "$RECOVERY_WINDOW" serving_new_audio "$LISTEN/hls/$AAC" "$BEFORE_RECONNECT"; then
+	_pass "an Interpreter dropping and reconnecting: the AAC encoding recovers on its own"
+	_pass "the returning transcode is not refused by its own stale session on the AAC path"
+	echo "     | recovered in $(($(date +%s) - RECONNECTED_AT))s after the Channel was Live again"
+else
+	_fail "an Interpreter dropping and reconnecting: the AAC encoding recovers on its own" \
+		"no new segment appeared within ${RECOVERY_WINDOW}s; it was still serving $BEFORE_RECONNECT"
+	_fail "the returning transcode is not refused by its own stale session on the AAC path" \
+		"the encoding had not recovered at all"
+fi
+
+# Fault three: the Interpreter's WiFi blips at the sound desk, briefly enough
+# that the WebRTC session survives it. This is the same story as fault two told
+# at a shorter timescale, and it breaks something different: the ingest path
+# never goes away, so nothing restarts the transcode on the Channel's account.
+# What recovers it is the transcode noticing its own input has stopped.
+# Pausing the publisher is exactly that: the process is alive and sending
+# nothing.
 echo
 BEFORE_BLIP=$(newest_segment "$LISTEN/hls/$AAC")
 docker pause "$TONE" >/dev/null 2>&1
 # Not a wait for the server to catch up — this number IS the fault. It has to
 # outlast the transcode's own read timeout on its input, or nothing breaks and
 # the test proves nothing, and it has to be shorter than the WebRTC session
-# timeout, or the Interpreter is gone rather than blipping.
+# timeout, or this is fault two again rather than a blip.
 sleep 20
 docker unpause "$TONE" >/dev/null 2>&1
 BLIP_ENDED=$(date +%s)
 
-if poll_until "$RECOVERY_WINDOW" serving_new_audio "$LISTEN/hls/$AAC" "$BEFORE_BLIP"; then
-	_pass "an Interpreter dropping and coming back: the AAC encoding recovers on its own"
-	echo "     | recovered in $(($(date +%s) - BLIP_ENDED))s"
-else
-	_fail "an Interpreter dropping and coming back: the AAC encoding recovers on its own" \
-		"no new segment appeared within ${RECOVERY_WINDOW}s; it was still serving $BEFORE_BLIP"
-fi
-
+# The Channel never stopped being Live, which is what makes this a blip. If it
+# did, this is fault two over again and proves nothing new.
 assert_http_status "the Interpreter is not displaced by their own connection blipping" \
 	"$LISTEN/hls/$CHANNEL/index.m3u8" 200
+
+if poll_until "$RECOVERY_WINDOW" serving_new_audio "$LISTEN/hls/$AAC" "$BEFORE_BLIP"; then
+	_pass "an Interpreter's connection blipping: the AAC encoding recovers on its own"
+	echo "     | recovered in $(($(date +%s) - BLIP_ENDED))s"
+else
+	_fail "an Interpreter's connection blipping: the AAC encoding recovers on its own" \
+		"no new segment appeared within ${RECOVERY_WINDOW}s; it was still serving $BEFORE_BLIP"
+fi
 
 # One transcode, still. A fault that left the old process behind would burn a
 # core for the rest of the service and publish nothing.

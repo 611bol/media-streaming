@@ -212,7 +212,7 @@ assert_contains "each Channel is labelled in English as well" \
 
 # A Listener chooses a language and nothing else. These words are the whole
 # vocabulary this page must never use.
-for word in aac opus codec stream; do
+for word in aac opus codec stream encoding; do
 	assert_not_contains "the word '$word' appears nowhere a Listener can see" \
 		"$(probe_value "$LISTENER_SAW" text)" "$word"
 done

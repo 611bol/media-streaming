@@ -79,10 +79,14 @@ Four things about it cost real time if they are got wrong:
 - **`-aac` paths go in `mediamtx.yml` only, never in `channels.json`.** They are second
   encodings of a Channel, not Channels.
 
-It recovers from a fault on its own, and `./test/run.sh` injects two faults to prove it: the
-transcode is killed while a Listener is attached, and the Interpreter's connection blips for
-long enough to break the transcode's input. Both end with Listeners hearing audio again in
-about ten seconds, with nobody intervening and the Interpreter never displaced. **When
+It recovers from a fault on its own, and `./test/run.sh` injects three faults to prove it:
+the transcode is killed while a Listener is attached; the Interpreter drops outright and
+reconnects; and the Interpreter's connection blips briefly, which breaks the transcode's
+input without the Channel ever stopping. All three end with Listeners hearing audio again in
+about ten seconds, with nobody intervening and the Interpreter never displaced. The one wait
+that remains is on the ingest path and is deliberate: an Interpreter who dropped cannot
+retake their own Channel until their stale WebRTC session is reaped, because
+`overridePublisher: false` refuses the second publisher. **When
 diagnosing "silence on iPhones", look in the media server's log for
 `[path <channel>] runOnAvailable command exited`** — a transcode that died says that and
 names its Channel, while a Channel ending normally says `command stopped` instead.
