@@ -63,7 +63,7 @@ the encodings — the controlled sweep above shows both failing.
 
 ## Why the diagnostic page makes this worse
 
-`web/listen/codec-test.html` states:
+`web/listen/codec-test.html`, since removed, stated:
 
 > `MEDIA_ERR_SRC_NOT_SUPPORTED` is code 4, and is what an undecodable codec looks like.
 

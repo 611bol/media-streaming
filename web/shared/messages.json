@@ -17,7 +17,17 @@
     "noMicrophone": "This page was given no microphone. Allow the microphone in the browser, then reload the page.",
     "channelsUnavailable": "The channel list could not be loaded. Reload the page.",
     "occupancyUnknown": "The page cannot tell whether this channel is free. The server allows only one person on a channel in any case.",
-    "recoveryNote": "If your browser has just crashed, your own channel stays occupied for about thirty seconds. Wait, then try again."
+    "recoveryNote": "If your browser has just crashed, your own channel stays occupied for about thirty seconds. Wait, then try again.",
+    "listenPageTitle": "Listen",
+    "listenHeading": "Listen to the translation",
+    "chooseChannel": "Choose your language",
+    "listenIdle": "Choose your language to start listening.",
+    "connecting": "Starting the audio.",
+    "nowListening": "You are listening to {channel}.",
+    "notBroadcasting": "The translation has not started yet. This page keeps trying.",
+    "phoneOffline": "This phone is not connected to the church WiFi. Join the WiFi again to hear the translation.",
+    "retryIn": "Trying again in {seconds} seconds.",
+    "retryNow": "Try now"
   },
   "zh-Hans": {
     "languageName": "普通话",
@@ -37,7 +47,17 @@
     "noMicrophone": "本页面没有获得麦克风。请在浏览器中允许使用麦克风，然后重新加载页面。",
     "channelsUnavailable": "无法加载频道列表。请重新加载页面。",
     "occupancyUnknown": "页面无法确定这个频道是否空闲。无论如何，服务器都只允许一个人使用一个频道。",
-    "recoveryNote": "如果您的浏览器刚刚崩溃，您自己的频道会保持占用约三十秒。请稍候再试。"
+    "recoveryNote": "如果您的浏览器刚刚崩溃，您自己的频道会保持占用约三十秒。请稍候再试。",
+    "listenPageTitle": "收听",
+    "listenHeading": "收听翻译",
+    "chooseChannel": "请选择您的语言",
+    "listenIdle": "请选择您的语言，开始收听。",
+    "connecting": "正在开始播放。",
+    "nowListening": "您正在收听 {channel}。",
+    "notBroadcasting": "翻译还没有开始。本页面会继续尝试。",
+    "phoneOffline": "这部手机没有连接教会的 WiFi。请重新连接 WiFi，才能听到翻译。",
+    "retryIn": "{seconds} 秒后再试一次。",
+    "retryNow": "立即重试"
   },
   "zh-Hant": {
     "languageName": "廣東話",
@@ -57,7 +77,17 @@
     "noMicrophone": "呢個頁面攞唔到麥克風。請喺瀏覽器允許使用麥克風，然後重新載入頁面。",
     "channelsUnavailable": "無法載入頻道清單。請重新載入頁面。",
     "occupancyUnknown": "呢個頁面無法確定呢個頻道係咪空閒。無論點樣，伺服器都只容許一個人用一個頻道。",
-    "recoveryNote": "如果你嘅瀏覽器啱啱當咗機，你自己嘅頻道會維持佔用大約三十秒。請等一陣再試。"
+    "recoveryNote": "如果你嘅瀏覽器啱啱當咗機，你自己嘅頻道會維持佔用大約三十秒。請等一陣再試。",
+    "listenPageTitle": "收聽",
+    "listenHeading": "收聽翻譯",
+    "chooseChannel": "請揀你嘅語言",
+    "listenIdle": "請揀你嘅語言，開始收聽。",
+    "connecting": "正在開始播放。",
+    "nowListening": "你而家收聽緊 {channel}。",
+    "notBroadcasting": "翻譯仲未開始。本頁面會繼續嘗試。",
+    "phoneOffline": "呢部手機未連接教會嘅 WiFi。請重新連接 WiFi，先可以聽到翻譯。",
+    "retryIn": "{seconds} 秒後再試。",
+    "retryNow": "立即重試"
   },
   "tl": {
     "languageName": "Tagalog",
@@ -77,7 +107,17 @@
     "noMicrophone": "Walang mikropono ang naibigay sa pahinang ito. Payagan ang mikropono sa browser, pagkatapos ay i-reload ang pahina.",
     "channelsUnavailable": "Hindi ma-load ang listahan ng channel. I-reload ang pahina.",
     "occupancyUnknown": "Hindi matukoy ng pahina kung libre ang channel na ito. Isang tao lang ang pinapayagan ng server sa bawat channel.",
-    "recoveryNote": "Kung nag-crash lang ang iyong browser, mananatiling okupado ang sarili mong channel nang mga tatlumpung segundo. Maghintay, pagkatapos ay subukan muli."
+    "recoveryNote": "Kung nag-crash lang ang iyong browser, mananatiling okupado ang sarili mong channel nang mga tatlumpung segundo. Maghintay, pagkatapos ay subukan muli.",
+    "listenPageTitle": "Makinig",
+    "listenHeading": "Makinig sa pagsasalin",
+    "chooseChannel": "Piliin ang iyong wika",
+    "listenIdle": "Piliin ang iyong wika upang magsimulang makinig.",
+    "connecting": "Sinisimulan ang audio.",
+    "nowListening": "Nakikinig ka sa {channel}.",
+    "notBroadcasting": "Hindi pa nagsisimula ang pagsasalin. Patuloy na susubok ang pahinang ito.",
+    "phoneOffline": "Hindi nakakonekta ang teleponong ito sa WiFi ng simbahan. Kumonekta muli sa WiFi upang marinig ang pagsasalin.",
+    "retryIn": "Susubok muli sa loob ng {seconds} segundo.",
+    "retryNow": "Subukan ngayon"
   },
   "id": {
     "languageName": "Bahasa Indonesia",
@@ -97,7 +137,17 @@
     "noMicrophone": "Halaman ini tidak diberi mikrofon. Izinkan mikrofon di peramban, lalu muat ulang halaman.",
     "channelsUnavailable": "Daftar saluran tidak dapat dimuat. Muat ulang halaman.",
     "occupancyUnknown": "Halaman tidak dapat memastikan apakah saluran ini kosong. Server hanya mengizinkan satu orang di satu saluran.",
-    "recoveryNote": "Jika peramban Anda baru saja berhenti bekerja, saluran Anda sendiri tetap terisi sekitar tiga puluh detik. Tunggu, lalu coba lagi."
+    "recoveryNote": "Jika peramban Anda baru saja berhenti bekerja, saluran Anda sendiri tetap terisi sekitar tiga puluh detik. Tunggu, lalu coba lagi.",
+    "listenPageTitle": "Dengarkan",
+    "listenHeading": "Dengarkan terjemahan",
+    "chooseChannel": "Pilih bahasa Anda",
+    "listenIdle": "Pilih bahasa Anda untuk mulai mendengarkan.",
+    "connecting": "Memulai audio.",
+    "nowListening": "Anda sedang mendengarkan {channel}.",
+    "notBroadcasting": "Terjemahan belum dimulai. Halaman ini terus mencoba.",
+    "phoneOffline": "Ponsel ini tidak terhubung ke WiFi gereja. Sambungkan kembali ke WiFi untuk mendengar terjemahan.",
+    "retryIn": "Mencoba lagi dalam {seconds} detik.",
+    "retryNow": "Coba sekarang"
   },
   "ja": {
     "languageName": "日本語",
@@ -117,6 +167,16 @@
     "noMicrophone": "このページはマイクを取得できませんでした。ブラウザでマイクの使用を許可してから、ページを再読み込みしてください。",
     "channelsUnavailable": "チャンネル一覧を読み込めませんでした。ページを再読み込みしてください。",
     "occupancyUnknown": "このチャンネルが空いているかどうかを、このページでは判断できません。いずれにせよ、サーバーは一つのチャンネルに一人しか許可しません。",
-    "recoveryNote": "ブラウザが今クラッシュした場合、ご自分のチャンネルは約三十秒間、使用中のままになります。少し待ってから、もう一度お試しください。"
+    "recoveryNote": "ブラウザが今クラッシュした場合、ご自分のチャンネルは約三十秒間、使用中のままになります。少し待ってから、もう一度お試しください。",
+    "listenPageTitle": "通訳を聞く",
+    "listenHeading": "通訳を聞く",
+    "chooseChannel": "言語を選んでください",
+    "listenIdle": "言語を選ぶと、通訳が始まります。",
+    "connecting": "音声を開始しています。",
+    "nowListening": "{channel} を聞いています。",
+    "notBroadcasting": "通訳はまだ始まっていません。このページは試み続けます。",
+    "phoneOffline": "この端末は教会の WiFi に接続していません。WiFi に接続し直すと、通訳が聞こえます。",
+    "retryIn": "{seconds} 秒後にもう一度試します。",
+    "retryNow": "今すぐ試す"
   }
 }

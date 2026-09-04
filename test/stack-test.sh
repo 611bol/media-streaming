@@ -63,6 +63,30 @@ no_transcode_running() {
 	[ "$(transcodes_running)" = "0" ]
 }
 
+# The newest segment an encoding is publishing, as a Listener's player would
+# find it: master playlist, then variant playlist, then the last segment it
+# names. A fresh session each time, because MediaMTX hands out a session with
+# the playlist and a session outlives the muxer that issued it — reusing one
+# reads a stale playlist and reports a live encoding as a dead one.
+newest_segment() {
+	local base="$1" variant segment
+	variant=$(curl -sfL --max-time 5 "$base/index.m3u8" | tr -d '\r' | grep -v '^#' | grep -v '^$' | tail -n 1) || return 1
+	[ -n "$variant" ] || return 1
+	segment=$(curl -sfL --max-time 5 "$base/$variant" | tr -d '\r' | grep -v '^#' | grep -v '^$' | tail -n 1) || return 1
+	[ -n "$segment" ] || return 1
+	# The session is a query parameter, and it changes on every read.
+	printf '%s\n' "${segment%%\?*}"
+}
+
+# True once the encoding has published a segment it was not publishing before.
+# This is what "serving audio again" means: a playlist that still answers proves
+# nothing, because MediaMTX keeps answering with the last one it wrote.
+serving_new_audio() {
+	local now
+	now=$(newest_segment "$1") || return 1
+	[ "$now" != "$2" ]
+}
+
 cleanup() {
 	docker rm -f "$TONE" >/dev/null 2>&1
 	local _ch
@@ -92,7 +116,9 @@ echo "== with no Interpreter publishing"
 assert_http_status "an idle Channel is 404, so the Listen Page can say 'not broadcasting'" \
 	"$LISTEN/hls/$CHANNEL/index.m3u8" 404
 
-CHANNEL_COUNT=$(curl -s --max-time 5 "$LISTEN/channels.json" | grep -o '"id"' | wc -l | tr -d ' ')
+# Counted on the `id` KEY, colon included. Without the colon this also counts
+# Indonesian's `"language": "id"`, and reports seven Channels.
+CHANNEL_COUNT=$(curl -s --max-time 5 "$LISTEN/channels.json" | grep -o '"id":' | wc -l | tr -d ' ')
 assert_eq "the Channel List still offers six Channels" "$CHANNEL_COUNT" "6"
 
 # The transcode is publisher-driven, so with no Interpreter it must not exist.
@@ -139,7 +165,7 @@ echo "== with a Channel Live"
 
 docker run --rm -d --name "$TONE" --network "$NETWORK" --entrypoint ffmpeg "$FFMPEG_IMAGE" \
 	-re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
-	-ac 2 -c:a libopus -b:a 32k -t 180 \
+	-ac 2 -c:a libopus -b:a 32k -t 420 \
 	-f whip "http://mediamtx:8889/$CHANNEL/whip" >/dev/null 2>&1
 
 # Wait for the master playlist itself, not merely for a response. MediaMTX
@@ -279,6 +305,93 @@ assert_contains "an Interpreter cannot be displaced on their Channel" \
 	"$INGEST_CONFIG" '"overridePublisher":false'
 assert_contains "the transcode can retake its own AAC path after a restart" \
 	"$AAC_CONFIG" '"overridePublisher":true'
+
+# --- the transcode recovers from a fault --------------------------------
+#
+# The defect these guard is invisible on a happy path. A transcode that dies
+# and does not come back leaves the Interpreter happily Live, the Channel
+# answering 200, and every Listener hearing silence. Nothing surfaces as an
+# error, and it passes every test that only checks the good case.
+#
+# So both faults are injected on purpose. Both happen in real use: a transcode
+# crashes or is restarted, and an Interpreter's WiFi blips at the sound desk.
+#
+# Every assertion here is at the Listener's seam, and asks for new audio rather
+# than for a playlist. A playlist that still answers proves nothing: MediaMTX
+# keeps answering with the last thing it wrote, which is exactly what a wedged
+# transcode looks like from outside.
+
+echo
+echo "== the transcode recovers from a fault"
+
+# Longer than the AAC path's own publisher session takes to be reaped, and
+# shorter than a stale WebRTC publisher session on the ingest path (~40s). A
+# recovery inside this window cannot have been waiting for either.
+RECOVERY_WINDOW=30
+
+# What the encoding was serving before the fault, and where the log had got to.
+BEFORE_FAULT=$(newest_segment "$LISTEN/hls/$AAC")
+LOG_LINES=$(docker logs "$SERVER" 2>&1 | wc -l | tr -d ' ')
+
+# Fault one: the transcode dies while a Listener is attached. The reads above
+# left an HLS session on this encoding, which is what "attached" means here.
+docker exec "$SERVER" pkill -f "$AAC" >/dev/null 2>&1
+KILLED_AT=$(date +%s)
+
+if poll_until "$RECOVERY_WINDOW" serving_new_audio "$LISTEN/hls/$AAC" "$BEFORE_FAULT"; then
+	_pass "killing the transcode: the AAC encoding serves audio again, with nobody intervening"
+	_pass "the recovery does not wait for a stale publisher session to time out"
+	echo "     | recovered in $(($(date +%s) - KILLED_AT))s"
+else
+	_fail "killing the transcode: the AAC encoding serves audio again, with nobody intervening" \
+		"no new segment appeared within ${RECOVERY_WINDOW}s; it was still serving $BEFORE_FAULT"
+	_fail "the recovery does not wait for a stale publisher session to time out" \
+		"the encoding had not recovered at all"
+fi
+
+# The Interpreter is on the ingest path and must not be touched by any of this.
+# A recovery that displaced them would be a worse fault than the one it fixed.
+assert_http_status "the Interpreter is not displaced by the transcode dying" \
+	"$LISTEN/hls/$CHANNEL/index.m3u8" 200
+
+# "Silence on iPhones" has to be diagnosable by a volunteer rather than
+# mysterious, so the failure has to say which Channel it happened on. MediaMTX
+# names the path and says the command exited, which is the line to look for; a
+# Channel ending normally says the command was stopped instead.
+FAULT_LOG=$(docker logs "$SERVER" 2>&1 | tail -n "+$((LOG_LINES + 1))" | grep 'command exited')
+assert_contains "a transcode failure produces a log line naming the affected Channel" \
+	"$FAULT_LOG" "[path $CHANNEL]"
+
+# Fault two: the Interpreter's WiFi blips at the sound desk. The media stops for
+# long enough to break the transcode's input, the WebRTC session survives it,
+# and the media comes back. Pausing the publisher is that, exactly: the process
+# is alive and sending nothing.
+echo
+BEFORE_BLIP=$(newest_segment "$LISTEN/hls/$AAC")
+docker pause "$TONE" >/dev/null 2>&1
+# Not a wait for the server to catch up — this number IS the fault. It has to
+# outlast the transcode's own read timeout on its input, or nothing breaks and
+# the test proves nothing, and it has to be shorter than the WebRTC session
+# timeout, or the Interpreter is gone rather than blipping.
+sleep 20
+docker unpause "$TONE" >/dev/null 2>&1
+BLIP_ENDED=$(date +%s)
+
+if poll_until "$RECOVERY_WINDOW" serving_new_audio "$LISTEN/hls/$AAC" "$BEFORE_BLIP"; then
+	_pass "an Interpreter dropping and coming back: the AAC encoding recovers on its own"
+	echo "     | recovered in $(($(date +%s) - BLIP_ENDED))s"
+else
+	_fail "an Interpreter dropping and coming back: the AAC encoding recovers on its own" \
+		"no new segment appeared within ${RECOVERY_WINDOW}s; it was still serving $BEFORE_BLIP"
+fi
+
+assert_http_status "the Interpreter is not displaced by their own connection blipping" \
+	"$LISTEN/hls/$CHANNEL/index.m3u8" 200
+
+# One transcode, still. A fault that left the old process behind would burn a
+# core for the rest of the service and publish nothing.
+assert_eq "one transcode runs after the faults, not two" \
+	"$(transcodes_running)" "1"
 
 # --- every other Channel also gets a working AAC encoding ---------------
 #

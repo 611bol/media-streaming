@@ -1,0 +1,408 @@
+// The Listen Page: a congregation member taps their language and hears it.
+//
+// Three decisions shape this file, and each is recorded elsewhere.
+//
+// Every Listener plays the AAC encoding, on every device (ADR 0006). So the
+// page attaches `<channel>-aac` and never chooses an encoding per phone.
+//
+// Whether the Channel is Live is read from the Interpreter's own path, not
+// from the encoding being played. CONTEXT.md defines a Channel as Live when an
+// Interpreter is publishing, whether or not a given encoding has caught up or
+// is working at all. Reading liveness from the encoding would make "Live, but
+// Listeners hear nothing" invisible; reading it from the Channel keeps it a
+// fault somebody can name.
+//
+// Playback is a real media element. iOS suspends the Web Audio API and WebRTC
+// when Safari is backgrounded or the screen locks, and does not suspend a media
+// element, which also gets the lock screen's Now Playing controls. Where the
+// browser plays HLS natively the page hands the playlist over and stays out of
+// the way; where it does not, the same element is driven through a player
+// library vendored into this repository.
+
+import {
+	FALLBACK,
+	applyTranslations,
+	bestLanguage,
+	fill,
+	loadMessages,
+	translator,
+} from "/shared/i18n.js";
+
+// The retry schedule, in seconds, for a Channel that is not playing. The last
+// entry is held for as long as the page is open: a Listener who arrives early,
+// or whose Interpreter has not set up yet, must still get audio when it starts,
+// and a page that gives up quietly is worse than no page.
+const BACKOFF = [2, 4, 8, 15];
+
+// How long the page waits between asks while it IS playing. The Interpreter
+// stopping has to reach the Listener promptly, or they sit listening to silence
+// believing the translation is still running.
+const WHILE_PLAYING = 2;
+
+const el = {
+	language: document.querySelector("#language"),
+	channels: document.querySelector("#channels"),
+	status: document.querySelector("#status"),
+	countdown: document.querySelector("#countdown"),
+	retry: document.querySelector("#retry"),
+	player: document.querySelector("#player"),
+};
+
+// Everything the page knows. `phase` is the one fact the whole page turns on,
+// and render() is the only thing that reads it.
+const state = {
+	messages: null,
+	translate: (key) => key,
+	language: FALLBACK,
+	// An explicit choice is respected from then on. Choosing a Channel sets the
+	// language only while the Listener has not said otherwise.
+	languageChosen: false,
+	channels: [],
+	channel: null,
+	// "idle", "connecting", "playing", "notBroadcasting" or "offline".
+	phase: "idle",
+	// Which entry of BACKOFF the next wait uses.
+	attempt: 0,
+	// The wait now running: its full length, and what is left of it.
+	delay: 0,
+	remaining: 0,
+	// True while an ask is in flight, so a slow answer cannot start a second.
+	asking: false,
+	hls: null,
+};
+
+// --- what the page says -------------------------------------------------
+
+// The message for each phase. One place decides what the page shows, from what
+// the page knows, so the words and the controls can never disagree.
+const MESSAGE = {
+	idle: "listenIdle",
+	connecting: "connecting",
+	playing: "nowListening",
+	notBroadcasting: "notBroadcasting",
+	offline: "phoneOffline",
+};
+
+// The two phases in which the page is waiting rather than playing. Both show a
+// countdown and a retry button; they differ in what they say is wrong, which is
+// the whole point of telling them apart.
+function waiting() {
+	return state.phase === "notBroadcasting" || state.phase === "offline";
+}
+
+function chosenChannel() {
+	return state.channels.find((channel) => channel.id === state.channel) ?? null;
+}
+
+// The Channel List is the only source of Channel labels, per ADR 0004. The
+// translation table carries the page's own words and must not restate them.
+function channelLabel(channel) {
+	if (!channel) return "";
+	return channel.labelEn && channel.labelEn !== channel.label
+		? `${channel.label} (${channel.labelEn})`
+		: channel.label;
+}
+
+function render() {
+	const t = state.translate;
+
+	document.title = t("listenPageTitle");
+	// The document's language, so that a screen reader and the browser's own
+	// font selection behave.
+	document.documentElement.lang = state.language;
+	applyTranslations(document, t);
+
+	for (const button of el.channels.querySelectorAll("button")) {
+		button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
+	}
+
+	el.status.textContent =
+		state.phase === "playing"
+			? fill(t("nowListening"), { channel: channelLabel(chosenChannel()) })
+			: t(MESSAGE[state.phase]);
+	el.status.dataset.state = state.phase;
+
+	el.countdown.hidden = !waiting();
+	el.retry.hidden = !waiting();
+	renderCountdown();
+}
+
+// The countdown is a whole translated sentence with a number in it, never a
+// sentence built from pieces: word order around a number differs by language.
+//
+// `data-delay` is the length of the wait now running and `data-remaining` is
+// what is left of it. Both are the numbers the Listener is reading, published
+// where a test can read them too.
+function renderCountdown() {
+	if (!waiting()) {
+		el.countdown.removeAttribute("data-delay");
+		el.countdown.removeAttribute("data-remaining");
+		el.countdown.textContent = "";
+		return;
+	}
+	el.countdown.dataset.delay = String(state.delay);
+	el.countdown.dataset.remaining = String(Math.max(0, state.remaining));
+	el.countdown.textContent = fill(state.translate("retryIn"), {
+		seconds: Math.max(0, state.remaining),
+	});
+}
+
+// --- the language -------------------------------------------------------
+
+function useLanguage(language) {
+	state.language = language;
+	state.translate = translator(state.messages, language);
+	el.language.value = language;
+	render();
+}
+
+function fillLanguages() {
+	const available = Object.keys(state.messages);
+	for (const language of available) {
+		const option = document.createElement("option");
+		option.value = language;
+		// Each language names itself. A control reading "Chinese" in English
+		// helps nobody who needs it.
+		option.textContent = state.messages[language].languageName;
+		el.language.append(option);
+	}
+
+	// Before any choice is made, open in the browser's preferred language where
+	// the page carries one, and in English otherwise.
+	useLanguage(bestLanguage(available, navigator.languages));
+
+	el.language.addEventListener("change", () => {
+		state.languageChosen = true;
+		useLanguage(el.language.value);
+	});
+}
+
+// --- the Channels -------------------------------------------------------
+
+async function fillChannels() {
+	const response = await fetch("/channels.json", { cache: "no-store" });
+	if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
+	const { channels } = await response.json();
+	state.channels = channels;
+
+	for (const channel of channels) {
+		const item = document.createElement("li");
+		const button = document.createElement("button");
+		button.type = "button";
+		button.dataset.channel = channel.id;
+		button.setAttribute("aria-pressed", "false");
+
+		// Each Channel in its own script, and in English beside it, so that a
+		// Listener recognises their language at a glance.
+		const name = document.createElement("span");
+		name.className = "channel-name";
+		name.textContent = channel.label;
+		button.append(name);
+
+		if (channel.labelEn && channel.labelEn !== channel.label) {
+			const english = document.createElement("span");
+			english.className = "channel-name-en";
+			english.textContent = ` ${channel.labelEn}`;
+			button.append(english);
+		}
+
+		button.addEventListener("click", () => chooseChannel(channel.id));
+		item.append(button);
+		el.channels.append(item);
+	}
+}
+
+// One tap. It starts the audio, and it puts the page into that Channel's
+// language, because choosing a Channel is choosing a language — that is the
+// whole point of this page for someone who reads nothing else.
+function chooseChannel(id) {
+	const channel = state.channels.find((one) => one.id === id);
+	if (!channel) return;
+
+	const changed = state.channel !== id;
+	state.channel = id;
+
+	if (!state.languageChosen && channel.language) useLanguage(channel.language);
+
+	// Changing Channel switches the audio, with no reload. The old encoding is
+	// let go first so that two are never attached at once.
+	if (changed) detach();
+
+	state.attempt = 0;
+	setPhase("connecting");
+	ask();
+}
+
+// --- playing it ---------------------------------------------------------
+
+// The player library, fetched from this building's own server and only where
+// the browser cannot play the playlist itself. Loading it from the internet
+// would make a page that plays a local stream depend on a route out of the
+// building.
+let libraryLoading = null;
+function playerLibrary() {
+	if (window.Hls) return Promise.resolve(window.Hls);
+	libraryLoading ??= new Promise((resolve, reject) => {
+		const script = document.createElement("script");
+		script.src = "./vendor/hls.light.min.js";
+		script.addEventListener("load", () => resolve(window.Hls));
+		script.addEventListener("error", () => reject(new Error("the player did not load")));
+		document.head.append(script);
+	});
+	return libraryLoading;
+}
+
+function attached() {
+	return Boolean(state.hls) || Boolean(el.player.getAttribute("src"));
+}
+
+// The AAC encoding of the chosen Channel, and never any other. Every Listener
+// plays it on every device; see ADR 0006.
+async function attach(channel) {
+	const playlist = `/hls/${channel}-aac/index.m3u8`;
+
+	if (el.player.canPlayType("application/vnd.apple.mpegurl")) {
+		// The browser plays this itself, which is the case that matters most: it
+		// is Safari, and it is the platform's own player all the way down.
+		el.player.src = playlist;
+	} else {
+		const Hls = await playerLibrary();
+		state.hls = new Hls({ lowLatencyMode: true });
+		state.hls.loadSource(playlist);
+		// The same media element either way, so background playback and the lock
+		// screen controls work the same on both paths.
+		state.hls.attachMedia(el.player);
+	}
+
+	el.player.hidden = false;
+	// A page that cannot start playing on its own is not a failure worth a
+	// message: the element is on the page with its own controls.
+	await el.player.play().catch(() => {});
+}
+
+function detach() {
+	el.player.pause();
+	if (state.hls) {
+		state.hls.destroy();
+		state.hls = null;
+	}
+	el.player.removeAttribute("src");
+	el.player.load();
+	el.player.hidden = true;
+}
+
+// --- is anybody broadcasting? -------------------------------------------
+
+// The two failure states are told apart by their causes, never guessed at.
+// "Not broadcasting" is the server answering that the Channel is not Live.
+// "This phone is offline" is the request not reaching the server at all. They
+// call for opposite responses — wait, or go and fix your phone — so the page
+// must never report one when it means the other.
+//
+// Returns true for Live, false for not Live, and null for could not ask.
+async function channelIsLive(channel) {
+	try {
+		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
+		return response.ok;
+	} catch {
+		return null;
+	}
+}
+
+function setPhase(phase) {
+	state.phase = phase;
+	render();
+}
+
+// Start a wait. `seconds` is how long, and the countdown is shown for the two
+// phases that are waiting rather than playing.
+function wait(seconds) {
+	state.delay = seconds;
+	state.remaining = seconds;
+	renderCountdown();
+}
+
+// The next wait after a failure: 2, 4, 8, 15, and then 15 for as long as the
+// page is open.
+function nextBackoff() {
+	const seconds = BACKOFF[Math.min(state.attempt, BACKOFF.length - 1)];
+	state.attempt += 1;
+	return seconds;
+}
+
+async function ask() {
+	if (!state.channel || state.asking) return;
+	const asked = state.channel;
+	state.asking = true;
+	const live = await channelIsLive(asked);
+	state.asking = false;
+
+	// The Listener changed Channel while this ask was in flight, so its answer
+	// is about a Channel nobody is on any more. Acting on it would show one
+	// Channel's state under another Channel's name.
+	if (state.channel !== asked) return;
+
+	if (live === true) {
+		state.attempt = 0;
+		if (!attached()) await attach(state.channel);
+		setPhase("playing");
+		wait(WHILE_PLAYING);
+		return;
+	}
+
+	if (live === false) {
+		// The Channel is confirmed not Live, so there is nothing to play. The
+		// offline case deliberately does not do this: the player recovers on its
+		// own when the phone rejoins the network, and cutting it off would turn a
+		// walk past a thick wall into the end of the service.
+		if (attached()) detach();
+		setPhase("notBroadcasting");
+	} else {
+		setPhase("offline");
+	}
+	wait(nextBackoff());
+}
+
+// One clock drives the countdown and the asks alike, so the number the Listener
+// reads and the moment of the next attempt cannot drift apart.
+function tick() {
+	if (!state.channel || state.asking) return;
+	state.remaining -= 1;
+	if (state.remaining <= 0) {
+		ask();
+		return;
+	}
+	renderCountdown();
+}
+
+// A tap means somebody is watching and expects the next attempt to be prompt,
+// so a manual retry resets the schedule rather than joining the queue.
+el.retry.addEventListener("click", () => {
+	state.attempt = 0;
+	ask();
+});
+
+// --- start --------------------------------------------------------------
+
+async function start() {
+	state.messages = await loadMessages();
+	fillLanguages();
+
+	try {
+		await fillChannels();
+	} catch {
+		setPhase("idle");
+		el.status.textContent = state.translate("channelsUnavailable");
+		return;
+	}
+
+	// The page makes no sound until a Channel is chosen. Somebody opening it
+	// during prayer must not broadcast into the room, so nothing is attached and
+	// the player has no source at all.
+	setPhase("idle");
+	setInterval(tick, 1000);
+}
+
+start().catch(() => {
+	el.status.textContent = state.translate("channelsUnavailable");
+});
