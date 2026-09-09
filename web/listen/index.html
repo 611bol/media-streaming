@@ -1,1 +1,151 @@
-<!doctype html><meta charset=utf-8><title>Listen</title><h1>Listen Page placeholder</h1>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Listen</title>
+
+<!--
+  The Listen Page. A congregation member opens one address on their own phone,
+  taps their language, and hears the translation.
+
+  No user-visible words are written here. Every one of them carries a
+  `data-message` key and is filled from web/shared/messages.json, so that a
+  translator works on data and never on markup. The one exception is the
+  <title> above, which the page rewrites in the chosen language as it loads.
+
+  The Channel labels are the other exception, and they come from
+  web/listen/channels.json — the hand-authored Channel List, which ADR 0004
+  makes the only source of what Channels exist and what they are called. The
+  translation table must not restate them.
+
+  Playback is a real <audio> element, and that is the whole of background
+  audio. iOS suspends the Web Audio API and WebRTC when Safari is backgrounded
+  or the screen locks; it does not suspend a media element, which also gets the
+  lock screen's Now Playing controls. See CLAUDE.md.
+
+  Nothing is loaded from the internet. The building's LAN may have no route out,
+  so the player library is vendored into vendor/ and served from the building's
+  own server.
+-->
+
+<style>
+	:root {
+		color-scheme: light dark;
+		--edge: #8884;
+	}
+
+	body {
+		font: 17px/1.5 system-ui, sans-serif;
+		margin: 0 auto;
+		padding: 1.5rem 1rem 3rem;
+		max-width: 34rem;
+	}
+
+	h1 { font-size: 1.5rem; margin: 0 0 1.25rem; }
+
+	h2 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
+
+	.field { margin-bottom: 1.25rem; }
+
+	label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+
+	select {
+		font: inherit;
+		width: 100%;
+		padding: 0.6rem;
+		border: 1px solid var(--edge);
+		border-radius: 0.4rem;
+		background: Field;
+		color: FieldText;
+	}
+
+	/* The Channel List. One tap per language, and the taps are large: a
+	   Listener uses this one-handed, in a dim room, during a service. */
+	#channels {
+		display: grid;
+		gap: 0.6rem;
+		margin: 0 0 1.5rem;
+		padding: 0;
+		list-style: none;
+	}
+
+	#channels button {
+		font: inherit;
+		width: 100%;
+		padding: 1rem;
+		text-align: left;
+		border: 1px solid var(--edge);
+		border-radius: 0.5rem;
+		background: Field;
+		color: FieldText;
+	}
+
+	#channels button[aria-pressed="true"] {
+		background: Highlight;
+		color: HighlightText;
+		font-weight: 600;
+	}
+
+	.channel-name { font-size: 1.15rem; }
+
+	.channel-name-en { opacity: 0.7; font-size: 0.9rem; }
+
+	#status {
+		padding: 0.9rem;
+		border: 1px solid var(--edge);
+		border-radius: 0.4rem;
+	}
+
+	#status[data-state="playing"] { border-color: Highlight; font-weight: 600; }
+
+	#countdown { margin-top: 0.75rem; font-size: 0.95rem; opacity: 0.8; }
+
+	#retry {
+		font: inherit;
+		font-weight: 600;
+		width: 100%;
+		margin-top: 0.75rem;
+		padding: 0.9rem;
+		border: 0;
+		border-radius: 0.4rem;
+		background: Highlight;
+		color: HighlightText;
+	}
+
+	/* The player is the platform's own. It is shown once a Channel is chosen,
+	   so that the Listener has a pause control that is the one their phone
+	   already gives them, on the screen and on the lock screen. */
+	#player { width: 100%; margin-top: 1rem; }
+</style>
+</head>
+<body>
+
+<h1 data-message="listenHeading"></h1>
+
+<div class="field">
+	<label for="language" data-message="languageLabel"></label>
+	<!-- Each language names itself, so a Listener can find theirs without
+	     reading a language they do not know. -->
+	<select id="language"></select>
+</div>
+
+<h2 data-message="chooseChannel"></h2>
+<!-- Filled from the hand-authored Channel List, per ADR 0004. The page asks the
+     server nothing about which Channels exist, and an encoding is not a Channel
+     and never appears here. -->
+<ul id="channels"></ul>
+
+<!-- Both of these change without the Listener touching anything, which is what
+     `aria-live` is for: a Listener using a screen reader hears that the
+     translation stopped, or that their phone is off the network, rather than
+     silence they cannot account for. -->
+<p id="status" data-state="idle" aria-live="polite"></p>
+<p id="countdown" aria-live="polite" hidden></p>
+<button id="retry" type="button" data-message="retryNow" hidden></button>
+
+<audio id="player" controls playsinline preload="none" hidden></audio>
+
+<script type="module" src="./listen.js"></script>
+</body>
+</html>

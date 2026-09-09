@@ -75,6 +75,16 @@ export function translator(table, language) {
 	return (key) => chosen[key] ?? fallback[key] ?? key;
 }
 
+// A translated sentence with a value in it. The sentence is translated whole,
+// with `{name}` marking where the value goes, because word order around a name
+// or a number differs by language and a sentence built from pieces is one no
+// language actually uses.
+export function fill(template, values) {
+	return template.replace(/\{(\w+)\}/g, (whole, name) =>
+		name in values ? String(values[name]) : whole,
+	);
+}
+
 // Put the translations into the page. Every element carrying `data-message`
 // is filled from the table, which is what keeps user-visible text out of the
 // markup and inside the data a translator edits.

@@ -79,6 +79,18 @@ Four things about it cost real time if they are got wrong:
 - **`-aac` paths go in `mediamtx.yml` only, never in `channels.json`.** They are second
   encodings of a Channel, not Channels.
 
+It recovers from a fault on its own, and `./test/run.sh` injects three faults to prove it:
+the transcode is killed while a Listener is attached; the Interpreter drops outright and
+reconnects; and the Interpreter's connection blips briefly, which breaks the transcode's
+input without the Channel ever stopping. All three end with Listeners hearing audio again in
+about ten seconds, with nobody intervening and the Interpreter never displaced. The one wait
+that remains is on the ingest path and is deliberate: an Interpreter who dropped cannot
+retake their own Channel until their stale WebRTC session is reaped, because
+`overridePublisher: false` refuses the second publisher. **When
+diagnosing "silence on iPhones", look in the media server's log for
+`[path <channel>] runOnAvailable command exited`** — a transcode that died says that and
+names its Channel, while a Channel ending normally says `command stopped` instead.
+
 ## Gotchas that cost real time
 
 - **`webrtcAdditionalHosts` must be the server's actual LAN IP.** Wrong value fails as a
@@ -96,8 +108,10 @@ Four things about it cost real time if they are got wrong:
   Interpreter Mac.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
-  beside it; then the Channel goes into `web/listen/channels.json`. Nothing enforces
-  agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the steps.
+  beside it; then the Channel goes into `web/listen/channels.json`, whose `language` field
+  names the interface language the Listen Page switches to when somebody taps it. Nothing
+  enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
+  steps.
 - **`channels.json` is served on both origins from its one copy**, by a `handle` route in
   the broadcast site of the `Caddyfile`. The same is true of `web/shared/`, which holds the
   words both pages show. Copying either into `web/broadcast/` would create a second list to
@@ -135,9 +149,13 @@ Three scripts, at three seams:
 | `stack-test.sh` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
 | `page-test.sh` | a real browser on both origins | what a page shows a person, and what a button does |
 
-`page-test.sh` needs `certs/` and a browser image, which it fetches once. It drives
-Chromium over the DevTools Protocol from `test/browser/cdp.mjs`, with no test framework
-and nothing installed at test time — `test/lib.sh` still holds the assertion vocabulary.
+`page-test.sh` needs `certs/` and a browser image, which it fetches once. **The image must
+carry a Chromium built with proprietary codecs**, because every Listener plays AAC (ADR
+0006) and a Chromium without them answers `canPlayType('audio/mp4; codecs="mp4a.40.2"')`
+with an empty string. The Listen Page then fails its tests for a reason that has nothing to
+do with the page. Alpine's Chromium package has them; the Playwright image, which this
+suite used first, does not. It drives Chromium over the DevTools Protocol from
+`test/browser/cdp.mjs`, with no test framework and nothing installed at test time — `test/lib.sh` still holds the assertion vocabulary.
 A probe in `test/browser/probes.mjs` reports what it saw as `key=value` lines, and the
 shell asserts on those.
 
@@ -188,20 +206,37 @@ Two things about it are worth knowing before changing it:
 - **Kicking is not a feature, anywhere.** No override, no force, no management panel, no
   control that ends somebody else's session. If it is ever wanted it gets its own ADR.
 
-**The Listen Page does not exist.** `web/listen/index.html` is still a one-line
-placeholder. Still to build:
+**The Listen Page is built.** `web/listen/` holds it, and it shares `web/shared/` with the
+Broadcast Page, so a message both pages show is worded once and a translator works once. A
+Listener opens one plain-HTTP address, taps their language, and hears the translation;
+`test/page-test.sh` drives a real browser and proves audio actually plays, that both
+failure states are distinguishable, and that the retry schedule is what this file says.
 
-- **Listen Page** — read `channels.json`, attach `hls.js` to `/hls/<channel>-aac/index.m3u8`
-  (ADR 0006: every Listener plays the AAC encoding, and liveness is read from the
-  Interpreter's own path),
-  and distinguish the **two** failure states that are actually distinguishable: "not
-  broadcasting" (the Interpreter has not started, or has dropped — these are the same 404
-  and cannot be told apart, see ADR 0004) and "this phone is offline". Show a retry
-  countdown and a manual retry button. Back off 2s → 4s → 8s → 15s and hold at 15s;
-  never stop retrying while the page is open. A manual retry **resets the backoff to 2s**,
-  because a tap means someone is watching and expects the next attempt to be prompt.
-  It shares `web/shared/` with the Broadcast Page, so a message both pages show is worded
-  once and a translator works once.
+Five things about it are worth knowing before changing it:
+
+- **It plays `<channel>-aac`, and reads liveness from `<channel>`.** Every Listener plays
+  the AAC encoding on every device (ADR 0006); a Channel is Live when an Interpreter is
+  publishing, whether or not an encoding has caught up (CONTEXT.md). Reading liveness from
+  the encoding instead would make "Live, but Listeners hear nothing" invisible.
+- **Playback is a real `<audio>` element, and that is the whole of background audio.**
+  Where the browser plays HLS natively the page hands the playlist over; where it does not
+  it drives the same element through hls.js. See the note below on what iOS suspends.
+- **hls.js is vendored in `web/listen/vendor/`, not fetched from a CDN.** The building's
+  LAN may have no route out. It is loaded only when the browser cannot play the playlist
+  itself, so an iPhone never fetches it.
+- **The two failure states are told apart by their causes.** "Not broadcasting" is the
+  server answering that the Channel is not Live. "This phone is offline" is the request not
+  reaching the server at all. They call for opposite responses, so the page must never
+  report one when it means the other, and must never merge them. Note that "has not
+  started" and "has dropped" are the same 404 and cannot be told apart; ADR 0004.
+- **The retry schedule is 2s → 4s → 8s → 15s, held at 15s, for as long as the page is
+  open.** A manual retry resets it to 2s, because a tap means somebody is watching and
+  expects the next attempt to be prompt. `test/page-test.sh` asserts those numbers, so the
+  spec and the code cannot drift apart.
+
+Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
+language. The tag comes from `channels.json`, which keeps the Channel List the only list.
+An explicit choice from the language control wins from then on.
 
 **OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
 no audio-only output mode, so its WHIP output always carries a video track. That makes it
@@ -210,9 +245,10 @@ not exercise the audio-only stream shape, the per-Listener bandwidth budget, or 
 codec set that production actually uses. For those, use the ffmpeg test tone above.
 
 ⚠️ **The Channel itself is Opus, and Apple's HLS does not support Opus. Confirmed on
-hardware.** The AAC transcode above answers this, and all six Channels are served in AAC
-today. The Listen Page does not exist yet, so no iPhone reaches those encodings in
-practice.
+hardware.** The AAC transcode above answers this, all six Channels are served in AAC today,
+and the Listen Page plays the AAC encoding on every device. **This has not yet been
+confirmed on a real iPhone**: the browser tests prove an AAC-capable browser plays it, which
+is not the same as an iPhone in the building.
 Tested on a real iPhone running **iOS 26.6**: native playback fails with
 `MEDIA_ERR_DECODE`, and the device reports no Opus support
 (`canPlayType('audio/mp4; codecs="opus"')` → empty) while AAC returns `probably`.
@@ -228,8 +264,8 @@ See `docs/issues/ios-opus-playback.md` for the full result and the remedy.
 **Background audio on iOS is a solved problem, and does not need a native app.** HTML5
 `<audio>`/`<video>` media elements keep playing when Safari is backgrounded or the screen
 locks, with Now Playing controls. What iOS suspends is the *Web Audio API* and *WebRTC* —
-different mechanisms. So the Listen Page should attach a real `<audio>` element and let
-Safari play HLS natively, rather than driving playback through a library on iOS.
+different mechanisms. So the Listen Page attaches a real `<audio>` element and lets Safari
+play HLS natively, rather than driving playback through a library on iOS.
 
 ## Agent skills
 

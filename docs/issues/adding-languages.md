@@ -72,10 +72,18 @@ edit, still no code, but worth spelling out so the second spot isn't missed.
    loudly, in the MediaMTX log.
 2. Add the matching entry to `web/listen/channels.json`:
    ```json
-   { "id": "<id>", "label": "<native script>", "labelEn": "<English name>" }
+   { "id": "<id>", "label": "<native script>", "labelEn": "<English name>",
+     "language": "<interface language tag>" }
    ```
    The `-aac` path is not a Channel and does NOT get an entry here — see the note on `-aac`
    paths above.
+
+   `language` is the interface language the Listen Page switches to when somebody taps this
+   Channel, because choosing a Channel is choosing a language. It must be one of the keys in
+   `web/shared/messages.json`. It lives here rather than in the page so that the Channel
+   List stays the only list, which is the cost ADR 0004 exists to avoid. A Channel whose
+   language the translation table does not carry still works: the page falls back to
+   English rather than rendering blank text.
 3. Validate the config without disturbing the running stack — it exits immediately on a
    bad config:
    ```sh

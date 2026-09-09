@@ -17,7 +17,7 @@
 // read about a failure goes to stderr, so a failing probe explains itself
 // without corrupting the values the shell is parsing.
 
-import { launch } from "./cdp.mjs";
+import { launch, sleep } from "./cdp.mjs";
 
 // The origins as they are reached from inside the private compose network,
 // which is where this probe runs — the same way test/stack-test.sh reaches
@@ -63,6 +63,67 @@ function optionValues(selector) {
 	  .map(o => o.value).join(',')`;
 }
 
+// The Listen Page, open and filled from the Channel List. Waiting for the
+// Channels to appear rather than for a guessed number of seconds is the same
+// rule every other wait in this suite follows.
+async function openListenPage(browser) {
+	const page = await browser.newPage();
+	await page.open(LISTEN + "/");
+	await page.waitFor(
+		"document.querySelectorAll('#channels button').length > 0",
+		30000,
+		"the Channel List to be rendered",
+	);
+	return page;
+}
+
+// Tap a Channel, exactly as a Listener does.
+function tapChannel(page, channel) {
+	return page.click(`#channels button[data-channel="${channel}"]`);
+}
+
+// What the page is telling the Listener right now.
+const LISTEN_MESSAGE = "document.querySelector('#status').textContent";
+
+// Audio that is actually playing, as a person would judge it: the player is not
+// paused, it has data, and its position is moving. A player that is attached
+// and stalled fails this, which is the failure worth catching.
+async function audioIsPlaying(page, timeoutMs) {
+	await page.waitFor(
+		`(() => { const a = document.querySelector('#player');
+		  return !a.paused && a.readyState >= 3 && a.currentTime > 0; })()`,
+		timeoutMs,
+		"the audio to be playing",
+	);
+	const first = await page.evaluate("document.querySelector('#player').currentTime");
+	await sleep(1500);
+	const second = await page.evaluate("document.querySelector('#player').currentTime");
+	return second > first;
+}
+
+// The lengths of the successive waits the page counts down, read from the
+// numbers the Listener is reading. A new wait is recognised by the countdown
+// jumping upwards, so that two waits of the same length are still two waits.
+async function waitsCountedDown(page, howMany, timeoutMs) {
+	const seen = [];
+	const deadline = Date.now() + timeoutMs;
+	let previous = null;
+
+	while (seen.length < howMany && Date.now() < deadline) {
+		const countdown = await page.evaluate(
+			`(() => { const c = document.querySelector('#countdown');
+			  return { delay: c.getAttribute('data-delay'), remaining: c.getAttribute('data-remaining') }; })()`,
+		);
+		const remaining = Number(countdown.remaining);
+		if (countdown.delay !== null && !Number.isNaN(remaining)) {
+			if (previous === null || remaining > previous) seen.push(Number(countdown.delay));
+			previous = remaining;
+		}
+		await sleep(150);
+	}
+	return seen;
+}
+
 async function openBroadcastPage(browser) {
 	const page = await browser.newPage();
 	await page.open(BROADCAST + "/");
@@ -78,12 +139,191 @@ async function openBroadcastPage(browser) {
 }
 
 const probes = {
-	// A Listener opens the Listen Page and reads it. Plain HTTP, per ADR 0002.
+	// A Listener opens the Listen Page and reads it, before touching anything.
+	// Plain HTTP, per ADR 0002.
 	"a Listener opens the Listen Page": async (browser) => {
-		const page = await browser.newPage();
-		await page.open(LISTEN + "/");
+		const page = await openListenPage(browser);
 		report("title", await page.evaluate("document.title"));
 		report("text", await page.text());
+
+		// The Channels the page offers, and the words it offers them in. Both
+		// come from the hand-authored Channel List and from nowhere else.
+		report(
+			"channels",
+			await page.evaluate(
+				`Array.from(document.querySelectorAll('#channels button')).map(b => b.dataset.channel).join(',')`,
+			),
+		);
+		report(
+			"channelLabels",
+			await page.evaluate(
+				`Array.from(document.querySelectorAll('#channels button')).map(b => b.textContent.trim()).join(' | ')`,
+			),
+		);
+
+		// The page must make no sound until a Channel is chosen. Somebody opening
+		// it during prayer must not broadcast into the room, so the player has no
+		// source at all rather than a source it happens not to be playing.
+		report(
+			"silentBeforeAnyChoice",
+			await page.evaluate(
+				`(() => { const a = document.querySelector('#player');
+				  return a.paused && !a.currentSrc && !a.getAttribute('src'); })()`,
+			),
+		);
+
+		// The page asks the server nothing about which Channels exist. It reads
+		// the Channel List, and everything else it fetches is its own assets.
+		report("asked", page.requests().join(" "));
+	},
+
+	// The whole point of the page: a Listener taps their language and hears the
+	// translation. Both Channels named are Live before this probe starts.
+	"a Listener picks a Channel and hears it": async (browser, [channel, other]) => {
+		const page = await openListenPage(browser);
+		await tapChannel(page, channel);
+
+		report("audioIsPlaying", await audioIsPlaying(page, PLAYLIST_APPEARS));
+		report("saysListening", await page.evaluate(LISTEN_MESSAGE));
+
+		// Choosing a Channel is choosing a language, which is the whole point of
+		// this page for a Listener who reads nothing else.
+		report("pageLanguage", await page.evaluate("document.documentElement.lang"));
+
+		// A marker that a reload would destroy. Changing Channel must switch the
+		// audio without one.
+		await page.evaluate("window.__sameVisit = true");
+		await tapChannel(page, other);
+		report("audioIsPlayingAfterChange", await audioIsPlaying(page, PLAYLIST_APPEARS));
+		report("sameVisitAfterChange", await page.evaluate("window.__sameVisit === true"));
+
+		// An explicit language choice is respected from then on, rather than
+		// being overwritten the next time the Listener changes Channel.
+		await page.choose("#language", "ja");
+		await tapChannel(page, channel);
+		await audioIsPlaying(page, PLAYLIST_APPEARS);
+		report("languageAfterChangingChannel", await page.evaluate("document.documentElement.lang"));
+
+		// WHICH encoding was played. A media element driven through a player
+		// library reports a `blob:` source, so what the page really read is
+		// visible in what it asked the network for and nowhere else.
+		const asked = page.requests();
+		report(
+			"playedEncodings",
+			asked
+				.filter((url) => url.includes("index.m3u8"))
+				.map((url) => new URL(url).pathname)
+				.filter((path, at, all) => all.indexOf(path) === at)
+				.join(" "),
+		);
+		// Segments, as opposed to the playlist the page polls for liveness. A
+		// segment fetched from a Channel's own path would mean a Listener was
+		// served Opus, which no device in the building is asked to decode.
+		const segmentPaths = asked
+			.filter((url) => /\.(mp4|m4s|ts)(\?|$)/.test(url))
+			.map((url) => new URL(url).pathname.split("/").slice(0, 3).join("/"))
+			.filter((path, at, all) => all.indexOf(path) === at);
+		report("segmentsFetched", segmentPaths.join(" "));
+		report(
+			"opusSegmentsFetched",
+			segmentPaths.some((path) => path === `/hls/${channel}` || path === `/hls/${other}`),
+		);
+	},
+
+	// A Listener taps a Channel nobody is broadcasting on. This is the ordinary
+	// case of arriving before the Interpreter, and the page must say so and keep
+	// trying rather than look broken.
+	"a Listener waits for a Channel that is not Live": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.choose("#language", "en");
+		await tapChannel(page, channel);
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+			30000,
+			"the page to say the translation has not started",
+		);
+		report("notBroadcastingMessage", await page.evaluate(LISTEN_MESSAGE));
+		report("retryOffered", await page.evaluate("document.querySelector('#retry').hidden === false"));
+
+		// The schedule, read from the numbers the Listener is reading: 2, 4, 8,
+		// 15, and then 15 for as long as the page is open.
+		const waits = await waitsCountedDown(page, 5, 90000);
+		report("countdowns", waits.join(","));
+
+		// A tap means somebody is watching and expects the next attempt to be
+		// prompt, so a manual retry resets the schedule to its shortest wait.
+		await page.click("#retry");
+		await page.waitFor(
+			"document.querySelector('#countdown').dataset.delay === '2'",
+			20000,
+			"a manual retry to reset the countdown",
+		);
+		report("countdownAfterManualRetry", "2");
+
+		// The same message in the Listener's own language. A Listener who reads
+		// no English needs the moments when something is wrong most of all.
+		await page.choose("#language", "ja");
+		report("notBroadcastingMessageJa", await page.evaluate(LISTEN_MESSAGE));
+	},
+
+	// The other failure, which calls for the opposite response: the phone itself
+	// is off the network, and no amount of retrying the server will help.
+	"a Listener's phone loses the network": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.choose("#language", "en");
+
+		await page.setOffline(true);
+		await tapChannel(page, channel);
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'offline'",
+			30000,
+			"the page to say this phone is offline",
+		);
+		report("offlineMessage", await page.evaluate(LISTEN_MESSAGE));
+
+		await page.choose("#language", "ja");
+		report("offlineMessageJa", await page.evaluate(LISTEN_MESSAGE));
+		await page.choose("#language", "en");
+
+		// Rejoining the network must recover on its own. The Channel here is
+		// idle, so the page moves to the other failure and keeps trying.
+		await page.setOffline(false);
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+			60000,
+			"the page to recover on its own once the network returns",
+		);
+		report("recoveredWhenNetworkReturned", "true");
+		report("notBroadcastingMessage", await page.evaluate(LISTEN_MESSAGE));
+	},
+
+	// A Listener waiting when the Interpreter starts, and still there when they
+	// stop. Both transitions happen with nobody touching the phone. The shell
+	// starts and stops the publisher around this probe, which says when it is
+	// waiting so the shell does not have to guess.
+	"a Listener waits through an Interpreter starting and stopping": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.choose("#language", "en");
+		await tapChannel(page, channel);
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+			30000,
+			"the page to say the translation has not started",
+		);
+		report("waitingForInterpreter", "true");
+
+		await audioIsPlaying(page, PLAYLIST_APPEARS + PLAYLIST_GOES);
+		report("startedWithNoAction", "true");
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+			PLAYLIST_GOES,
+			"the page to say the translation stopped",
+		);
+		report("stoppedWithNoAction", "true");
+		report("messageAfterStopping", await page.evaluate(LISTEN_MESSAGE));
 	},
 
 	// An Interpreter opens the Broadcast Page and reads it. HTTPS with a

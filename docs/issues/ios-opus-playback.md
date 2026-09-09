@@ -71,8 +71,11 @@ which is true for AAC and not for Opus.
 ## Step 1 — verify before building anything
 
 Ten minutes. Do not build a transcode pipeline on the strength of a forum post.
-`web/listen/codec-test.html` performs the whole test; it is a diagnostic page, not part of
-the product, and should be deleted once the answer is recorded in ADR 0003.
+`web/listen/codec-test.html` performed the whole test; it was a diagnostic page, not part
+of the product. **It has since been removed.** The answer it gave is recorded here and in
+ADR 0006, and the Listen Page now plays the AAC encoding on every device. The steps below
+are kept as the record of how the answer was reached; rebuild the page from this file if
+the question is ever reopened.
 
 1. `docker compose up -d`, and note the server's LAN IP.
 2. Push the test tone from CLAUDE.md to `mandarin`, extending `-t 30` to `-t 1800` so the

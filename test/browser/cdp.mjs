@@ -6,25 +6,43 @@
 // is the smallest thing that opens a page, reads what is on it, and clicks
 // something — driven by test/browser/probes.mjs, which test/page-test.sh runs.
 //
-// Node 22 carries a global WebSocket, and the Playwright image carries a
-// Chromium binary, so the two together need nothing installed at test time.
-// The image is used as a box with a browser in it, not as a framework.
+// Node carries a global WebSocket, and the browser image carries a Chromium
+// binary, so the two together need nothing installed at test time. The image is
+// used as a box with a browser in it, not as a framework.
+//
+// The browser has to be one that decodes AAC. Every Listener plays the AAC
+// encoding (ADR 0006), so a browser without it cannot answer the one question
+// the Listen Page tests exist to ask: does audio actually play? Chromium built
+// without proprietary codecs answers `canPlayType('audio/mp4; codecs="mp4a.40.2"')`
+// with an empty string, and the Listen Page then fails in the test for a reason
+// that has nothing to do with the page. test/page-test.sh names the image.
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const DEBUG_PORT = 9222;
 
-// The browser binary the Playwright image ships. Its directory carries the
-// build number, which changes when the image is bumped, so find it rather than
-// pinning it in two places.
+// The browser binary the image ships, named by the image rather than guessed
+// here, so that changing the image is a one-line change in test/page-test.sh.
+// The usual places are tried after that, so a person running this by hand does
+// not have to know the variable exists.
 function chromePath() {
+	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+
+	for (const candidate of ["/usr/bin/chromium-browser", "/usr/bin/chromium"]) {
+		if (existsSync(candidate)) return candidate;
+	}
+
+	// The Playwright image keeps its browser under a directory carrying the
+	// build number, which changes when the image is bumped.
 	const root = "/ms-playwright";
-	const dir = readdirSync(root).find((name) => name.startsWith("chromium-"));
+	const dir = existsSync(root)
+		? readdirSync(root).find((name) => name.startsWith("chromium-"))
+		: null;
 	if (!dir) {
-		throw new Error(`no chromium found under ${root}`);
+		throw new Error("no chromium found; set CHROME_PATH");
 	}
 	return join(root, dir, "chrome-linux", "chrome");
 }
@@ -170,6 +188,14 @@ export class Page {
 		);
 	}
 
+	// Every URL this page has asked the network for, in order. It is how a test
+	// sees WHICH encoding a phone actually played: a media element driven
+	// through a player library reports a `blob:` source, so the playlist it is
+	// really reading is observable here and nowhere else.
+	requests() {
+		return this.browser.requests.get(this.sessionId) ?? [];
+	}
+
 	// Cut this page off from the network, so that "this phone is offline" can
 	// be told apart from "the Channel is not Live".
 	async setOffline(offline) {
@@ -193,9 +219,17 @@ class Browser {
 		this.userDataDir = userDataDir;
 		this.nextId = 1;
 		this.pending = new Map();
+		// What each open page has asked the network for, keyed by that page.
+		this.requests = new Map();
 
 		ws.addEventListener("message", (event) => {
 			const message = JSON.parse(event.data);
+			if (message.method === "Network.requestWillBeSent" && message.sessionId) {
+				const seen = this.requests.get(message.sessionId) ?? [];
+				seen.push(message.params.request.url);
+				this.requests.set(message.sessionId, seen);
+				return;
+			}
 			if (message.id && this.pending.has(message.id)) {
 				const { resolve, reject } = this.pending.get(message.id);
 				this.pending.delete(message.id);
