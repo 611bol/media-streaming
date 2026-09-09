@@ -91,10 +91,13 @@ hlsAddress: :8888
 hlsVariant: lowLatency
 
 # Latency dial (Q16: start conservative, measure on the real WiFi).
-# Client buffer target is PART-HOLD-BACK = 3 x hlsPartDuration.
+# Client buffer target is PART-HOLD-BACK = 3 x hlsPartDuration. This only
+# helps a client that speaks LL-HLS (hls.js, Safari). A classic-HLS client
+# (VLC) ignores PART-HOLD-BACK and buffers whole segments instead, so its
+# delay scales with hlsSegmentDuration, not hlsPartDuration.
 # Lower these to cut latency; raise them if phones stutter on a busy AP.
-hlsPartDuration: 1s        # default 200ms
-hlsSegmentDuration: 4s     # default 1s
+hlsPartDuration: 0.8s      # default 200ms
+hlsSegmentDuration: 2s     # default 1s
 
 hlsAllowOrigins: ['*']
 
