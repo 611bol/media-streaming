@@ -97,9 +97,9 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   silent five-second DTLS timeout: MediaMTX logs a created session, then nothing. It does
   not look like a config error. It is the most common cause of "WebRTC just doesn't
   connect".
-- **Editing `Caddyfile` requires `docker compose restart caddy`.** It is read at startup,
-  unlike `./web`, which is a bind mount and updates live. A change that appears to have no
-  effect is usually this.
+- **Editing `Caddyfile` requires `docker compose restart caddy`.** It is read at startup.
+  A change that appears to have no effect is usually this. `./web` is no longer a bind
+  mount and needs its own rebuild instead — see "The web build" below.
 - **MediaMTX's HLS server issues a `cookieCheck` 302 whose `Location` is prefix-unaware.**
   The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
   listeners into the static file server and 404s.
@@ -141,13 +141,18 @@ The tests publish on `18080` and `18443`, and suffix their container names, so t
 beside a stack left up for a service. They run one after another, so they never contend
 for those ports.
 
-Three scripts, at three seams:
+Four scripts, at four seams, in the order `run.sh` runs them:
 
 | Script | Seam | Asserts |
 |---|---|---|
+| `typecheck-test.sh` | `bun run typecheck` against `tsconfig.json` | `web/`'s TypeScript compiles |
 | `config-test.sh` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack-test.sh` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
 | `page-test.sh` | a real browser on both origins | what a page shows a person, and what a button does |
+
+`typecheck-test.sh` runs first because it is the cheapest: no Docker Compose, no browser,
+just `bun install` and `tsc --noEmit` inside an `oven/bun` container, so a maintainer's typo
+is reported in seconds rather than partway through a Docker Compose run.
 
 `page-test.sh` needs `certs/` and a browser image, which it fetches once. **The image must
 carry a Chromium built with proprietary codecs**, because every Listener plays AAC (ADR
@@ -158,6 +163,47 @@ suite used first, does not. It drives Chromium over the DevTools Protocol from
 `test/browser/cdp.mjs`, with no test framework and nothing installed at test time — `test/lib.sh` still holds the assertion vocabulary.
 A probe in `test/browser/probes.mjs` reports what it saw as `key=value` lines, and the
 shell asserts on those.
+
+### The web build
+
+`web/broadcast/`, `web/listen/`, and `web/shared/` are built by Vite, run through Bun. This
+is the first Node-ecosystem tooling in the repository — everything above this needs only
+Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it runs. Both
+`docker-compose.yml`'s `web-build` service and `test/typecheck-test.sh` run it inside an
+`oven/bun` container instead, so a host still needs nothing but Docker to build or test.
+
+- **`docker compose up` builds automatically.** The `web-build` service runs `bun install`
+  then `bun run build` into a named volume, once, and exits; `caddy` waits for it
+  (`depends_on: ... condition: service_completed_successfully`) before it starts, so Caddy
+  never serves a stale or missing `dist/`. There is no separate manual build step.
+- **Editing `web/broadcast/broadcast.js`, `web/listen/listen.js`, or `web/shared/`, needs a
+  rebuild.** Unlike the old direct bind mount, these are compiled into `dist/` once by
+  `web-build` and Caddy serves only that. Restart the stack
+  (`docker compose up -d --build` does not rebuild `web-build`'s output by itself — use
+  `docker compose up -d --force-recreate web-build caddy`, or `./test/run.sh`, which always
+  rebuilds) to pick a change up. This is `Caddyfile`'s "requires a restart" gotcha, below,
+  again, for a different file.
+- **Type-check without Docker Compose**, against the same `tsconfig.json` the test seam
+  uses:
+
+  ```sh
+  bun install
+  bun run typecheck
+  ```
+
+- **`bun run build`** runs `vite build`, then `scripts/copy-static.sh`, which copies the
+  files a page reaches with `fetch()` or a runtime `<script src>` rather than an import —
+  `web/shared/messages.json`, `web/listen/channels.json`, `web/listen/vendor/` — into
+  `dist/`. Vite's own import graph never sees these, so nothing puts them in `dist/` on its
+  own; a change to any of them still needs a rebuild, exactly like a change to `listen.js`.
+- **`web/shared/` stays the one source directory** both pages' builds read (ADR 0004).
+  Nothing in the build duplicates it: `i18n.ts` is imported by both pages, so Vite gives it
+  one shared chunk in `dist/assets/`; `messages.json` is fetched at runtime instead of
+  imported, so `scripts/copy-static.sh` copies it once, to `dist/shared/`, served on both
+  origins by the Caddyfile's existing `/shared/*` route — exactly as it was before Vite.
+- **`bun.lock` is committed.** A fresh checkout installs the exact versions this was built
+  and tested against; `bun install --frozen-lockfile` (what both the build service and
+  `typecheck-test.sh` run) fails rather than silently drifting from it.
 
 Push a test tone, when you need a Live Channel but have no interpreter. Its WHIP muxer
 rejects mono, so keep `-ac 2`:
