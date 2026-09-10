@@ -154,11 +154,25 @@ if ! docker image inspect "$BROWSER_IMAGE" >/dev/null 2>&1; then
 	fi
 fi
 
-# run_probe <name> [argument ...]
+# run_probe <name> [argument ...] [-- <name> [argument ...] ...]
 #
-# Runs one probe in a browser on the compose network and prints what it saw.
+# Runs one or more scenarios in ONE browser process on the compose network and
+# prints what each saw. Several scenario names separated by a literal `--`
+# share one Chromium launch (test/browser/probes.mjs); this is how this script
+# boots far fewer Chromium instances than it has scenarios. Grouping a
+# scenario with the next one is safe only when both use default launch
+# options and no shell-driven stack change (starting or stopping a test tone,
+# waiting for a playlist to appear or disappear) is needed between them —
+# where such a change IS needed, or where a scenario needs the browser's real,
+# non-default autoplay policy, it stays in its own call, exactly as every
+# scenario did before batching existed. probes.mjs refuses, loudly and before
+# launching anything, a batch that mixes scenarios wanting different launch
+# options.
+#
 # The probe's own diagnostics go to stderr and are shown; only `key=value`
-# lines reach stdout.
+# lines, and one `# scenario: NAME` marker line ahead of each scenario's own
+# lines, reach stdout. Read one scenario's slice back out with
+# scenario_output, below.
 run_probe() {
 	docker run --rm --init --network "$NETWORK" \
 		-v "$ROOT/test/browser:/probe:ro" \
@@ -168,6 +182,24 @@ run_probe() {
 		-e NODE_NO_WARNINGS=1 \
 		--entrypoint node \
 		"$BROWSER_IMAGE" "$NODE_FLAGS" /probe/probes.mjs "$@"
+}
+
+# scenario_output <batch-output> <scenario-name>
+#
+# The slice of a (possibly batched) run_probe call that belongs to one named
+# scenario, found by the "# scenario: NAME" marker probes.mjs prints ahead of
+# each scenario's own lines. Needed only because a batched call can report the
+# same key name from more than one scenario (both "a Listener opens the
+# Listen Page" and "an Interpreter opens the Broadcast Page" report `title`,
+# for example); reading the right slice first keeps probe_value unambiguous.
+# A solo run_probe call has exactly one slice, so this is safe to use
+# everywhere run_probe is.
+scenario_output() {
+	printf '%s\n' "$1" | awk -v marker="# scenario: $2" '
+		$0 == marker { found=1; next }
+		/^# scenario: / { if (found) exit }
+		found { print }
+	'
 }
 
 # probe_value <output> <key>
@@ -186,12 +218,24 @@ fi
 
 poll_until 30 curl -sf -o /dev/null --max-time 2 "$LISTEN/channels.json"
 
-# --- the Listener's page ------------------------------------------------
+# --- the Listener's page, the Interpreter's page, its controls, and a full
+#     go-live-then-stop cycle --------------------------------------------
+#
+# These four scenarios share one Chromium process: none needs a non-default
+# launch option, and nothing shell-driven has to happen to the stack between
+# any two of them (see run_probe's own comment on the rule).
+
+BATCH1=$(run_probe \
+	"a Listener opens the Listen Page" -- \
+	"an Interpreter opens the Broadcast Page" -- \
+	"an Interpreter looks at the controls" -- \
+	"an Interpreter goes Live and then stops" "$FREE_CHANNEL" \
+	2>&1)
 
 echo
 echo "== what a Listener sees"
 
-LISTENER_SAW=$(run_probe "a Listener opens the Listen Page" 2>&1)
+LISTENER_SAW=$(scenario_output "$BATCH1" "a Listener opens the Listen Page")
 printf '%s\n' "$LISTENER_SAW" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_contains "a Listener reaching the Listen Page is shown a page, not an error" \
@@ -244,7 +288,7 @@ assert_not_contains "the page loads nothing from outside its own origin" \
 echo
 echo "== what an Interpreter sees"
 
-INTERPRETER_SAW=$(run_probe "an Interpreter opens the Broadcast Page" 2>&1)
+INTERPRETER_SAW=$(scenario_output "$BATCH1" "an Interpreter opens the Broadcast Page")
 printf '%s\n' "$INTERPRETER_SAW" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_contains "an Interpreter reaching the Broadcast Page over HTTPS is shown a page" \
@@ -262,7 +306,7 @@ assert_eq "the Broadcast Page is a secure context, so it may ask for a microphon
 echo
 echo "== the controls on the Broadcast Page"
 
-CONTROLS=$(run_probe "an Interpreter looks at the controls")
+CONTROLS=$(scenario_output "$BATCH1" "an Interpreter looks at the controls")
 
 # The Channel dropdown offers the Channels the Channel List names, and no
 # others. An Interpreter cannot invent a Channel by mistyping, and the AAC
@@ -302,7 +346,7 @@ assert_eq "the go-live button is enabled on a free Channel" \
 echo
 echo "== an Interpreter goes Live and then stops"
 
-LIVE_RUN=$(run_probe "an Interpreter goes Live and then stops" "$FREE_CHANNEL")
+LIVE_RUN=$(scenario_output "$BATCH1" "an Interpreter goes Live and then stops")
 
 assert_eq "an Interpreter can go Live on a free Channel from the page alone" \
 	"$(probe_value "$LIVE_RUN" channelWentLive)" "true"
@@ -396,7 +440,15 @@ for ch in "$HEARD_CHANNEL" "$HEARD_OTHER_CHANNEL"; do
 	fi
 done
 
-HEARD=$(run_probe "a Listener picks a Channel and hears it" "$HEARD_CHANNEL" "$HEARD_OTHER_CHANNEL" 2>&1)
+# These two share one Chromium process: both are already run back-to-back
+# against the same two already-started test tones, with no shell action
+# needed between them — the first candidate this rule was written for.
+BATCH2=$(run_probe \
+	"a Listener picks a Channel and hears it" "$HEARD_CHANNEL" "$HEARD_OTHER_CHANNEL" -- \
+	"a Listener's browser hedges on native HLS support" "$HEARD_CHANNEL" \
+	2>&1)
+
+HEARD=$(scenario_output "$BATCH2" "a Listener picks a Channel and hears it")
 printf '%s\n' "$HEARD" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_eq "choosing a Channel with an Interpreter publishing plays audio" \
@@ -428,7 +480,7 @@ assert_eq "changing Channel needs no reload" \
 # A browser that hedges "maybe" rather than answering "probably" or "" must
 # still hear it, by falling to the player library instead of a raw <audio src>
 # the browser cannot actually parse.
-HEDGED=$(run_probe "a Listener's browser hedges on native HLS support" "$HEARD_CHANNEL" 2>&1)
+HEDGED=$(scenario_output "$BATCH2" "a Listener's browser hedges on native HLS support")
 printf '%s\n' "$HEDGED" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_eq "a browser that only hedges support still gets real audio" \
@@ -449,10 +501,17 @@ docker rm -f "$TONE-heard" "$TONE-other" >/dev/null 2>&1
 # that shows one message for both sends people to the wrong remedy during a
 # service, when nobody can ask for help.
 
+# These two share one Chromium process: both use default launch options and
+# neither needs a shell-driven stack change before the other.
+BATCH3=$(run_probe \
+	"a Listener waits for a Channel that is not Live" "$IDLE_CHANNEL" -- \
+	"a Listener's phone loses the network" "$OFFLINE_CHANNEL" \
+	2>&1)
+
 echo
 echo "== a Listener meets a Channel that is not Live"
 
-WAITED=$(run_probe "a Listener waits for a Channel that is not Live" "$IDLE_CHANNEL" 2>&1)
+WAITED=$(scenario_output "$BATCH3" "a Listener waits for a Channel that is not Live")
 printf '%s\n' "$WAITED" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_contains "an idle Channel says the translation has not started" \
@@ -475,7 +534,7 @@ assert_contains "the message is translated rather than left blank" \
 echo
 echo "== a Listener's own phone is offline"
 
-OFFLINE=$(run_probe "a Listener's phone loses the network" "$OFFLINE_CHANNEL" 2>&1)
+OFFLINE=$(scenario_output "$BATCH3" "a Listener's phone loses the network")
 printf '%s\n' "$OFFLINE" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
 
 assert_contains "a phone that cannot reach the server says so" \

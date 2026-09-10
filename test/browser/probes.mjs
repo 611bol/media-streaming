@@ -1,6 +1,6 @@
 // The things a probe can do in a browser, named after what a person would do.
 //
-//   node probes.mjs "<probe>" [argument ...]
+//   node probes.mjs "<probe>" [argument ...] [-- "<probe>" [argument ...] ...]
 //
 // A probe opens a page against the running stack, does what its name says, and
 // prints what it observed as `key=value` lines. test/page-test.sh reads those
@@ -13,9 +13,21 @@
 // peer connection, the constraint object, or any function the page defines, so
 // that the page's structure stays free to change without a test changing.
 //
-// A probe prints nothing but `key=value` on stdout. Anything a person needs to
+// A probe prints nothing but `key=value` on stdout, plus one `# scenario: NAME`
+// marker line ahead of each scenario's own lines. Anything a person needs to
 // read about a failure goes to stderr, so a failing probe explains itself
 // without corrupting the values the shell is parsing.
+//
+// One invocation can run several scenarios in one browser process, one launch,
+// separated by a literal `--`. Each still gets its own isolated page
+// (browser.newPage(), in cdp.mjs) — cookies, localStorage, and in-page state
+// never leak from one scenario to the next, only the browser process itself is
+// shared. This is what test/page-test.sh's run_probe uses to boot far fewer
+// Chromium instances: grouping is safe only when every scenario in one call
+// shares the same launch flags and needs no shell-driven stack change between
+// it and the next (see main(), below, and test/page-test.sh's own comment on
+// the rule). A scenario that throws stops the rest of its batch — the ones
+// after it never run — and main() says which one failed.
 
 import { launch, sleep } from "./cdp.mjs";
 
@@ -35,6 +47,14 @@ const PLAYLIST_GOES = 120000;
 // carrying any is folded onto one line.
 function report(key, value) {
 	process.stdout.write(`${key}=${String(value).replace(/\s+/g, " ").trim()}\n`);
+}
+
+// The marker main() prints ahead of each scenario's own `key=value` lines, so
+// that two scenarios reporting the same key in one batched invocation are
+// never ambiguous: test/page-test.sh's scenario_output splits the combined
+// output on this exact line before reading any key from it.
+function scenarioMarker(name) {
+	return `# scenario: ${name}`;
 }
 
 // Ask the page itself whether a Channel is answering. The fetch runs in the
@@ -583,19 +603,78 @@ probes["a Listener's browser refuses to autoplay when the Interpreter arrives"].
 	autoplayPolicy: "user-gesture-required",
 };
 
-async function main() {
-	const name = process.argv[2];
-	const probe = probes[name];
-	if (!probe) {
-		console.error(`no such probe: ${name}`);
-		console.error("known probes:");
-		for (const known of Object.keys(probes)) console.error(`  ${known}`);
+// argv, split on literal "--" into one group per scenario: the scenario name
+// first, its own arguments after. A single scenario with no "--" at all is
+// one group, so `node probes.mjs "name" arg1 arg2` still works exactly as it
+// always has.
+function parseScenarioCalls(argv) {
+	const groups = [[]];
+	for (const token of argv) {
+		if (token === "--") groups.push([]);
+		else groups[groups.length - 1].push(token);
+	}
+	return groups
+		.filter((group) => group.length > 0)
+		.map(([name, ...args]) => ({ name, args }));
+}
+
+// Look up every requested scenario before anything launches, so an unknown
+// name or a mismatched launchOptions fails loudly and immediately rather than
+// partway through a batch.
+function resolveScenarioCalls(calls) {
+	const resolved = calls.map((call) => {
+		const probe = probes[call.name];
+		if (!probe) {
+			console.error(`no such probe: ${call.name}`);
+			console.error("known probes:");
+			for (const known of Object.keys(probes)) console.error(`  ${known}`);
+			process.exit(2);
+		}
+		return { ...call, probe };
+	});
+
+	// Every scenario in one invocation must share the same launch options.
+	// Chrome's launch flags apply to the whole browser process, not to a
+	// single page, so two scenarios wanting different flags cannot share one
+	// process — and today only the autoplay-policy scenario wants anything
+	// other than the default, so mixing it into a batch is always the bug,
+	// never the intent.
+	const distinctOptions = new Set(
+		resolved.map((call) => JSON.stringify(call.probe.launchOptions ?? null)),
+	);
+	if (distinctOptions.size > 1) {
+		console.error("these scenarios cannot share one browser process — they ask for different launch options:");
+		for (const call of resolved) {
+			console.error(`  ${call.name}: ${JSON.stringify(call.probe.launchOptions ?? "(default)")}`);
+		}
 		process.exit(2);
 	}
 
-	const browser = await launch(probe.launchOptions);
+	return resolved;
+}
+
+async function main() {
+	const calls = resolveScenarioCalls(parseScenarioCalls(process.argv.slice(2)));
+	if (calls.length === 0) {
+		console.error("no probe given");
+		process.exit(2);
+	}
+
+	const browser = await launch(calls[0].probe.launchOptions);
 	try {
-		await probe(browser, process.argv.slice(3));
+		for (const call of calls) {
+			process.stdout.write(`${scenarioMarker(call.name)}\n`);
+			try {
+				await call.probe(browser, call.args);
+			} catch (err) {
+				// A scenario that throws stops the rest of its batch. Naming it
+				// here is what lets a batched failure read the way a single-probe
+				// failure always has, rather than as an unattributed timeout
+				// somewhere in a merged stream of output.
+				console.error(`  scenario "${call.name}" failed: ${err.message}`);
+				process.exit(1);
+			}
+		}
 	} finally {
 		await browser.close();
 	}
