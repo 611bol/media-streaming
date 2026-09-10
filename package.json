@@ -1,0 +1,14 @@
+{
+	"name": "media-streaming-web",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "vite build && bash scripts/copy-static.sh",
+		"typecheck": "tsc --noEmit",
+		"dev": "vite"
+	},
+	"devDependencies": {
+		"typescript": "5.7.3",
+		"vite": "6.0.7"
+	}
+}

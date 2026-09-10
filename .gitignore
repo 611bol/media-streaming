@@ -6,5 +6,12 @@ recordings/
 
 .DS_Store
 
+# Installed by `bun install`; bun.lock is committed instead.
+node_modules/
+
+# Vite's build output — written by the web-build service (docker-compose.yml)
+# or by `bun run build` on the host. Never the source of truth.
+dist/
+
 # Claude Workspaces
 .claude/worktrees/*
