@@ -130,6 +130,12 @@ export class Page {
 		private readonly sessionId: string,
 	) {}
 
+	// Deliberately Promise<any>, not a narrower or generic type: a raw
+	// DevTools Protocol result's shape depends on which `method` was sent, and
+	// every caller already destructures the one field it wants (`targetId`,
+	// `result.value`, and so on) right where it calls this. A generic
+	// `send<T>` would just move the same unchecked assumption to each call
+	// site instead of removing it.
 	send(method: string, params?: Record<string, unknown>): Promise<any> {
 		return this.browser.send(method, params, this.sessionId);
 	}
@@ -143,6 +149,13 @@ export class Page {
 	}
 
 	// The result of an expression, with a promise awaited if it returns one.
+	// Also deliberately `any`: `expression` is a string of page JavaScript, so
+	// its return value's type is whatever that string's author already knows
+	// it to be — probes.ts reads the result as a string, a boolean, or an
+	// object literal depending on which expression it passed, and TypeScript
+	// has no way to connect those two without either a runtime schema check
+	// this suite doesn't need or a generic parameter every call site would
+	// have to state and could still get wrong.
 	async evaluate(expression: string): Promise<any> {
 		const { result, exceptionDetails } = await this.send("Runtime.evaluate", {
 			expression,

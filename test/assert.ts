@@ -4,8 +4,12 @@
 // bash — test/typecheck-test.sh, test/config-test.sh, and test/stack-test.sh
 // are unchanged by this file and keep using it. This module exists because
 // test/page-test.sh itself moved to TypeScript; it is that one seam's own
-// equivalent, ported assertion-for-assertion from test/lib.sh so every
-// assertion keeps its exact wording and exact pass/fail behavior.
+// equivalent. assertContains, assertNotContains, assertEq, pollUntil, and
+// summary are ported assertion-for-assertion from test/lib.sh, so every
+// assertion built from them keeps its exact wording and exact pass/fail
+// behavior. assertTrue and fetchWithTimeout are this file's own small
+// additions — test/lib.sh had no shared helper for either shape, inlining
+// them at their one call site instead.
 //
 // There is deliberately no test framework here, matching test/lib.sh's own
 // stated reason: the project's established verification is a curl (now a
@@ -78,19 +82,23 @@ export async function pollUntil(seconds: number, condition: () => Promise<boolea
 	return false;
 }
 
-// assertHttpStatus(name, url, expected)
-export async function assertHttpStatus(name: string, url: string, expected: string): Promise<void> {
-	let actual = "000";
+// fetchWithTimeout(url, timeoutMs)
+//
+// A fetch that gives up after timeoutMs rather than hanging on a server that
+// never answers, resolving null on any failure — a timed-out request, a
+// dropped connection, an unreachable host — so a caller can treat "no
+// answer" as one case instead of catching separately. Every wait in this
+// seam that polls a URL shares this one shape.
+export async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response | null> {
 	try {
 		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), 10000);
-		const res = await fetch(url, { signal: controller.signal, redirect: "follow" });
+		const timeout = setTimeout(() => controller.abort(), timeoutMs);
+		const res = await fetch(url, { signal: controller.signal });
 		clearTimeout(timeout);
-		actual = String(res.status);
+		return res;
 	} catch {
-		actual = "000";
+		return null;
 	}
-	assertEq(name, actual, expected);
 }
 
 export function summary(name: string): boolean {

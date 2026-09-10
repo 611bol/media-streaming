@@ -59,6 +59,7 @@ import {
 	assertEq,
 	assertNotContains,
 	assertTrue,
+	fetchWithTimeout,
 	mediamtxImage,
 	pollUntil,
 	summary,
@@ -199,16 +200,9 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
 // The condition the waits below wait for, named so that a wait reads as the
 // thing it is waiting for rather than as a loop.
 async function servedPlaylist(url: string): Promise<boolean> {
-	try {
-		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), 3000);
-		const res = await fetch(url, { signal: controller.signal });
-		clearTimeout(timeout);
-		if (!res.ok) return false;
-		return (await res.text()).includes("#EXTM3U");
-	} catch {
-		return false;
-	}
+	const res = await fetchWithTimeout(url, 3000);
+	if (!res || !res.ok) return false;
+	return (await res.text()).includes("#EXTM3U");
 }
 
 // ensureBunBinary() — see this file's header for why. Copies `bun` out of an
@@ -361,15 +355,8 @@ async function main(): Promise<number> {
 	stackUp = true;
 
 	await pollUntil(30, async () => {
-		try {
-			const controller = new AbortController();
-			const timeout = setTimeout(() => controller.abort(), 2000);
-			const res = await fetch(`${LISTEN}/channels.json`, { signal: controller.signal });
-			clearTimeout(timeout);
-			return res.ok;
-		} catch {
-			return false;
-		}
+		const res = await fetchWithTimeout(`${LISTEN}/channels.json`, 2000);
+		return res !== null && res.ok;
 	});
 
 	// --- the Listener's page, the Interpreter's page, its controls, and a

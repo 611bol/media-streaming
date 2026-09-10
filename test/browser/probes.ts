@@ -29,9 +29,8 @@
 // scenario that throws stops the rest of its batch — the ones after it never
 // run — and main() says which one failed.
 
-import { launch, sleep, type Page } from "./cdp";
+import { launch, sleep, type Browser, type Page } from "./cdp";
 
-type Browser = Awaited<ReturnType<typeof launch>>;
 type Probe = ((browser: Browser, args: string[]) => Promise<void>) & {
 	launchOptions?: { autoplayPolicy: string };
 };
