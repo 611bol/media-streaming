@@ -11,11 +11,17 @@
 # fastest check fails first, before a maintainer waits on Docker Compose for
 # a typo.
 #
-# Bun is not assumed to be on the host — CLAUDE.md says plainly that nothing
-# beyond Docker is installed to run this suite — so this runs inside the same
-# `oven/bun` image docker-compose.yml's `web-build` service uses. A named
+# Bun is not assumed to be on the host for THIS seam — so it runs inside the
+# same `oven/bun` image docker-compose.yml's `web-build` service uses. A named
 # volume over node_modules keeps a repeat run fast without ever writing into
-# the checked-out working tree on the host.
+# the checked-out working tree on the host. (test/page-test.ts is a separate,
+# later exception to "nothing beyond Docker": see its own header and
+# test/run.sh's comment on why it could not do what this script does.)
+#
+# tsconfig.json's `include` covers both `web/**` and `test/**`, so this one
+# run of `tsc --noEmit` catches a typo in the browser test harness
+# (test/browser/*.ts, test/page-test.ts, test/assert.ts) exactly as it
+# catches one in either page.
 
 set -u
 

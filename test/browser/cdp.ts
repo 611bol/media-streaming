@@ -4,31 +4,43 @@
 // keeps that true. The suite needed a browser because curl sees playlists and
 // not what a page shows a person; it did not need a browser framework. So this
 // is the smallest thing that opens a page, reads what is on it, and clicks
-// something — driven by test/browser/probes.mjs, which test/page-test.sh runs.
+// something — driven by test/browser/probes.ts, which test/page-test.ts runs.
 //
-// Node carries a global WebSocket, and the browser image carries a Chromium
-// binary, so the two together need nothing installed at test time. The image is
-// used as a box with a browser in it, not as a framework.
+// This runs under Bun, not the browser image's own Node (see test/page-test.ts's
+// own note on why, and what that costs). Bun carries a global WebSocket and
+// fetch, so the two together, plus the browser image's Chromium binary, need
+// nothing else installed at test time. The image is used as a box with a
+// browser in it, not as a framework.
 //
 // The browser has to be one that decodes AAC. Every Listener plays the AAC
 // encoding (ADR 0006), so a browser without it cannot answer the one question
 // the Listen Page tests exist to ask: does audio actually play? Chromium built
 // without proprietary codecs answers `canPlayType('audio/mp4; codecs="mp4a.40.2"')`
 // with an empty string, and the Listen Page then fails in the test for a reason
-// that has nothing to do with the page. test/page-test.sh names the image.
+// that has nothing to do with the page. test/page-test.ts names the image.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
+
+// The shape spawn() returns for stdio: ["ignore", "ignore", "pipe"] — no
+// writable stdin, no readable stdout, a readable stderr. Named once so
+// chromeArgs()'s caller and the Browser class agree on it.
+type ChromeProcess = ChildProcessByStdio<null, null, Readable>;
 
 const DEBUG_PORT = 9222;
 
+interface LaunchOptions {
+	autoplayPolicy?: string;
+}
+
 // The browser binary the image ships, named by the image rather than guessed
-// here, so that changing the image is a one-line change in test/page-test.sh.
+// here, so that changing the image is a one-line change in test/page-test.ts.
 // The usual places are tried after that, so a person running this by hand does
 // not have to know the variable exists.
-function chromePath() {
+function chromePath(): string {
 	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
 
 	for (const candidate of ["/usr/bin/chromium-browser", "/usr/bin/chromium"]) {
@@ -40,7 +52,7 @@ function chromePath() {
 	const root = "/ms-playwright";
 	const dir = existsSync(root)
 		? readdirSync(root).find((name) => name.startsWith("chromium-"))
-		: null;
+		: undefined;
 	if (!dir) {
 		throw new Error("no chromium found; set CHROME_PATH");
 	}
@@ -56,7 +68,7 @@ function chromePath() {
 // do with the page under test. The one probe that exists to prove what a
 // real, gesture-required browser does passes the real policy name here
 // instead, and pairs it with tap() rather than click().
-function chromeArgs(userDataDir, autoplayPolicy = "no-user-gesture-required") {
+function chromeArgs(userDataDir: string, autoplayPolicy = "no-user-gesture-required"): string[] {
 	return [
 		"--headless=new",
 		`--remote-debugging-port=${DEBUG_PORT}`,
@@ -85,11 +97,11 @@ function chromeArgs(userDataDir, autoplayPolicy = "no-user-gesture-required") {
 	];
 }
 
-async function readyWebSocketUrl(deadline) {
+async function readyWebSocketUrl(deadline: number): Promise<string> {
 	while (Date.now() < deadline) {
 		try {
 			const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
-			const body = await res.json();
+			const body = (await res.json()) as { webSocketDebuggerUrl?: string };
 			if (body.webSocketDebuggerUrl) return body.webSocketDebuggerUrl;
 		} catch {
 			// Not listening yet.
@@ -99,23 +111,30 @@ async function readyWebSocketUrl(deadline) {
 	throw new Error("the browser never opened its debugging port");
 }
 
-export function sleep(ms) {
+export function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface PendingCall {
+	resolve: (value: unknown) => void;
+	reject: (err: Error) => void;
 }
 
 // One open page. Every method is something a person could do to it, or
 // something a person could see on it.
 export class Page {
-	constructor(browser, sessionId) {
-		this.browser = browser;
-		this.sessionId = sessionId;
-	}
+	targetId = "";
 
-	send(method, params) {
+	constructor(
+		private readonly browser: Browser,
+		private readonly sessionId: string,
+	) {}
+
+	send(method: string, params?: Record<string, unknown>): Promise<any> {
 		return this.browser.send(method, params, this.sessionId);
 	}
 
-	async open(url) {
+	async open(url: string): Promise<void> {
 		await this.send("Page.navigate", { url });
 		await this.send("Page.loadEventFired").catch(() => {});
 		// Page.navigate resolves when the navigation commits, which is before
@@ -124,7 +143,7 @@ export class Page {
 	}
 
 	// The result of an expression, with a promise awaited if it returns one.
-	async evaluate(expression) {
+	async evaluate(expression: string): Promise<any> {
 		const { result, exceptionDetails } = await this.send("Runtime.evaluate", {
 			expression,
 			awaitPromise: true,
@@ -139,11 +158,11 @@ export class Page {
 	}
 
 	// Everything the page shows a person, as text.
-	text() {
+	text(): Promise<string> {
 		return this.evaluate("document.body.innerText");
 	}
 
-	async click(selector) {
+	async click(selector: string): Promise<void> {
 		const clicked = await this.evaluate(
 			`(() => { const el = document.querySelector(${JSON.stringify(selector)});
 			  if (!el) return false; el.click(); return true; })()`,
@@ -154,10 +173,10 @@ export class Page {
 	// A trusted input event, indistinguishable to the browser from a person's
 	// finger. click() above calls el.click() from JavaScript, which Chrome never
 	// counts as user activation — fine for almost every probe, because
-	// chromeArgs() below runs with the autoplay check disabled. The one probe
+	// chromeArgs() above runs with the autoplay check disabled. The one probe
 	// that deliberately runs at the browser's real, strict autoplay policy
 	// needs the real thing, which only a dispatched input event gives it.
-	async tap(selector) {
+	async tap(selector: string): Promise<void> {
 		const rect = await this.evaluate(
 			`(() => { const el = document.querySelector(${JSON.stringify(selector)});
 			  if (!el) return null;
@@ -183,7 +202,7 @@ export class Page {
 
 	// Choose an option, and tell the page, exactly as a person choosing from a
 	// dropdown does.
-	async choose(selector, value) {
+	async choose(selector: string, value: string): Promise<void> {
 		const chosen = await this.evaluate(
 			`(() => { const el = document.querySelector(${JSON.stringify(selector)});
 			  if (!el) return false;
@@ -197,27 +216,24 @@ export class Page {
 	// Poll an expression until it is true. Every wait in this suite waits for
 	// the thing it needs, never for a guessed number of seconds — the same rule
 	// poll_until states in test/lib.sh.
-	async waitFor(expression, timeoutMs, what = expression) {
+	async waitFor(expression: string, timeoutMs: number, what: string = expression): Promise<void> {
 		const deadline = Date.now() + timeoutMs;
-		let lastError = null;
+		let lastError: Error | null = null;
 		while (Date.now() < deadline) {
 			try {
 				if (await this.evaluate(expression)) return;
 				lastError = null;
 			} catch (err) {
-				lastError = err;
+				lastError = err as Error;
 			}
 			await sleep(200);
 		}
-		throw new Error(
-			`waited ${timeoutMs}ms and never saw: ${what}` +
-				(lastError ? ` (last error: ${lastError.message})` : ""),
-		);
+		throw new Error(`waited ${timeoutMs}ms and never saw: ${what}` + (lastError ? ` (last error: ${lastError.message})` : ""));
 	}
 
 	// Wait for words to appear on the page, which is what a test about a
 	// message is really waiting for.
-	async waitForText(needle, timeoutMs) {
+	async waitForText(needle: string, timeoutMs: number): Promise<void> {
 		await this.waitFor(
 			`document.body.innerText.includes(${JSON.stringify(needle)})`,
 			timeoutMs,
@@ -229,13 +245,13 @@ export class Page {
 	// sees WHICH encoding a phone actually played: a media element driven
 	// through a player library reports a `blob:` source, so the playlist it is
 	// really reading is observable here and nowhere else.
-	requests() {
+	requests(): string[] {
 		return this.browser.requests.get(this.sessionId) ?? [];
 	}
 
 	// Cut this page off from the network, so that "this phone is offline" can
 	// be told apart from "the Channel is not Live".
-	async setOffline(offline) {
+	async setOffline(offline: boolean): Promise<void> {
 		await this.send("Network.emulateNetworkConditions", {
 			offline,
 			latency: 0,
@@ -244,23 +260,24 @@ export class Page {
 		});
 	}
 
-	async close() {
+	async close(): Promise<void> {
 		await this.browser.send("Target.closeTarget", { targetId: this.targetId });
 	}
 }
 
 class Browser {
-	constructor(ws, process, userDataDir) {
-		this.ws = ws;
-		this.process = process;
-		this.userDataDir = userDataDir;
-		this.nextId = 1;
-		this.pending = new Map();
-		// What each open page has asked the network for, keyed by that page.
-		this.requests = new Map();
+	private nextId = 1;
+	private readonly pending = new Map<number, PendingCall>();
+	// What each open page has asked the network for, keyed by that page.
+	readonly requests = new Map<string, string[]>();
 
+	constructor(
+		private readonly ws: WebSocket,
+		private readonly process: ChromeProcess,
+		readonly userDataDir: string,
+	) {
 		ws.addEventListener("message", (event) => {
-			const message = JSON.parse(event.data);
+			const message = JSON.parse(event.data as string);
 			if (message.method === "Network.requestWillBeSent" && message.sessionId) {
 				const seen = this.requests.get(message.sessionId) ?? [];
 				seen.push(message.params.request.url);
@@ -268,7 +285,7 @@ class Browser {
 				return;
 			}
 			if (message.id && this.pending.has(message.id)) {
-				const { resolve, reject } = this.pending.get(message.id);
+				const { resolve, reject } = this.pending.get(message.id)!;
 				this.pending.delete(message.id);
 				if (message.error) reject(new Error(message.error.message));
 				else resolve(message.result);
@@ -277,18 +294,16 @@ class Browser {
 			// A page's own errors are printed rather than swallowed. A broken
 			// page should fail as a broken page, not as a mysterious timeout.
 			if (message.method === "Runtime.exceptionThrown") {
-				const text =
-					message.params.exceptionDetails?.exception?.description ??
-					message.params.exceptionDetails?.text;
+				const text = message.params.exceptionDetails?.exception?.description ?? message.params.exceptionDetails?.text;
 				console.error(`  [page error] ${text}`);
 			}
 		});
 	}
 
-	send(method, params = {}, sessionId) {
+	send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> {
 		const id = this.nextId++;
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+			this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
 			this.ws.send(JSON.stringify({ id, method, params, sessionId }));
 			setTimeout(() => {
 				if (this.pending.delete(id)) {
@@ -301,14 +316,9 @@ class Browser {
 	// A fresh page, isolated from every other page this browser has open.
 	// Isolated, because "reopening the page" must be able to find what the last
 	// visit remembered, while an unrelated page must not.
-	async newPage() {
-		const { targetId } = await this.send("Target.createTarget", {
-			url: "about:blank",
-		});
-		const { sessionId } = await this.send("Target.attachToTarget", {
-			targetId,
-			flatten: true,
-		});
+	async newPage(): Promise<Page> {
+		const { targetId } = await this.send("Target.createTarget", { url: "about:blank" });
+		const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
 		const page = new Page(this, sessionId);
 		page.targetId = targetId;
 		await page.send("Page.enable");
@@ -317,7 +327,7 @@ class Browser {
 		return page;
 	}
 
-	async close() {
+	async close(): Promise<void> {
 		try {
 			this.ws.close();
 		} catch {
@@ -327,8 +337,10 @@ class Browser {
 	}
 }
 
+export type { Browser };
+
 // Start a browser, and give it back once it answers.
-export async function launch({ autoplayPolicy } = {}) {
+export async function launch({ autoplayPolicy }: LaunchOptions = {}): Promise<Browser> {
 	const userDataDir = mkdtempSync(join(tmpdir(), "browser-probe-"));
 	const child = spawn(chromePath(), chromeArgs(userDataDir, autoplayPolicy), {
 		stdio: ["ignore", "ignore", "pipe"],
@@ -340,11 +352,9 @@ export async function launch({ autoplayPolicy } = {}) {
 
 	const url = await readyWebSocketUrl(Date.now() + 30000);
 	const ws = new WebSocket(url);
-	await new Promise((resolve, reject) => {
-		ws.addEventListener("open", resolve, { once: true });
-		ws.addEventListener("error", () => reject(new Error("the browser refused the debugging connection")), {
-			once: true,
-		});
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve(), { once: true });
+		ws.addEventListener("error", () => reject(new Error("the browser refused the debugging connection")), { once: true });
 	});
 	return new Browser(ws, child, userDataDir);
 }

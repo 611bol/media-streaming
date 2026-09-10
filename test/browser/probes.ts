@@ -1,12 +1,12 @@
 // The things a probe can do in a browser, named after what a person would do.
 //
-//   node probes.mjs "<probe>" [argument ...] [-- "<probe>" [argument ...] ...]
+//   bun probes.ts "<probe>" [argument ...] [-- "<probe>" [argument ...] ...]
 //
 // A probe opens a page against the running stack, does what its name says, and
-// prints what it observed as `key=value` lines. test/page-test.sh reads those
-// lines and asserts on them with the same assert_* helpers every other script
-// in this suite uses. The assertion vocabulary stays in bash; only the seeing
-// happens here.
+// prints what it observed as `key=value` lines. test/page-test.ts reads those
+// lines and asserts on them with the same assert* helpers every other script
+// in this suite uses (test/assert.ts). The assertion vocabulary stays out of
+// this file; only the seeing happens here.
 //
 // A probe reaches for the page the way a person does — the controls, the words
 // on the screen, whether a button can be pressed. It must not reach into the
@@ -16,20 +16,25 @@
 // A probe prints nothing but `key=value` on stdout, plus one `# scenario: NAME`
 // marker line ahead of each scenario's own lines. Anything a person needs to
 // read about a failure goes to stderr, so a failing probe explains itself
-// without corrupting the values the shell is parsing.
+// without corrupting the values test/page-test.ts is parsing.
 //
 // One invocation can run several scenarios in one browser process, one launch,
 // separated by a literal `--`. Each still gets its own isolated page
-// (browser.newPage(), in cdp.mjs) — cookies, localStorage, and in-page state
+// (browser.newPage(), in cdp.ts) — cookies, localStorage, and in-page state
 // never leak from one scenario to the next, only the browser process itself is
-// shared. This is what test/page-test.sh's run_probe uses to boot far fewer
+// shared. This is what test/page-test.ts's runProbe uses to boot far fewer
 // Chromium instances: grouping is safe only when every scenario in one call
 // shares the same launch flags and needs no shell-driven stack change between
-// it and the next (see main(), below, and test/page-test.sh's own comment on
-// the rule). A scenario that throws stops the rest of its batch — the ones
-// after it never run — and main() says which one failed.
+// it and the next (see test/page-test.ts's own comment on the rule). A
+// scenario that throws stops the rest of its batch — the ones after it never
+// run — and main() says which one failed.
 
-import { launch, sleep } from "./cdp.mjs";
+import { launch, sleep, type Page } from "./cdp";
+
+type Browser = Awaited<ReturnType<typeof launch>>;
+type Probe = ((browser: Browser, args: string[]) => Promise<void>) & {
+	launchOptions?: { autoplayPolicy: string };
+};
 
 // The origins as they are reached from inside the private compose network,
 // which is where this probe runs — the same way test/stack-test.sh reaches
@@ -43,17 +48,17 @@ const BROADCAST = process.env.BROADCAST_ORIGIN ?? "https://caddy:8443";
 const PLAYLIST_APPEARS = 60000;
 const PLAYLIST_GOES = 120000;
 
-// Print one observation. Newlines would break the shell's parsing, so a value
+// Print one observation. Newlines would break the parsing, so a value
 // carrying any is folded onto one line.
-function report(key, value) {
+function report(key: string, value: unknown): void {
 	process.stdout.write(`${key}=${String(value).replace(/\s+/g, " ").trim()}\n`);
 }
 
 // The marker main() prints ahead of each scenario's own `key=value` lines, so
 // that two scenarios reporting the same key in one batched invocation are
-// never ambiguous: test/page-test.sh's scenario_output splits the combined
+// never ambiguous: test/page-test.ts's scenarioOutput splits the combined
 // output on this exact line before reading any key from it.
-function scenarioMarker(name) {
+function scenarioMarker(name: string): string {
 	return `# scenario: ${name}`;
 }
 
@@ -64,7 +69,7 @@ function scenarioMarker(name) {
 // for a Channel to stop is expressed as a promise that resolves true, and not
 // as a negated promise — a promise is an object, and negating one is always
 // false, which waits forever for a reason nothing in the output explains.
-function playlistAnswers(path, want = true) {
+function playlistAnswers(path: string, want = true): string {
 	return `fetch(${JSON.stringify(path)}, { cache: 'no-store' })
 	  .then(r => r.ok ? r.text() : '')
 	  .then(t => t.includes('#EXTM3U') === ${want})
@@ -74,11 +79,10 @@ function playlistAnswers(path, want = true) {
 // What the page is telling the Interpreter right now: the message it shows,
 // and the note under it. This is the part of the page that answers "what is
 // happening", so it is what an assertion about a message should read.
-const MESSAGE =
-	"document.querySelector('#status').textContent + ' ' + document.querySelector('#note').textContent";
+const MESSAGE = "document.querySelector('#status').textContent + ' ' + document.querySelector('#note').textContent";
 
 // The values of a dropdown's options, in order, as one comma-separated string.
-function optionValues(selector) {
+function optionValues(selector: string): string {
 	return `Array.from(document.querySelectorAll(${JSON.stringify(selector)} + ' option'))
 	  .map(o => o.value).join(',')`;
 }
@@ -86,19 +90,15 @@ function optionValues(selector) {
 // The Listen Page, open and filled from the Channel List. Waiting for the
 // Channels to appear rather than for a guessed number of seconds is the same
 // rule every other wait in this suite follows.
-async function openListenPage(browser) {
+async function openListenPage(browser: Browser): Promise<Page> {
 	const page = await browser.newPage();
 	await page.open(LISTEN + "/");
-	await page.waitFor(
-		"document.querySelectorAll('#channels button').length > 0",
-		30000,
-		"the Channel List to be rendered",
-	);
+	await page.waitFor("document.querySelectorAll('#channels button').length > 0", 30000, "the Channel List to be rendered");
 	return page;
 }
 
 // Tap a Channel, exactly as a Listener does.
-function tapChannel(page, channel) {
+function tapChannel(page: Page, channel: string): Promise<void> {
 	return page.click(`#channels button[data-channel="${channel}"]`);
 }
 
@@ -108,7 +108,7 @@ const LISTEN_MESSAGE = "document.querySelector('#status').textContent";
 // Audio that is actually playing, as a person would judge it: the player is not
 // paused, it has data, and its position is moving. A player that is attached
 // and stalled fails this, which is the failure worth catching.
-async function audioIsPlaying(page, timeoutMs) {
+async function audioIsPlaying(page: Page, timeoutMs: number): Promise<boolean> {
 	await page.waitFor(
 		`(() => { const a = document.querySelector('#player');
 		  return !a.paused && a.readyState >= 3 && a.currentTime > 0; })()`,
@@ -124,10 +124,10 @@ async function audioIsPlaying(page, timeoutMs) {
 // The lengths of the successive waits the page counts down, read from the
 // numbers the Listener is reading. A new wait is recognised by the countdown
 // jumping upwards, so that two waits of the same length are still two waits.
-async function waitsCountedDown(page, howMany, timeoutMs) {
-	const seen = [];
+async function waitsCountedDown(page: Page, howMany: number, timeoutMs: number): Promise<number[]> {
+	const seen: number[] = [];
 	const deadline = Date.now() + timeoutMs;
-	let previous = null;
+	let previous: number | null = null;
 
 	while (seen.length < howMany && Date.now() < deadline) {
 		const countdown = await page.evaluate(
@@ -144,21 +144,17 @@ async function waitsCountedDown(page, howMany, timeoutMs) {
 	return seen;
 }
 
-async function openBroadcastPage(browser) {
+async function openBroadcastPage(browser: Browser): Promise<Page> {
 	const page = await browser.newPage();
 	await page.open(BROADCAST + "/");
 	// The page asks for a microphone as it loads, and fills its dropdowns from
 	// the Channel List and from the machine's devices. Wait for the controls to
 	// be populated rather than for a guessed number of seconds.
-	await page.waitFor(
-		"document.querySelectorAll('#channel option').length > 0",
-		30000,
-		"the Channel dropdown to be filled",
-	);
+	await page.waitFor("document.querySelectorAll('#channel option').length > 0", 30000, "the Channel dropdown to be filled");
 	return page;
 }
 
-const probes = {
+const probes: Record<string, Probe> = {
 	// A Listener opens the Listen Page and reads it, before touching anything.
 	// Plain HTTP, per ADR 0002.
 	"a Listener opens the Listen Page": async (browser) => {
@@ -170,15 +166,11 @@ const probes = {
 		// come from the hand-authored Channel List and from nowhere else.
 		report(
 			"channels",
-			await page.evaluate(
-				`Array.from(document.querySelectorAll('#channels button')).map(b => b.dataset.channel).join(',')`,
-			),
+			await page.evaluate(`Array.from(document.querySelectorAll('#channels button')).map(b => b.dataset.channel).join(',')`),
 		);
 		report(
 			"channelLabels",
-			await page.evaluate(
-				`Array.from(document.querySelectorAll('#channels button')).map(b => b.textContent.trim()).join(' | ')`,
-			),
+			await page.evaluate(`Array.from(document.querySelectorAll('#channels button')).map(b => b.textContent.trim()).join(' | ')`),
 		);
 
 		// The page must make no sound until a Channel is chosen. Somebody opening
@@ -244,10 +236,7 @@ const probes = {
 			.map((url) => new URL(url).pathname.split("/").slice(0, 3).join("/"))
 			.filter((path, at, all) => all.indexOf(path) === at);
 		report("segmentsFetched", segmentPaths.join(" "));
-		report(
-			"opusSegmentsFetched",
-			segmentPaths.some((path) => path === `/hls/${channel}` || path === `/hls/${other}`),
-		);
+		report("opusSegmentsFetched", segmentPaths.some((path) => path === `/hls/${channel}` || path === `/hls/${other}`));
 	},
 
 	// canPlayType() answers "", "maybe", or "probably", and only "probably" is
@@ -255,7 +244,7 @@ const probes = {
 	// answer. "maybe" is a hedge some real browsers give for this MIME type,
 	// and a browser that answers it can no more parse a raw .m3u8 file than
 	// one that answers "". This probe forces exactly that ambiguous answer,
-	// rather than trusting whatever test/browser/cdp.mjs's own Chromium build
+	// rather than trusting whatever test/browser/cdp.ts's own Chromium build
 	// happens to say today, so the regression is caught regardless of which
 	// browser version runs this suite.
 	"a Listener's browser hedges on native HLS support": async (browser, [channel]) => {
@@ -296,11 +285,7 @@ const probes = {
 		// A tap means somebody is watching and expects the next attempt to be
 		// prompt, so a manual retry resets the schedule to its shortest wait.
 		await page.click("#retry");
-		await page.waitFor(
-			"document.querySelector('#countdown').dataset.delay === '2'",
-			20000,
-			"a manual retry to reset the countdown",
-		);
+		await page.waitFor("document.querySelector('#countdown').dataset.delay === '2'", 20000, "a manual retry to reset the countdown");
 		report("countdownAfterManualRetry", "2");
 
 		// The same message in the Listener's own language. A Listener who reads
@@ -317,11 +302,7 @@ const probes = {
 
 		await page.setOffline(true);
 		await tapChannel(page, channel);
-		await page.waitFor(
-			"document.querySelector('#status').dataset.state === 'offline'",
-			30000,
-			"the page to say this phone is offline",
-		);
+		await page.waitFor("document.querySelector('#status').dataset.state === 'offline'", 30000, "the page to say this phone is offline");
 		report("offlineMessage", await page.evaluate(LISTEN_MESSAGE));
 
 		await page.choose("#language", "ja");
@@ -389,9 +370,7 @@ const probes = {
 		report("inputCount", await page.evaluate("document.querySelectorAll('#input option').length"));
 		report(
 			"inputLabels",
-			await page.evaluate(
-				`Array.from(document.querySelectorAll('#input option')).map(o => o.textContent).join(' | ')`,
-			),
+			await page.evaluate(`Array.from(document.querySelectorAll('#input option')).map(o => o.textContent).join(' | ')`),
 		);
 		report("languages", await page.evaluate(optionValues("#language")));
 		// The level meter must be running and reading the captured audio, so an
@@ -407,9 +386,7 @@ const probes = {
 		// observable, and that is the failure this catches: the meter reading a
 		// steady zero because its graph died is exactly what makes a live input
 		// look dead.
-		await page.evaluate(
-			"document.querySelector('#level').setAttribute('data-level', 'not read yet')",
-		);
+		await page.evaluate("document.querySelector('#level').setAttribute('data-level', 'not read yet')");
 		await page.waitFor(
 			"/^[0-9]+$/.test(document.querySelector('#level').getAttribute('data-level'))",
 			20000,
@@ -425,11 +402,7 @@ const probes = {
 	"an Interpreter goes Live and then stops": async (browser, [channel]) => {
 		const page = await openBroadcastPage(browser);
 		await page.choose("#channel", channel);
-		await page.waitFor(
-			"document.querySelector('#golive').disabled === false",
-			30000,
-			"the go-live button to be enabled on a free Channel",
-		);
+		await page.waitFor("document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled on a free Channel");
 
 		await page.click("#golive");
 		await page.waitFor(
@@ -448,17 +421,9 @@ const probes = {
 		report("aacEncodingAppeared", "true");
 
 		await page.click("#stop");
-		await page.waitFor(
-			"document.querySelector('#golive').hidden === false",
-			30000,
-			"the page to show that the Interpreter has stopped",
-		);
+		await page.waitFor("document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
 
-		await page.waitFor(
-			playlistAnswers(`/hls/${channel}/index.m3u8`, false),
-			PLAYLIST_GOES,
-			"the Channel's playlist to stop answering",
-		);
+		await page.waitFor(playlistAnswers(`/hls/${channel}/index.m3u8`, false), PLAYLIST_GOES, "the Channel's playlist to stop answering");
 		report("channelStopped", "true");
 	},
 
@@ -470,11 +435,7 @@ const probes = {
 		await page.choose("#language", "en");
 		await page.choose("#channel", channel);
 
-		await page.waitFor(
-			"document.querySelector('#golive').disabled === true",
-			30000,
-			"the go-live button to be disabled on an occupied Channel",
-		);
+		await page.waitFor("document.querySelector('#golive').disabled === true", 30000, "the go-live button to be disabled on an occupied Channel");
 		report("goLiveDisabledWhenOccupied", "true");
 		report("occupiedMessageEn", await page.evaluate(MESSAGE));
 
@@ -482,19 +443,13 @@ const probes = {
 		// message on this page an Interpreter is guaranteed to meet at a bad
 		// moment.
 		await page.choose("#language", "ja");
-		await page.waitFor(
-			"document.querySelector('#golive').disabled === true",
-			10000,
-			"the Channel to still be occupied after changing language",
-		);
+		await page.waitFor("document.querySelector('#golive').disabled === true", 10000, "the Channel to still be occupied after changing language");
 		report("occupiedMessageJa", await page.evaluate(MESSAGE));
 
 		// Nothing on this page may end somebody else's session.
 		report(
 			"controlsWhileOccupied",
-			await page.evaluate(
-				`Array.from(document.querySelectorAll('button')).map(b => b.id || b.textContent).join(' | ')`,
-			),
+			await page.evaluate(`Array.from(document.querySelectorAll('button')).map(b => b.id || b.textContent).join(' | ')`),
 		);
 
 		// The other publisher stops on its own. The page must clear without a
@@ -516,10 +471,7 @@ const probes = {
 		await first.choose("#language", language);
 		// The choice is written as it is made, so give the page the moment it
 		// needs before the page goes away.
-		await first.waitFor(
-			`document.querySelector('#channel').value === ${JSON.stringify(channel)}`,
-			10000,
-		);
+		await first.waitFor(`document.querySelector('#channel').value === ${JSON.stringify(channel)}`, 10000);
 		await first.close();
 
 		const second = await openBroadcastPage(browser);
@@ -603,12 +555,17 @@ probes["a Listener's browser refuses to autoplay when the Interpreter arrives"].
 	autoplayPolicy: "user-gesture-required",
 };
 
+interface ScenarioCall {
+	name: string;
+	args: string[];
+}
+
 // argv, split on literal "--" into one group per scenario: the scenario name
 // first, its own arguments after. A single scenario with no "--" at all is
-// one group, so `node probes.mjs "name" arg1 arg2` still works exactly as it
+// one group, so `bun probes.ts "name" arg1 arg2` still works exactly as it
 // always has.
-function parseScenarioCalls(argv) {
-	const groups = [[]];
+function parseScenarioCalls(argv: string[]): ScenarioCall[] {
+	const groups: string[][] = [[]];
 	for (const token of argv) {
 		if (token === "--") groups.push([]);
 		else groups[groups.length - 1].push(token);
@@ -621,7 +578,7 @@ function parseScenarioCalls(argv) {
 // Look up every requested scenario before anything launches, so an unknown
 // name or a mismatched launchOptions fails loudly and immediately rather than
 // partway through a batch.
-function resolveScenarioCalls(calls) {
+function resolveScenarioCalls(calls: ScenarioCall[]): Array<ScenarioCall & { probe: Probe }> {
 	const resolved = calls.map((call) => {
 		const probe = probes[call.name];
 		if (!probe) {
@@ -639,9 +596,7 @@ function resolveScenarioCalls(calls) {
 	// process — and today only the autoplay-policy scenario wants anything
 	// other than the default, so mixing it into a batch is always the bug,
 	// never the intent.
-	const distinctOptions = new Set(
-		resolved.map((call) => JSON.stringify(call.probe.launchOptions ?? null)),
-	);
+	const distinctOptions = new Set(resolved.map((call) => JSON.stringify(call.probe.launchOptions ?? null)));
 	if (distinctOptions.size > 1) {
 		console.error("these scenarios cannot share one browser process — they ask for different launch options:");
 		for (const call of resolved) {
@@ -653,7 +608,7 @@ function resolveScenarioCalls(calls) {
 	return resolved;
 }
 
-async function main() {
+async function main(): Promise<void> {
 	const calls = resolveScenarioCalls(parseScenarioCalls(process.argv.slice(2)));
 	if (calls.length === 0) {
 		console.error("no probe given");
@@ -671,7 +626,7 @@ async function main() {
 				// here is what lets a batched failure read the way a single-probe
 				// failure always has, rather than as an unattributed timeout
 				// somewhere in a merged stream of output.
-				console.error(`  scenario "${call.name}" failed: ${err.message}`);
+				console.error(`  scenario "${call.name}" failed: ${(err as Error).message}`);
 				process.exit(1);
 			}
 		}
