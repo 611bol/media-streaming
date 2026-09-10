@@ -230,6 +230,28 @@ const probes = {
 		);
 	},
 
+	// canPlayType() answers "", "maybe", or "probably", and only "probably" is
+	// the platform actually claiming a native HLS demuxer — Safari's genuine
+	// answer. "maybe" is a hedge some real browsers give for this MIME type,
+	// and a browser that answers it can no more parse a raw .m3u8 file than
+	// one that answers "". This probe forces exactly that ambiguous answer,
+	// rather than trusting whatever test/browser/cdp.mjs's own Chromium build
+	// happens to say today, so the regression is caught regardless of which
+	// browser version runs this suite.
+	"a Listener's browser hedges on native HLS support": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.evaluate(`(() => {
+		  const real = HTMLMediaElement.prototype.canPlayType;
+		  HTMLMediaElement.prototype.canPlayType = function (type) {
+		    return type === "application/vnd.apple.mpegurl" ? "maybe" : real.call(this, type);
+		  };
+		})()`);
+
+		await tapChannel(page, channel);
+		report("audioIsPlaying", await audioIsPlaying(page, PLAYLIST_APPEARS));
+		report("wentThroughLibrary", await page.evaluate("typeof window.Hls === 'function'"));
+	},
+
 	// A Listener taps a Channel nobody is broadcasting on. This is the ordinary
 	// case of arriving before the Interpreter, and the page must say so and keep
 	// trying rather than look broken.

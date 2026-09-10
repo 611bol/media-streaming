@@ -425,6 +425,17 @@ assert_eq "changing Channel switches the audio" \
 assert_eq "changing Channel needs no reload" \
 	"$(probe_value "$HEARD" sameVisitAfterChange)" "true"
 
+# A browser that hedges "maybe" rather than answering "probably" or "" must
+# still hear it, by falling to the player library instead of a raw <audio src>
+# the browser cannot actually parse.
+HEDGED=$(run_probe "a Listener's browser hedges on native HLS support" "$HEARD_CHANNEL" 2>&1)
+printf '%s\n' "$HEDGED" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
+
+assert_eq "a browser that only hedges support still gets real audio" \
+	"$(probe_value "$HEDGED" audioIsPlaying)" "true"
+assert_eq "a hedging browser is served through the player library, not raw HLS" \
+	"$(probe_value "$HEDGED" wentThroughLibrary)" "true"
+
 # An explicit choice is respected from then on, rather than being overwritten
 # the next time the Listener changes Channel.
 assert_eq "an explicit language choice survives a Channel change" \

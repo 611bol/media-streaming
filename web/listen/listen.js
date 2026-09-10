@@ -293,9 +293,16 @@ function attached() {
 async function attach(channel) {
 	const playlist = `/hls/${channel}-aac/index.m3u8`;
 
-	if (el.player.canPlayType("application/vnd.apple.mpegurl")) {
-		// The browser plays this itself, which is the case that matters most: it
-		// is Safari, and it is the platform's own player all the way down.
+	// canPlayType() answers one of three ways: "", "maybe", or "probably".
+	// Only "probably" is the platform actually claiming a native HLS demuxer —
+	// this is how Safari answers, and it is the platform's own player all the
+	// way down from there. "maybe" is a deliberate hedge some browsers give
+	// for a MIME type they do not specifically recognise, not a yes: treating
+	// it as native support handed a browser that cannot parse .m3u8 files a
+	// raw playlist URL as its <audio src>, which fails at once with
+	// MEDIA_ERR_SRC_NOT_SUPPORTED and stays failed — no tap, retry, or reload
+	// changes a source the element has already rejected.
+	if (el.player.canPlayType("application/vnd.apple.mpegurl") === "probably") {
 		el.player.src = playlist;
 	} else {
 		const Hls = await playerLibrary();
