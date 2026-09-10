@@ -26,7 +26,7 @@ import {
 	fill,
 	loadMessages,
 	translator,
-} from "/shared/i18n.js";
+} from "../shared/i18n";
 
 // The retry schedule, in seconds, for a Channel that is not playing. The last
 // entry is held for as long as the page is open: a Listener who arrives early,

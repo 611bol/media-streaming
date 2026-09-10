@@ -13,7 +13,7 @@ import {
 	bestLanguage,
 	loadMessages,
 	translator,
-} from "/shared/i18n.js";
+} from "../shared/i18n";
 
 // How often the page asks whether the selected Channel is free. Two seconds is
 // short enough that an Interpreter waiting for a colleague to stop sees the
