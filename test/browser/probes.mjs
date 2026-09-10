@@ -485,6 +485,47 @@ const probes = {
 		report("rememberedLanguage", await second.evaluate("document.querySelector('#language').value"));
 	},
 
+	// The Channel is chosen with click() — an untrusted event, earning no real
+	// activation at all — rather than tap(), and this is the one probe that
+	// runs at the browser's real, strict autoplay policy (see main(), below).
+	// Measured: a genuinely trusted tap earns Chromium's sticky, page-lifetime
+	// activation, which the ask()/attach() retry loop later spends without
+	// trouble, so that case never reproduces what a real phone does. What
+	// every browser actually refuses, no matter how activation is earned, is
+	// a play() call from a background timer with no activation behind it at
+	// all — the retry loop's own call, every single time — so that is the
+	// condition this probe forces the real browser engine to refuse.
+	//
+	// The page must not claim "now listening" over silence when that happens.
+	// It has to say so, and one real tap (tap(), below) has to start audio
+	// immediately — the stream was already loaded in the background, so
+	// nothing here waits out a reconnect.
+	"a Listener's browser refuses to autoplay when the Interpreter arrives": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.choose("#language", "en");
+		await tapChannel(page, channel);
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+			30000,
+			"the page to say the translation has not started",
+		);
+		report("waitingForInterpreter", "true");
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state !== 'notBroadcasting'",
+			PLAYLIST_APPEARS,
+			"the page to notice the Channel went Live",
+		);
+
+		report("stateWhenLive", await page.evaluate("document.querySelector('#status').dataset.state"));
+		report("playingWhenLive", await page.evaluate("!document.querySelector('#player').paused"));
+
+		await page.tap("#tapToListen");
+		const started = await audioIsPlaying(page, 10000);
+		report("startedAfterTap", started);
+	},
+
 	// A half-translated language reaching a service is a failure an Interpreter
 	// meets alone, in the one moment they are already blocked. Read the
 	// translation table itself and name what is missing.
@@ -513,6 +554,13 @@ const probes = {
 	},
 };
 
+// The one probe above that needs the browser's real autoplay policy rather
+// than the lenient default every other probe relies on. Attached to the
+// function itself so main() need not know the probe's name.
+probes["a Listener's browser refuses to autoplay when the Interpreter arrives"].launchOptions = {
+	autoplayPolicy: "user-gesture-required",
+};
+
 async function main() {
 	const name = process.argv[2];
 	const probe = probes[name];
@@ -523,7 +571,7 @@ async function main() {
 		process.exit(2);
 	}
 
-	const browser = await launch();
+	const browser = await launch(probe.launchOptions);
 	try {
 		await probe(browser, process.argv.slice(3));
 	} finally {

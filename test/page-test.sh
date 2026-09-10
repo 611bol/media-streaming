@@ -77,6 +77,9 @@ OFFLINE_CHANNEL=japanese
 # The Channel an Interpreter starts and stops on while a Listener waits. It is
 # the one the Broadcast Page tests above have already finished with.
 STARTS_AND_STOPS_CHANNEL=mandarin
+# The Channel the stale-tap scenario further below uses, once the scenario
+# above has itself finished with it.
+STALE_TAP_CHANNEL=mandarin
 
 FFMPEG_IMAGE=$(mediamtx_image)
 TONE=mediastreaming-page-test-tone
@@ -112,7 +115,7 @@ NOT_BROADCASTING_JA=まだ始まって
 PHONE_OFFLINE_JA=接続していません
 
 cleanup() {
-	docker rm -f "$TONE" "$TONE-heard" "$TONE-other" "$TONE-startstop" >/dev/null 2>&1
+	docker rm -f "$TONE" "$TONE-heard" "$TONE-other" "$TONE-startstop" "$TONE-staletap" >/dev/null 2>&1
 	rm -f "$PROBE_OUTPUT"
 	"${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1
 }
@@ -518,6 +521,40 @@ assert_eq "an Interpreter stopping moves a playing page to 'not broadcasting'" \
 assert_contains "a Listener is told the translation stopped, in plain words" \
 	"$(probe_value "$STARTED_AND_STOPPED" messageAfterStopping)" \
 	"The translation has not started yet."
+
+# --- a stale tap meets a browser that refuses to autoplay -----------------
+#
+# Every probe above runs with the autoplay check disabled (test/browser/cdp.mjs),
+# because click() cannot earn real user activation and most probes do not need
+# it. This scenario is the exception: it proves what happens on a real browser,
+# where starting audible playback from a background timer, with no gesture
+# behind it, is refused — not a bug in this page, a restriction every browser
+# enforces. The page has to say so, and one tap has to recover instantly.
+
+echo
+echo "== a Listener's browser blocks autoplay, then one tap starts it"
+
+STALE_TAP_OUTPUT=$(mktemp)
+run_probe "a Listener's browser refuses to autoplay when the Interpreter arrives" \
+	"$STALE_TAP_CHANNEL" >"$STALE_TAP_OUTPUT" 2>&1 &
+STALE_TAP_PID=$!
+
+if poll_until 90 grep -q '^waitingForInterpreter=true$' "$STALE_TAP_OUTPUT"; then
+	start_tone "$TONE-staletap" "$STALE_TAP_CHANNEL" 60
+fi
+
+wait "$STALE_TAP_PID"
+docker rm -f "$TONE-staletap" >/dev/null 2>&1
+STALE_TAP=$(cat "$STALE_TAP_OUTPUT")
+rm -f "$STALE_TAP_OUTPUT"
+printf '%s\n' "$STALE_TAP" | grep -v '^[a-zA-Z]*=' | sed 's/^/     | /'
+
+assert_eq "a browser that refuses autoplay is told so, not left claiming it is playing" \
+	"$(probe_value "$STALE_TAP" stateWhenLive)" "blocked"
+assert_eq "nothing is actually sounding while blocked" \
+	"$(probe_value "$STALE_TAP" playingWhenLive)" "false"
+assert_eq "one tap on the offered button starts real playback, with no reconnect wait" \
+	"$(probe_value "$STALE_TAP" startedAfterTap)" "true"
 
 # --- the translations are complete ----------------------------------------
 #

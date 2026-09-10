@@ -49,7 +49,14 @@ function chromePath() {
 
 // Every flag here is load-bearing. Removing one fails as a hang or as a page
 // that does nothing, so each says what it is for.
-function chromeArgs(userDataDir) {
+//
+// `autoplayPolicy` defaults to disabling the check entirely: click() above
+// dispatches an untrusted event, so almost every probe's programmatic
+// play() calls would otherwise be refused for a reason that has nothing to
+// do with the page under test. The one probe that exists to prove what a
+// real, gesture-required browser does passes the real policy name here
+// instead, and pairs it with tap() rather than click().
+function chromeArgs(userDataDir, autoplayPolicy = "no-user-gesture-required") {
 	return [
 		"--headless=new",
 		`--remote-debugging-port=${DEBUG_PORT}`,
@@ -72,7 +79,7 @@ function chromeArgs(userDataDir) {
 		// that would otherwise wait for a person who is not there.
 		"--use-fake-device-for-media-stream",
 		"--use-fake-ui-for-media-stream",
-		"--autoplay-policy=no-user-gesture-required",
+		`--autoplay-policy=${autoplayPolicy}`,
 
 		"about:blank",
 	];
@@ -142,6 +149,36 @@ export class Page {
 			  if (!el) return false; el.click(); return true; })()`,
 		);
 		if (!clicked) throw new Error(`nothing on the page matches ${selector}`);
+	}
+
+	// A trusted input event, indistinguishable to the browser from a person's
+	// finger. click() above calls el.click() from JavaScript, which Chrome never
+	// counts as user activation — fine for almost every probe, because
+	// chromeArgs() below runs with the autoplay check disabled. The one probe
+	// that deliberately runs at the browser's real, strict autoplay policy
+	// needs the real thing, which only a dispatched input event gives it.
+	async tap(selector) {
+		const rect = await this.evaluate(
+			`(() => { const el = document.querySelector(${JSON.stringify(selector)});
+			  if (!el) return null;
+			  const r = el.getBoundingClientRect();
+			  return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+		);
+		if (!rect) throw new Error(`nothing on the page matches ${selector}`);
+		await this.send("Input.dispatchMouseEvent", {
+			type: "mousePressed",
+			x: rect.x,
+			y: rect.y,
+			button: "left",
+			clickCount: 1,
+		});
+		await this.send("Input.dispatchMouseEvent", {
+			type: "mouseReleased",
+			x: rect.x,
+			y: rect.y,
+			button: "left",
+			clickCount: 1,
+		});
 	}
 
 	// Choose an option, and tell the page, exactly as a person choosing from a
@@ -291,9 +328,9 @@ class Browser {
 }
 
 // Start a browser, and give it back once it answers.
-export async function launch() {
+export async function launch({ autoplayPolicy } = {}) {
 	const userDataDir = mkdtempSync(join(tmpdir(), "browser-probe-"));
-	const child = spawn(chromePath(), chromeArgs(userDataDir), {
+	const child = spawn(chromePath(), chromeArgs(userDataDir, autoplayPolicy), {
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	child.stderr.on("data", () => {

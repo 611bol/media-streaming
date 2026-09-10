@@ -46,6 +46,7 @@ const el = {
 	countdown: document.querySelector("#countdown"),
 	retry: document.querySelector("#retry"),
 	player: document.querySelector("#player"),
+	tapToListen: document.querySelector("#tapToListen"),
 };
 
 // Everything the page knows. `phase` is the one fact the whole page turns on,
@@ -59,7 +60,7 @@ const state = {
 	languageChosen: false,
 	channels: [],
 	channel: null,
-	// "idle", "connecting", "playing", "notBroadcasting" or "offline".
+	// "idle", "connecting", "playing", "blocked", "notBroadcasting" or "offline".
 	phase: "idle",
 	// Which entry of BACKOFF the next wait uses.
 	attempt: 0,
@@ -79,9 +80,20 @@ const MESSAGE = {
 	idle: "listenIdle",
 	connecting: "connecting",
 	playing: "nowListening",
+	// The Channel is Live and loaded, but the browser itself refused to start
+	// it sounding — every browser reserves that refusal for a play() call with
+	// no user gesture behind it, which is exactly what the retry loop's own
+	// calls are. One tap is what the button this phase shows is for.
+	blocked: "tapToListen",
 	notBroadcasting: "notBroadcasting",
 	offline: "phoneOffline",
 };
+
+// The two phases whose message carries the chosen Channel's name and so is
+// built with fill() rather than read as-is.
+function namesTheChannel(phase) {
+	return phase === "playing" || phase === "blocked";
+}
 
 // The two phases in which the page is waiting rather than playing. Both show a
 // countdown and a retry button; they differ in what they say is wrong, which is
@@ -116,11 +128,12 @@ function render() {
 		button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
 	}
 
-	el.status.textContent =
-		state.phase === "playing"
-			? fill(t("nowListening"), { channel: channelLabel(chosenChannel()) })
-			: t(MESSAGE[state.phase]);
+	el.status.textContent = namesTheChannel(state.phase)
+		? fill(t(MESSAGE[state.phase]), { channel: channelLabel(chosenChannel()) })
+		: t(MESSAGE[state.phase]);
 	el.status.dataset.state = state.phase;
+
+	el.tapToListen.hidden = state.phase !== "blocked";
 
 	el.countdown.hidden = !waiting();
 	el.retry.hidden = !waiting();
@@ -228,9 +241,28 @@ function chooseChannel(id) {
 	// let go first so that two are never attached at once.
 	if (changed) detach();
 
+	primePlayback();
+
 	state.attempt = 0;
 	setPhase("connecting");
 	ask();
+}
+
+// A tap is a real user gesture; the checks in ask() below are not — they cross
+// a network round trip first (channelIsLive), and by the time attach() calls
+// play() the browser, Safari especially, no longer treats it as gesture-driven
+// and silently refuses to start audio. That was this bug: the page said
+// "listening" while nothing played until a Listener pressed the player's own
+// button.
+//
+// Calling play() here, synchronously, before that round trip, fixes it. Safari
+// and Chrome remember that THIS element was played from a real tap and keep
+// honouring programmatic play() calls on it afterwards, even with no source
+// yet and even once the gesture itself has passed. So this call is expected to
+// fail — there is nothing to play yet — and is thrown away; what matters is
+// that it happened inside the click.
+function primePlayback() {
+	el.player.play().catch(() => {});
 }
 
 // --- playing it ---------------------------------------------------------
@@ -344,8 +376,23 @@ async function ask() {
 
 	if (live === true) {
 		state.attempt = 0;
-		if (!attached()) await attach(state.channel);
-		setPhase("playing");
+		if (!attached()) {
+			await attach(state.channel);
+		} else if (el.player.paused) {
+			// Attached, Live, and still not sounding: an earlier play() was
+			// refused. This asks again on every re-ask while playing or blocked
+			// (WHILE_PLAYING, below) instead of giving up once attached, so a
+			// stream that becomes available keeps being tried rather than
+			// silently staying muted — in case the browser starts allowing it
+			// (some do, once the page has been used a while) even though the
+			// button below is what a Listener should actually rely on.
+			await el.player.play().catch(() => {});
+		}
+		// The truth, read off the element itself rather than assumed: a play()
+		// call issued from here is never gesture-backed, and every browser is
+		// entitled to refuse exactly that. Claiming "now listening" over
+		// silence was the bug; el.player.paused is what actually happened.
+		setPhase(el.player.paused ? "blocked" : "playing");
 		wait(WHILE_PLAYING);
 		return;
 	}
@@ -376,10 +423,28 @@ function tick() {
 }
 
 // A tap means somebody is watching and expects the next attempt to be prompt,
-// so a manual retry resets the schedule rather than joining the queue.
+// so a manual retry resets the schedule rather than joining the queue. It is
+// also, itself, a real gesture — see primePlayback() — so it re-unlocks the
+// element in case the earlier tap that chose this Channel never got the
+// chance to.
 el.retry.addEventListener("click", () => {
+	primePlayback();
 	state.attempt = 0;
 	ask();
+});
+
+// The one tap a blocked Listener needs. Unlike every play() call above, this
+// one runs synchronously inside a real tap, so the browser honours it — the
+// media is already loaded, so sound starts at once, with no reconnect wait.
+el.tapToListen.addEventListener("click", async () => {
+	try {
+		await el.player.play();
+		state.attempt = 0;
+		setPhase("playing");
+		wait(WHILE_PLAYING);
+	} catch {
+		// Still refused. Stays in "blocked"; the button stays offered.
+	}
 });
 
 // --- start --------------------------------------------------------------

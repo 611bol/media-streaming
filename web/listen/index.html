@@ -101,7 +101,7 @@
 
 	#countdown { margin-top: 0.75rem; font-size: 0.95rem; opacity: 0.8; }
 
-	#retry {
+	#retry, #tapToListen {
 		font: inherit;
 		font-weight: 600;
 		width: 100%;
@@ -143,6 +143,11 @@
 <p id="status" data-state="idle" aria-live="polite"></p>
 <p id="countdown" aria-live="polite" hidden></p>
 <button id="retry" type="button" data-message="retryNow" hidden></button>
+<!-- Shown only in the "blocked" phase: the Channel is Live and loaded, but the
+     browser refused to start it sounding on its own, which every browser is
+     entitled to do for a play() call with no tap behind it. One tap here is
+     inside a real gesture, so it always works, at once. -->
+<button id="tapToListen" type="button" data-message="tapToListenButton" hidden></button>
 
 <audio id="player" controls playsinline preload="none" hidden></audio>
 
