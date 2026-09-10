@@ -1,8 +1,9 @@
 # Church LAN translation broadcast.
 #
-# Two containers on one private network:
-#   caddy    — serves both pages, terminates TLS, proxies to mediamtx
-#   mediamtx — the media server; reachable ONLY by caddy
+# Three containers on one private network:
+#   web-build — builds web/ once, then exits; caddy waits for it
+#   caddy     — serves both pages, terminates TLS, proxies to mediamtx
+#   mediamtx  — the media server; reachable ONLY by caddy
 #
 # NOTE ON macOS: `network_mode: host` is not supported (MediaMTX's install
 # docs: the flag "is not compatible with Windows, macOS and Kubernetes").
@@ -10,19 +11,42 @@
 # webrtcAdditionalHosts are mandatory in mediamtx.yml.
 
 services:
+  # Runs `bun install` and `bun run build` (Vite, then the copy of the files a
+  # page fetches at runtime — see scripts/copy-static.sh) into `web_dist`,
+  # then exits. `caddy` below waits for it to exit successfully before it
+  # starts, the same way `./web` used to update the moment a file changed:
+  # nobody runs a separate build step by hand before the stack comes up.
+  #
+  # `node_modules` is a container-only named volume, not a bind mount, so
+  # `bun install` never writes into the checked-out working tree on the host.
+  web-build:
+    image: oven/bun:1
+    container_name: web-build
+    working_dir: /app
+    volumes:
+      - .:/app
+      - web_node_modules:/app/node_modules
+      - web_dist:/app/dist
+    command: sh -c "bun install --frozen-lockfile && bun run build"
+
   caddy:
     image: caddy:2-alpine
     container_name: caddy
     restart: unless-stopped
-    depends_on: [mediamtx]
+    depends_on:
+      mediamtx:
+        condition: service_started
+      web-build:
+        condition: service_completed_successfully
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./web/broadcast:/srv/broadcast:ro
-      - ./web/listen:/srv/listen:ro
-      # The words both pages show, and the code that picks a language. One
-      # copy, mounted once and served on both origins by the Caddyfile, so a
-      # message either page shows is worded once.
-      - ./web/shared:/srv/shared:ro
+      # Vite's build output — dist/broadcast, dist/listen, dist/shared and
+      # dist/assets — written by the web-build service above. This replaces
+      # the direct ./web/broadcast, ./web/listen and ./web/shared bind mounts:
+      # Caddy now serves what was actually type-checked and bundled, never
+      # raw source. The Caddyfile's routes are unchanged in shape; only what
+      # sits behind `/srv` moved from the source tree to the build output.
+      - web_dist:/srv:ro
       - ./certs:/certs:ro
       - caddy_data:/data
     ports:
@@ -71,3 +95,5 @@ services:
 
 volumes:
   caddy_data:
+  web_dist:
+  web_node_modules:

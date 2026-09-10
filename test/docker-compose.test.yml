@@ -31,6 +31,9 @@
 # Docker Compose 2.24.4 or newer.
 
 services:
+  web-build:
+    container_name: web-build-test
+
   mediamtx:
     container_name: mediamtx-test
     environment:

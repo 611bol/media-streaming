@@ -57,6 +57,17 @@ https://:8443 {
 		file_server
 	}
 
+	# Vite's build. Both pages import web/shared/i18n.ts, so Vite gives it one
+	# shared, content-hashed chunk instead of bundling it twice — and writes
+	# that chunk to a single `assets/` directory at the top of the build
+	# output, referenced from each page's HTML by a root-absolute path. This
+	# route serves that directory the same way `/shared/*` above serves
+	# messages.json: mirrored onto both origins, from the one copy Vite wrote.
+	handle /assets/* {
+		root * /srv
+		file_server
+	}
+
 	handle {
 		root * /srv/broadcast
 		file_server
@@ -85,6 +96,13 @@ http://:8080 {
 	# The same shared words this origin's own page uses. See the note on the
 	# matching route in the broadcast site above.
 	handle /shared/* {
+		root * /srv
+		file_server
+	}
+
+	# Vite's shared build chunk. See the note on the matching route in the
+	# broadcast site above.
+	handle /assets/* {
 		root * /srv
 		file_server
 	}
