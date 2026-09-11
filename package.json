@@ -1,15 +1,16 @@
 {
-	"name": "media-streaming-web",
-	"private": true,
-	"type": "module",
-	"scripts": {
-		"build": "vite build && bash scripts/copy-static.sh",
-		"typecheck": "tsc --noEmit",
-		"dev": "vite"
-	},
-	"devDependencies": {
-		"@types/node": "22.10.5",
-		"typescript": "5.7.3",
-		"vite": "6.0.7"
-	}
+  "name": "media-streaming-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && bash scripts/copy-static.sh",
+    "typecheck": "tsc --noEmit",
+    "dev": "vite"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.5",
+    "typescript": "5.7.3",
+    "vite": "6.0.7",
+    "@types/bun": "latest"
+  }
 }
