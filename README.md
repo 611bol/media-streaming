@@ -117,10 +117,14 @@ The tests publish on `18080` and `18443` and suffix their container names. So th
 beside a stack that is up for a service. They run one after another, so they never contend
 for those ports.
 
-Three scripts run, at three seams. `test/config-test.sh` runs the media server against
-`mediamtx.yml`. `test/stack-test.sh` reads playlists through Caddy, as a phone does.
-`test/page-test.sh` drives a real browser at both origins and asserts what a page shows a
-person. The first two need Docker and nothing else. The third also needs `certs/`, and a
+Four scripts run, at four seams. `test/typecheck-test.sh` type-checks `web/` and `test/`.
+`test/config-test.sh` runs the media server against `mediamtx.yml`. `test/stack-test.sh`
+reads playlists through Caddy, as a phone does. `test/page-test.ts` drives a real browser
+at both origins and asserts what a page shows a person. `config-test.sh` and
+`stack-test.sh` need Docker and nothing else. `typecheck-test.sh` and `page-test.ts` also
+need Bun — the former only inside a container it manages itself, the latter on the host
+running `./test/run.sh`, since it drives Docker Compose and the browser's lifecycle
+directly (see `test/page-test.ts`'s own header). `page-test.ts` also needs `certs/`, and a
 browser image that it fetches once.
 
 Validate a MediaMTX config change alone. The server exits at once on a bad config:

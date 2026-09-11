@@ -145,24 +145,30 @@ Four scripts, at four seams, in the order `run.sh` runs them:
 
 | Script | Seam | Asserts |
 |---|---|---|
-| `typecheck-test.sh` | `bun run typecheck` against `tsconfig.json` | `web/`'s TypeScript compiles |
+| `typecheck-test.sh` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
 | `config-test.sh` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack-test.sh` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
-| `page-test.sh` | a real browser on both origins | what a page shows a person, and what a button does |
+| `page-test.ts` | a real browser on both origins | what a page shows a person, and what a button does |
 
 `typecheck-test.sh` runs first because it is the cheapest: no Docker Compose, no browser,
 just `bun install` and `tsc --noEmit` inside an `oven/bun` container, so a maintainer's typo
 is reported in seconds rather than partway through a Docker Compose run.
 
-`page-test.sh` needs `certs/` and a browser image, which it fetches once. **The image must
-carry a Chromium built with proprietary codecs**, because every Listener plays AAC (ADR
-0006) and a Chromium without them answers `canPlayType('audio/mp4; codecs="mp4a.40.2"')`
-with an empty string. The Listen Page then fails its tests for a reason that has nothing to
-do with the page. Alpine's Chromium package has them; the Playwright image, which this
-suite used first, does not. It drives Chromium over the DevTools Protocol from
-`test/browser/cdp.mjs`, with no test framework and nothing installed at test time — `test/lib.sh` still holds the assertion vocabulary.
-A probe in `test/browser/probes.mjs` reports what it saw as `key=value` lines, and the
-shell asserts on those.
+`page-test.ts` is TypeScript, run directly by `bun` — the one seam besides the type-check
+one that needs Bun on the host running `./test/run.sh`, not only inside a container. Its own
+header explains why, and what it still avoids: it needs `certs/` and a browser image, which
+it fetches once. **The image must carry a Chromium built with proprietary codecs**, because
+every Listener plays AAC (ADR 0006) and a Chromium without them answers
+`canPlayType('audio/mp4; codecs="mp4a.40.2"')` with an empty string. The Listen Page then
+fails its tests for a reason that has nothing to do with the page. Alpine's Chromium package
+has them; the Playwright image, which this suite used first, does not. It drives Chromium
+over the DevTools Protocol from `test/browser/cdp.ts`, with no test framework and no host or
+network dependency of its own — `test/assert.ts` holds this seam's own assertion
+vocabulary, ported from `test/lib.sh` (which every other seam still uses as-is).
+`test/browser/probes.ts` runs one or more named scenarios in one Chromium process —
+`page-test.ts`'s `runProbe` groups scenarios wherever grouping is safe, to boot far fewer
+Chromium instances than the suite has scenarios — reporting what each saw as `key=value`
+lines the caller asserts on.
 
 ### The web build
 
@@ -234,7 +240,7 @@ from publish to initialisation segment.
 **The Broadcast Page is built.** `web/broadcast/` holds it, and `web/shared/` holds the
 words it shows and the code that picks a language. An Interpreter picks an input, watches
 a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
-and the interface language on that machine. `test/page-test.sh` drives a real browser
+and the interface language on that machine. `test/page-test.ts` drives a real browser
 against the running stack and proves the whole cycle, including that a browser publisher
 starts the AAC transcode.
 
@@ -255,7 +261,7 @@ Two things about it are worth knowing before changing it:
 **The Listen Page is built.** `web/listen/` holds it, and it shares `web/shared/` with the
 Broadcast Page, so a message both pages show is worded once and a translator works once. A
 Listener opens one plain-HTTP address, taps their language, and hears the translation;
-`test/page-test.sh` drives a real browser and proves audio actually plays, that both
+`test/page-test.ts` drives a real browser and proves audio actually plays, that both
 failure states are distinguishable, and that the retry schedule is what this file says.
 
 Five things about it are worth knowing before changing it:
@@ -277,7 +283,7 @@ Five things about it are worth knowing before changing it:
   started" and "has dropped" are the same 404 and cannot be told apart; ADR 0004.
 - **The retry schedule is 2s → 4s → 8s → 15s, held at 15s, for as long as the page is
   open.** A manual retry resets it to 2s, because a tap means somebody is watching and
-  expects the next attempt to be prompt. `test/page-test.sh` asserts those numbers, so the
+  expects the next attempt to be prompt. `test/page-test.ts` asserts those numbers, so the
   spec and the code cannot drift apart.
 
 Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
