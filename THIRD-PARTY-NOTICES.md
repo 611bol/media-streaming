@@ -1,3 +1,8 @@
+# Third-party notices
+
+This is the notice for hls.js (version 1.5.20, the "light" build), bundled by Vite as
+an npm dependency and served from this building's own Caddy — never a CDN.
+
 Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)
 
 Licensed under the Apache License, Version 2.0 (the "License");

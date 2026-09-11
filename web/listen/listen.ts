@@ -17,7 +17,8 @@
 // element, which also gets the lock screen's Now Playing controls. Where the
 // browser plays HLS natively the page hands the playlist over and stays out of
 // the way; where it does not, the same element is driven through a player
-// library vendored into this repository.
+// library that is an npm dependency, dynamically imported so Vite bundles it
+// and this building's own Caddy still serves it — see playerLibrary() below.
 
 import {
 	FALLBACK,
@@ -27,6 +28,10 @@ import {
 	loadMessages,
 	translator,
 } from "../shared/i18n";
+import type { Language, MessageKey, Messages } from "../shared/i18n";
+import { required } from "../shared/dom";
+import type { Channel } from "../shared/channel";
+import type Hls from "hls.js";
 
 // The retry schedule, in seconds, for a Channel that is not playing. The last
 // entry is held for as long as the page is open: a Listener who arrives early,
@@ -40,28 +45,32 @@ const BACKOFF = [2, 4, 8, 15];
 const WHILE_PLAYING = 2;
 
 const el = {
-	language: document.querySelector("#language"),
-	channels: document.querySelector("#channels"),
-	status: document.querySelector("#status"),
-	countdown: document.querySelector("#countdown"),
-	retry: document.querySelector("#retry"),
-	player: document.querySelector("#player"),
-	tapToListen: document.querySelector("#tapToListen"),
+	language: required<HTMLSelectElement>("#language"),
+	channels: required<HTMLUListElement>("#channels"),
+	status: required<HTMLElement>("#status"),
+	countdown: required<HTMLElement>("#countdown"),
+	retry: required<HTMLButtonElement>("#retry"),
+	player: required<HTMLAudioElement>("#player"),
+	tapToListen: required<HTMLButtonElement>("#tapToListen"),
 };
+
+// The one fact the whole page turns on. render() is the only thing that reads
+// it.
+type Phase = "idle" | "connecting" | "playing" | "blocked" | "notBroadcasting" | "offline";
 
 // Everything the page knows. `phase` is the one fact the whole page turns on,
 // and render() is the only thing that reads it.
 const state = {
-	messages: null,
-	translate: (key) => key,
-	language: FALLBACK,
+	messages: null as Messages | null,
+	translate: ((key: MessageKey) => key) as (key: MessageKey) => string,
+	language: FALLBACK as string,
 	// An explicit choice is respected from then on. Choosing a Channel sets the
 	// language only while the Listener has not said otherwise.
 	languageChosen: false,
-	channels: [],
-	channel: null,
+	channels: [] as Channel[],
+	channel: null as string | null,
 	// "idle", "connecting", "playing", "blocked", "notBroadcasting" or "offline".
-	phase: "idle",
+	phase: "idle" as Phase,
 	// Which entry of BACKOFF the next wait uses.
 	attempt: 0,
 	// The wait now running: its full length, and what is left of it.
@@ -69,14 +78,14 @@ const state = {
 	remaining: 0,
 	// True while an ask is in flight, so a slow answer cannot start a second.
 	asking: false,
-	hls: null,
+	hls: null as Hls | null,
 };
 
 // --- what the page says -------------------------------------------------
 
 // The message for each phase. One place decides what the page shows, from what
 // the page knows, so the words and the controls can never disagree.
-const MESSAGE = {
+const MESSAGE: Record<Phase, MessageKey> = {
 	idle: "listenIdle",
 	connecting: "connecting",
 	playing: "nowListening",
@@ -91,31 +100,31 @@ const MESSAGE = {
 
 // The two phases whose message carries the chosen Channel's name and so is
 // built with fill() rather than read as-is.
-function namesTheChannel(phase) {
+function namesTheChannel(phase: Phase): boolean {
 	return phase === "playing" || phase === "blocked";
 }
 
 // The two phases in which the page is waiting rather than playing. Both show a
 // countdown and a retry button; they differ in what they say is wrong, which is
 // the whole point of telling them apart.
-function waiting() {
+function waiting(): boolean {
 	return state.phase === "notBroadcasting" || state.phase === "offline";
 }
 
-function chosenChannel() {
+function chosenChannel(): Channel | null {
 	return state.channels.find((channel) => channel.id === state.channel) ?? null;
 }
 
 // The Channel List is the only source of Channel labels, per ADR 0004. The
 // translation table carries the page's own words and must not restate them.
-function channelLabel(channel) {
+function channelLabel(channel: Channel | null): string {
 	if (!channel) return "";
 	return channel.labelEn && channel.labelEn !== channel.label
 		? `${channel.label} (${channel.labelEn})`
 		: channel.label;
 }
 
-function render() {
+function render(): void {
 	const t = state.translate;
 
 	document.title = t("listenPageTitle");
@@ -146,7 +155,7 @@ function render() {
 // `data-delay` is the length of the wait now running and `data-remaining` is
 // what is left of it. Both are the numbers the Listener is reading, published
 // where a test can read them too.
-function renderCountdown() {
+function renderCountdown(): void {
 	if (!waiting()) {
 		el.countdown.removeAttribute("data-delay");
 		el.countdown.removeAttribute("data-remaining");
@@ -162,21 +171,27 @@ function renderCountdown() {
 
 // --- the language -------------------------------------------------------
 
-function useLanguage(language) {
+function useLanguage(language: string): void {
 	state.language = language;
-	state.translate = translator(state.messages, language);
+	// bestLanguage() and a Channel's own `language` field both hand this a
+	// plain string — the Channel List is hand-authored (ADR 0004) and not
+	// itself checked against `Language` — so a language this page has no
+	// table for falls back inside translator() rather than being rejected
+	// here.
+	state.translate = translator(state.messages!, language as Language);
 	el.language.value = language;
 	render();
 }
 
-function fillLanguages() {
-	const available = Object.keys(state.messages);
+function fillLanguages(): void {
+	const messages = state.messages!;
+	const available = Object.keys(messages) as Language[];
 	for (const language of available) {
 		const option = document.createElement("option");
 		option.value = language;
 		// Each language names itself. A control reading "Chinese" in English
 		// helps nobody who needs it.
-		option.textContent = state.messages[language].languageName;
+		option.textContent = messages[language].languageName;
 		el.language.append(option);
 	}
 
@@ -192,10 +207,10 @@ function fillLanguages() {
 
 // --- the Channels -------------------------------------------------------
 
-async function fillChannels() {
+async function fillChannels(): Promise<void> {
 	const response = await fetch("/channels.json", { cache: "no-store" });
 	if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
-	const { channels } = await response.json();
+	const { channels } = (await response.json()) as { channels: Channel[] };
 	state.channels = channels;
 
 	for (const channel of channels) {
@@ -228,7 +243,7 @@ async function fillChannels() {
 // One tap. It starts the audio, and it puts the page into that Channel's
 // language, because choosing a Channel is choosing a language — that is the
 // whole point of this page for someone who reads nothing else.
-function chooseChannel(id) {
+function chooseChannel(id: string): void {
 	const channel = state.channels.find((one) => one.id === id);
 	if (!channel) return;
 
@@ -261,36 +276,45 @@ function chooseChannel(id) {
 // yet and even once the gesture itself has passed. So this call is expected to
 // fail — there is nothing to play yet — and is thrown away; what matters is
 // that it happened inside the click.
-function primePlayback() {
+function primePlayback(): void {
 	el.player.play().catch(() => {});
 }
 
 // --- playing it ---------------------------------------------------------
 
-// The player library, fetched from this building's own server and only where
-// the browser cannot play the playlist itself. Loading it from the internet
-// would make a page that plays a local stream depend on a route out of the
-// building.
-let libraryLoading = null;
-function playerLibrary() {
+declare global {
+	interface Window {
+		Hls?: typeof Hls;
+	}
+}
+
+// The player library. hls.js is an npm dependency (package.json), pinned at
+// 1.5.20's "light" build — the same build that was once hand-vendored, still
+// dropping alternate audio tracks, subtitles and EME, none of which a single
+// mono voice needs. It is imported dynamically, so Vite bundles it as its own
+// chunk rather than folding it into the page's main bundle, and that chunk is
+// fetched only where the browser cannot play the playlist itself — and, like
+// every other asset this page loads, only from this building's own Caddy,
+// never a CDN. Loading it from the internet would make a page that plays a
+// local stream depend on a route out of the building.
+let libraryLoading: Promise<typeof Hls> | null = null;
+function playerLibrary(): Promise<typeof Hls> {
 	if (window.Hls) return Promise.resolve(window.Hls);
-	libraryLoading ??= new Promise((resolve, reject) => {
-		const script = document.createElement("script");
-		script.src = "./vendor/hls.light.min.js";
-		script.addEventListener("load", () => resolve(window.Hls));
-		script.addEventListener("error", () => reject(new Error("the player did not load")));
-		document.head.append(script);
+	libraryLoading ??= import("hls.js/dist/hls.light.mjs").then((module) => {
+		const HlsCtor = (module as { default: typeof Hls }).default;
+		window.Hls = HlsCtor;
+		return HlsCtor;
 	});
 	return libraryLoading;
 }
 
-function attached() {
+function attached(): boolean {
 	return Boolean(state.hls) || Boolean(el.player.getAttribute("src"));
 }
 
 // The AAC encoding of the chosen Channel, and never any other. Every Listener
 // plays it on every device; see ADR 0006.
-async function attach(channel) {
+async function attach(channel: string): Promise<void> {
 	const playlist = `/hls/${channel}-aac/index.m3u8`;
 
 	// canPlayType() answers one of three ways: "", "maybe", or "probably".
@@ -305,8 +329,8 @@ async function attach(channel) {
 	if (el.player.canPlayType("application/vnd.apple.mpegurl") === "probably") {
 		el.player.src = playlist;
 	} else {
-		const Hls = await playerLibrary();
-		state.hls = new Hls({ lowLatencyMode: true });
+		const HlsCtor = await playerLibrary();
+		state.hls = new HlsCtor({ lowLatencyMode: true });
 		state.hls.loadSource(playlist);
 		// The same media element either way, so background playback and the lock
 		// screen controls work the same on both paths.
@@ -319,7 +343,7 @@ async function attach(channel) {
 	await el.player.play().catch(() => {});
 }
 
-function detach() {
+function detach(): void {
 	el.player.pause();
 	if (state.hls) {
 		state.hls.destroy();
@@ -339,7 +363,7 @@ function detach() {
 // must never report one when it means the other.
 //
 // Returns true for Live, false for not Live, and null for could not ask.
-async function channelIsLive(channel) {
+async function channelIsLive(channel: string): Promise<boolean | null> {
 	try {
 		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
 		return response.ok;
@@ -348,14 +372,14 @@ async function channelIsLive(channel) {
 	}
 }
 
-function setPhase(phase) {
+function setPhase(phase: Phase): void {
 	state.phase = phase;
 	render();
 }
 
 // Start a wait. `seconds` is how long, and the countdown is shown for the two
 // phases that are waiting rather than playing.
-function wait(seconds) {
+function wait(seconds: number): void {
 	state.delay = seconds;
 	state.remaining = seconds;
 	renderCountdown();
@@ -363,13 +387,13 @@ function wait(seconds) {
 
 // The next wait after a failure: 2, 4, 8, 15, and then 15 for as long as the
 // page is open.
-function nextBackoff() {
+function nextBackoff(): number {
 	const seconds = BACKOFF[Math.min(state.attempt, BACKOFF.length - 1)];
 	state.attempt += 1;
 	return seconds;
 }
 
-async function ask() {
+async function ask(): Promise<void> {
 	if (!state.channel || state.asking) return;
 	const asked = state.channel;
 	state.asking = true;
@@ -419,7 +443,7 @@ async function ask() {
 
 // One clock drives the countdown and the asks alike, so the number the Listener
 // reads and the moment of the next attempt cannot drift apart.
-function tick() {
+function tick(): void {
 	if (!state.channel || state.asking) return;
 	state.remaining -= 1;
 	if (state.remaining <= 0) {
@@ -456,7 +480,7 @@ el.tapToListen.addEventListener("click", async () => {
 
 // --- start --------------------------------------------------------------
 
-async function start() {
+async function start(): Promise<void> {
 	state.messages = await loadMessages();
 	fillLanguages();
 

@@ -198,10 +198,10 @@ Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it 
   ```
 
 - **`bun run build`** runs `vite build`, then `scripts/copy-static.sh`, which copies the
-  files a page reaches with `fetch()` or a runtime `<script src>` rather than an import —
-  `web/shared/messages.json`, `web/listen/channels.json`, `web/listen/vendor/` — into
-  `dist/`. Vite's own import graph never sees these, so nothing puts them in `dist/` on its
-  own; a change to any of them still needs a rebuild, exactly like a change to `listen.js`.
+  files a page reaches with `fetch()` rather than an import — `web/shared/messages.json`,
+  `web/listen/channels.json` — into `dist/`. Vite's own import graph never sees these, so
+  nothing puts them in `dist/` on its own; a change to either still needs a rebuild, exactly
+  like a change to `listen.js`.
 - **`web/shared/` stays the one source directory** both pages' builds read (ADR 0004).
   Nothing in the build duplicates it: `i18n.ts` is imported by both pages, so Vite gives it
   one shared chunk in `dist/assets/`; `messages.json` is fetched at runtime instead of
@@ -273,9 +273,10 @@ Five things about it are worth knowing before changing it:
 - **Playback is a real `<audio>` element, and that is the whole of background audio.**
   Where the browser plays HLS natively the page hands the playlist over; where it does not
   it drives the same element through hls.js. See the note below on what iOS suspends.
-- **hls.js is vendored in `web/listen/vendor/`, not fetched from a CDN.** The building's
-  LAN may have no route out. It is loaded only when the browser cannot play the playlist
-  itself, so an iPhone never fetches it.
+- **hls.js is an npm dependency, pinned at 1.5.20 (the "light" build).** It is dynamically
+  imported and bundled by Vite as its own chunk. It is still served only from the
+  building's own Caddy, never a CDN. It is loaded only when the browser cannot play the
+  playlist itself, so an iPhone never fetches it.
 - **The two failure states are told apart by their causes.** "Not broadcasting" is the
   server answering that the Channel is not Live. "This phone is offline" is the request not
   reaching the server at all. They call for opposite responses, so the page must never

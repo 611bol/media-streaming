@@ -25,8 +25,8 @@
   lock screen's Now Playing controls. See CLAUDE.md.
 
   Nothing is loaded from the internet. The building's LAN may have no route out,
-  so the player library is vendored into vendor/ and served from the building's
-  own server.
+  so the player library is an npm dependency, bundled by Vite as its own chunk
+  and served from the building's own server — never a CDN.
 -->
 
 <style>
@@ -151,6 +151,6 @@
 
 <audio id="player" controls playsinline preload="none" hidden></audio>
 
-<script type="module" src="./listen.js"></script>
+<script type="module" src="./listen.ts"></script>
 </body>
 </html>

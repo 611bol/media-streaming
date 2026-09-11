@@ -7,13 +7,10 @@
 // to the media server's UDP port. The page does not need to know that, and
 // whoever debugs it does.
 
-import {
-	FALLBACK,
-	applyTranslations,
-	bestLanguage,
-	loadMessages,
-	translator,
-} from "../shared/i18n";
+import { FALLBACK, applyTranslations, bestLanguage, loadMessages, translator } from "../shared/i18n";
+import type { Language, MessageKey, Messages } from "../shared/i18n";
+import { required } from "../shared/dom";
+import type { Channel } from "../shared/channel";
 
 // How often the page asks whether the selected Channel is free. Two seconds is
 // short enough that an Interpreter waiting for a colleague to stop sees the
@@ -36,27 +33,51 @@ const REMEMBERED_CHANNEL = "broadcast.channel";
 const REMEMBERED_LANGUAGE = "broadcast.language";
 
 const el = {
-	language: document.querySelector("#language"),
-	channel: document.querySelector("#channel"),
-	input: document.querySelector("#input"),
-	level: document.querySelector("#level"),
-	levelFill: document.querySelector("#level-fill"),
-	goLive: document.querySelector("#golive"),
-	stop: document.querySelector("#stop"),
-	status: document.querySelector("#status"),
-	note: document.querySelector("#note"),
+	language: required<HTMLSelectElement>("#language"),
+	channel: required<HTMLSelectElement>("#channel"),
+	input: required<HTMLSelectElement>("#input"),
+	level: required<HTMLElement>("#level"),
+	levelFill: required<HTMLElement>("#level-fill"),
+	goLive: required<HTMLButtonElement>("#golive"),
+	stop: required<HTMLButtonElement>("#stop"),
+	status: required<HTMLElement>("#status"),
+	note: required<HTMLElement>("#note"),
 };
+
+interface AppState {
+	messages: Messages | null;
+	translate: (key: MessageKey) => string;
+	language: string;
+	stream: MediaStream | null;
+	// The level meter's graph. Held here so that nothing in it is collected;
+	// see meter() for why that matters.
+	audio: AudioContext | null;
+	analyser: AnalyserNode | null;
+	samples: Float32Array | null;
+	source: MediaStreamAudioSourceNode | null;
+	silence: GainNode | null;
+	// `ReturnType<typeof setInterval>`, not `number`: this project's tsconfig
+	// pulls in `@types/node` alongside DOM, and Node's `setInterval` returns a
+	// `Timeout` object rather than a number — the type has to match whichever
+	// global actually resolves here.
+	levelTimer: ReturnType<typeof setInterval> | null;
+	connection: RTCPeerConnection | null;
+	sessionUrl: string | null;
+	live: boolean;
+	starting: boolean;
+	occupied: boolean;
+	occupancyKnown: boolean;
+	message: MessageKey;
+}
 
 // Everything the page knows. `live` is the fact the whole page turns on: while
 // it is true the Channel is occupied by this Interpreter, and the occupancy
 // poll must not read that as somebody else.
-const state = {
+const state: AppState = {
 	messages: null,
 	translate: (key) => key,
 	language: FALLBACK,
 	stream: null,
-	// The level meter's graph. Held here so that nothing in it is collected;
-	// see meter() for why that matters.
 	audio: null,
 	analyser: null,
 	samples: null,
@@ -72,7 +93,7 @@ const state = {
 	message: "statusIdle",
 };
 
-function remember(key, value) {
+function remember(key: string, value: string): void {
 	try {
 		localStorage.setItem(key, value);
 	} catch {
@@ -80,7 +101,7 @@ function remember(key, value) {
 	}
 }
 
-function recall(key) {
+function recall(key: string): string | null {
 	try {
 		return localStorage.getItem(key);
 	} catch {
@@ -93,7 +114,7 @@ function recall(key) {
 // One place decides what the page shows, from what the page knows. Every other
 // function changes the facts and calls this, so the controls and the words can
 // never disagree with each other.
-function render() {
+function render(): void {
 	const t = state.translate;
 
 	document.title = t("pageTitle");
@@ -116,7 +137,7 @@ function render() {
 	el.note.textContent = state.occupied && !state.live ? t("recoveryNote") : "";
 }
 
-function say(message) {
+function say(message: MessageKey): void {
 	state.message = message;
 	render();
 }
@@ -128,21 +149,30 @@ function say(message) {
 // desk used by the same person each week, and re-translating the page while
 // somebody browses the Channel dropdown would be worse than a setting they set
 // once.
-function useLanguage(language) {
+function useLanguage(language: string): void {
 	state.language = language;
-	state.translate = translator(state.messages, language);
+	// `language` arrives at runtime — from localStorage, from a browser's
+	// `navigator.languages`, from `<select>.value` — never proven at compile
+	// time to be one of the table's own keys. `fillLanguages` only ever offers
+	// this function a value drawn from `Object.keys(state.messages)`, so the
+	// cast is safe in practice, not just convenient.
+	state.translate = translator(state.messages!, language as Language);
 	el.language.value = language;
 	render();
 }
 
-function fillLanguages() {
-	const available = Object.keys(state.messages);
+function fillLanguages(): void {
+	const messages = state.messages!;
+	// Plain strings, not `Language[]`: `chosen`, below, is an untrusted string
+	// recalled from localStorage, and checking it against this list is what
+	// decides whether it is actually one of the table's keys.
+	const available = Object.keys(messages);
 	for (const language of available) {
 		const option = document.createElement("option");
 		option.value = language;
 		// Each language names itself. A control reading "Chinese" in English
 		// helps nobody who needs it.
-		option.textContent = state.messages[language].languageName;
+		option.textContent = messages[language as Language].languageName;
 		el.language.append(option);
 	}
 
@@ -163,10 +193,10 @@ function fillLanguages() {
 
 // --- the Channels -------------------------------------------------------
 
-async function fillChannels() {
+async function fillChannels(): Promise<void> {
 	const response = await fetch("/channels.json", { cache: "no-store" });
 	if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
-	const { channels } = await response.json();
+	const { channels } = (await response.json()) as { channels: Channel[] };
 
 	for (const channel of channels) {
 		const option = document.createElement("option");
@@ -200,7 +230,7 @@ async function fillChannels() {
 // to on, they are tuned for conference calls, and on a sermon they pump and
 // duck. The congregation must hear the line feed from the mixer, not a
 // conference call filter's idea of it.
-function audioConstraints(deviceId) {
+function audioConstraints(deviceId: string | null): MediaStreamConstraints {
 	return {
 		audio: {
 			echoCancellation: false,
@@ -212,7 +242,7 @@ function audioConstraints(deviceId) {
 	};
 }
 
-async function useInput(deviceId) {
+async function useInput(deviceId: string | null): Promise<void> {
 	const stream = await navigator.mediaDevices.getUserMedia(audioConstraints(deviceId));
 
 	// While Live, changing input must not interrupt the broadcast, so the track
@@ -226,7 +256,7 @@ async function useInput(deviceId) {
 	render();
 }
 
-async function fillInputs() {
+async function fillInputs(): Promise<void> {
 	// A browser names no device until it has given the page a microphone, so
 	// the permission has to come first. That same stream drives the level
 	// meter, which is why the page has one from the moment it loads.
@@ -243,7 +273,7 @@ async function fillInputs() {
 		el.input.append(option);
 	}
 
-	const active = state.stream.getAudioTracks()[0]?.getSettings().deviceId;
+	const active = (state.stream as MediaStream).getAudioTracks()[0]?.getSettings().deviceId;
 	if (active) el.input.value = active;
 
 	el.input.addEventListener("change", () => {
@@ -260,7 +290,7 @@ async function fillInputs() {
 // even while it is connected and running, and the meter then reads a steady
 // zero — which looks exactly like a dead input, at the one moment the meter
 // exists to rule that out.
-function meter(stream) {
+function meter(stream: MediaStream): void {
 	state.audio ??= new AudioContext();
 	// A context may open suspended. Nothing is played out of it — this graph
 	// only measures — so there is no gesture to wait for.
@@ -288,14 +318,16 @@ function meter(stream) {
 	state.source = state.audio.createMediaStreamSource(stream);
 	state.source.connect(state.analyser);
 
-	clearInterval(state.levelTimer);
+	clearInterval(state.levelTimer ?? undefined);
 	state.levelTimer = setInterval(() => {
-		state.analyser.getFloatTimeDomainData(state.samples);
+		const analyser = state.analyser as AnalyserNode;
+		const samples = state.samples as Float32Array;
+		analyser.getFloatTimeDomainData(samples);
 		let sum = 0;
-		for (const sample of state.samples) sum += sample * sample;
+		for (const sample of samples) sum += sample * sample;
 		// Root mean square, scaled so that ordinary speech fills much of the
 		// bar rather than a tenth of it.
-		const level = Math.min(100, Math.round(Math.sqrt(sum / state.samples.length) * 300));
+		const level = Math.min(100, Math.round(Math.sqrt(sum / samples.length) * 300));
 		el.level.dataset.level = String(level);
 		el.levelFill.style.width = `${level}%`;
 	}, LEVEL_INTERVAL);
@@ -311,13 +343,13 @@ function meter(stream) {
 // lingers briefly after one drops, so the answer can be stale. It drives the
 // UI only. The real enforcement is `overridePublisher: false` in the server
 // configuration, which refuses a second publisher outright.
-async function checkOccupancy() {
+async function checkOccupancy(): Promise<void> {
 	// While this Interpreter is Live the playlist is answering because of them.
 	// Reading that as somebody else would disable the page against its own user.
 	if (state.live || state.starting) return;
 
 	const channel = el.channel.value;
-	let occupied;
+	let occupied: boolean;
 	try {
 		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
 		occupied = response.ok;
@@ -345,7 +377,7 @@ async function checkOccupancy() {
 // WHIP wants one offer carrying every candidate, so wait for the gathering to
 // finish. It is capped: a network that never finishes gathering must not leave
 // an Interpreter looking at a button that does nothing.
-function gathered(connection) {
+function gathered(connection: RTCPeerConnection): Promise<void> {
 	if (connection.iceGatheringState === "complete") return Promise.resolve();
 	return new Promise((resolve) => {
 		const done = () => {
@@ -361,7 +393,7 @@ function gathered(connection) {
 	});
 }
 
-async function goLive() {
+async function goLive(): Promise<void> {
 	if (state.live || state.starting || !state.stream) return;
 	state.starting = true;
 	say("statusStarting");
@@ -387,7 +419,12 @@ async function goLive() {
 		const response = await fetch(`/${channel}/whip`, {
 			method: "POST",
 			headers: { "Content-Type": "application/sdp" },
-			body: connection.localDescription.sdp,
+			// Non-null, not optional: setLocalDescription() above guarantees this
+			// is set. Sending `undefined` on a null localDescription would post
+			// an empty offer to the WHIP endpoint instead of failing loudly, the
+			// same way `required()` on a missing DOM element throws rather than
+			// letting a silent null travel further.
+			body: connection.localDescription!.sdp,
 		});
 
 		if (!response.ok) {
@@ -419,7 +456,7 @@ async function goLive() {
 	}
 }
 
-function teardown() {
+function teardown(): void {
 	state.live = false;
 	state.sessionUrl = null;
 	if (state.connection) {
@@ -428,7 +465,7 @@ function teardown() {
 	}
 }
 
-async function stop() {
+async function stop(): Promise<void> {
 	const sessionUrl = state.sessionUrl;
 	teardown();
 	state.occupancyKnown = false;
@@ -453,7 +490,7 @@ window.addEventListener("pagehide", () => {
 el.goLive.addEventListener("click", goLive);
 el.stop.addEventListener("click", stop);
 
-async function start() {
+async function start(): Promise<void> {
 	state.messages = await loadMessages();
 	fillLanguages();
 

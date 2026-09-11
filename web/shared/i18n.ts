@@ -21,12 +21,10 @@
 // passing a key that does not exist there fails to compile, instead of
 // silently rendering the key's own name at runtime.
 //
-// That guard only reaches a call written in a `.ts` file. `web/broadcast/`
-// and `web/listen/` stay plain JavaScript in this ticket, checked with
-// `checkJs: false` (tsconfig.json), so a bad key typed into `translate(...)`
-// there still compiles clean — the one place a maintainer would actually make
-// this typo today. The guard becomes real at every call site once those two
-// files move to TypeScript.
+// That guard reaches every call site today: `web/broadcast/broadcast.ts` and
+// `web/listen/listen.ts` are TypeScript too, so a bad key typed into
+// `translate(...)` anywhere in either page fails to compile, rather than
+// silently rendering the key's own name at runtime.
 import type messagesShape from "./messages.json";
 
 export type Messages = typeof messagesShape;

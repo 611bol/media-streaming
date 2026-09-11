@@ -13,10 +13,12 @@
 // `/assets/*` route mirrored onto both origins, the same way it already
 // mirrors `/shared/*`: see the Caddyfile's own note on that route.
 //
-// messages.json, channels.json, and the vendored hls.js are fetched or
-// injected at RUNTIME (`fetch()`, a runtime-built `<script src>`), never
+// messages.json and channels.json are fetched at RUNTIME (`fetch()`), never
 // imported, so Vite's import graph never sees them. `scripts/copy-static.sh`
 // places them in the build output after `vite build` finishes; see there.
+// hls.js, by contrast, IS imported — dynamically, from listen.ts — so Vite
+// does see it and bundles it as its own chunk, fetched only where the
+// browser cannot play HLS natively.
 import { defineConfig } from "vite";
 import { fileURLToPath } from "node:url";
 
