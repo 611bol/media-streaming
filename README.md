@@ -110,22 +110,23 @@ curl -sL http://localhost:8080/hls/mandarin/index.m3u8
 Run the full suite. It validates the config, then exercises the stack end to end:
 
 ```sh
-./test/run.sh
+bun test
 ```
 
-The tests publish on `18080` and `18443` and suffix their container names. So they run
-beside a stack that is up for a service. They run one after another, so they never contend
-for those ports.
+`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
+their container names. So they run beside a stack that is up for a service. `bun:test`
+runs every file serially in one process, so they never contend for those ports — never run
+this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
 
-Four scripts run, at four seams. `test/typecheck-test.sh` type-checks `web/` and `test/`.
-`test/config-test.sh` runs the media server against `mediamtx.yml`. `test/stack-test.sh`
-reads playlists through Caddy, as a phone does. `test/page-test.ts` drives a real browser
-at both origins and asserts what a page shows a person. `config-test.sh` and
-`stack-test.sh` need Docker and nothing else. `typecheck-test.sh` and `page-test.ts` also
-need Bun — the former only inside a container it manages itself, the latter on the host
-running `./test/run.sh`, since it drives Docker Compose and the browser's lifecycle
-directly (see `test/page-test.ts`'s own header). `page-test.ts` also needs `certs/`, and a
-browser image that it fetches once.
+Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
+and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
+`test/stack.test.ts` reads playlists through Caddy, as a phone does. `test/page.test.ts`
+drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
+`test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see
+`docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md` for why the browser-driving
+seam is two files. Every seam needs Bun on the host now (`.bun-version` pins the exact
+version). `test/page.test.ts` also needs `certs/`, and the pinned browser image it starts
+once.
 
 Validate a MediaMTX config change alone. The server exits at once on a bad config:
 

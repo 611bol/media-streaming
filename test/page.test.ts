@@ -1,0 +1,627 @@
+// The real-browser seam: everything that decodes audio, answers
+// canPlayType, enforces the browser's own autoplay policy, or publishes over
+// WHIP from an actual page. See issue #26 and ADR 0007 for why this seam
+// exists beside test/page-ui.test.ts (the HappyDOM seam, which covers
+// everything else test/page-test.ts used to check in one file).
+//
+// This drives the browser through Bun.WebView (experimental — see ADR 0007),
+// attached to the same pinned, codec-carrying zenika/alpine-chrome container
+// image production and the old test/browser/cdp.ts both used, over that
+// container's own DevTools endpoint. Bun.WebView's `backend.url` connects to
+// an *already-running* Chrome rather than spawning one, so the container is
+// started here with plain `docker run`, exactly as test/page-test.ts started
+// it, and Bun only ever attaches.
+//
+// A real wrinkle Bun.WebView does not document: `--headless=new` (Chromium's
+// newer headless mode) ignores `--remote-debugging-address` and always binds
+// the DevTools port to 127.0.0.1 *inside the container's own network
+// namespace* — unreachable through a published Docker port, since `docker
+// run -p` forwards to the container's interface, not its loopback. Plain
+// `--headless` (the older mode) honours `--remote-debugging-address=0.0.0.0`
+// correctly and was confirmed reachable from the host through a published
+// port. This file uses `--headless`, not `--headless=new`, for that reason.
+//
+// Two containers, not one: Chrome's autoplay policy is a launch flag, so a
+// scenario needing the browser's real, strict policy cannot share a Chrome
+// process with the lenient scenarios that need every retry-loop play() call
+// to be attempted regardless of activation. This mirrors
+// test/browser/probes.ts's own `launchOptions`-shaped batching rule.
+
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack } from "./helpers";
+
+// The exact image ADR 0006 needed hardware confirmation to trust: Chromium
+// built WITH proprietary codecs, so canPlayType('audio/mp4; codecs="mp4a.40.2"')
+// answers "probably" instead of "". Must stay this exact image — see the
+// task and ADR 0006.
+const BROWSER_IMAGE = "zenika/alpine-chrome:124-with-node";
+const CHROME_BIN = "chromium-browser";
+const DEBUG_PORT = 9222;
+
+const DEFAULT_CHROME = "mediastreaming-page-test-chrome-default";
+const STRICT_CHROME = "mediastreaming-page-test-chrome-strict";
+const DEFAULT_DEBUG_PORT = 19222;
+const STRICT_DEBUG_PORT = 19223;
+
+// The origins as the browser containers reach them, by service name on the
+// private compose network — exactly as production's Interpreter and
+// Listener origins are named, and exactly as test/page-test.ts reached them.
+const LISTEN_ORIGIN = "http://caddy:8080";
+const BROADCAST_ORIGIN = "https://caddy:8443";
+
+const FFMPEG_IMAGE = mediamtxImage(ROOT);
+const TONE = "mediastreaming-page-test-tone";
+
+// Distinct Channels per scenario, so that no scenario reads the leftovers of
+// another. cantonese/japanese/indonesian, occupied by the occupied-Channel
+// and idle/offline scenarios in the old file, are free here — this seam
+// keeps none of those scenarios (see the report for why).
+const FREE_CHANNEL = "mandarin";
+const HEARD_CHANNEL = "english";
+const HEARD_OTHER_CHANNEL = "tagalog";
+const STARTS_AND_STOPS_CHANNEL = "cantonese";
+const STALE_TAP_CHANNEL = "indonesian";
+
+const PLAYLIST_APPEARS = 60000;
+const PLAYLIST_GOES = 120000;
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function startChromeContainer(name: string, hostPort: number, autoplayPolicy: string): Promise<void> {
+	await docker(["rm", "-f", name]);
+	const { status } = await docker([
+		"run",
+		"-d",
+		"--name",
+		name,
+		"--network",
+		COMPOSE_NETWORK,
+		"-p",
+		`${hostPort}:${DEBUG_PORT}`,
+		"--entrypoint",
+		CHROME_BIN,
+		BROWSER_IMAGE,
+		"--headless", // NOT --headless=new — see this file's header comment.
+		`--remote-debugging-port=${DEBUG_PORT}`,
+		"--remote-debugging-address=0.0.0.0",
+		"--no-sandbox",
+		"--disable-dev-shm-usage",
+		// The Interpreter origin is HTTPS with a certificate no browser
+		// trusts by default.
+		"--ignore-certificate-errors",
+		// A headless browser has no microphone and nobody to grant it.
+		"--use-fake-device-for-media-stream",
+		"--use-fake-ui-for-media-stream",
+		`--autoplay-policy=${autoplayPolicy}`,
+		"about:blank",
+	]);
+	if (status !== 0) throw new Error(`could not start the ${name} browser container`);
+}
+
+async function webSocketDebuggerUrl(hostPort: number): Promise<string> {
+	const ready = await pollUntil(30, async () => {
+		const res = await fetchWithTimeout(`http://127.0.0.1:${hostPort}/json/version`, 2000);
+		return res !== null && res.ok;
+	});
+	if (!ready) throw new Error(`the browser on port ${hostPort} never opened its debugging port`);
+	const res = await fetchWithTimeout(`http://127.0.0.1:${hostPort}/json/version`, 2000);
+	const body = (await res!.json()) as { webSocketDebuggerUrl?: string };
+	if (!body.webSocketDebuggerUrl) throw new Error(`no webSocketDebuggerUrl from port ${hostPort}`);
+	return body.webSocketDebuggerUrl;
+}
+
+// A fresh, isolated tab on an already-running Chrome, attached over its own
+// DevTools endpoint rather than spawned. Bun.WebView reuses the one Chrome
+// process across calls sharing the same backend.url, opening a new target
+// each time — confirmed empirically (see the report).
+function newView(wsUrl: string): Bun.WebView {
+	return new Bun.WebView({ backend: { type: "chrome", url: wsUrl } });
+}
+
+// Network requests a view has asked for, tracked from CDP events. Needed for
+// the one assertion that reads WHICH encoding a Listener's page actually
+// played — a media element driven through a player library reports a
+// `blob:` source, so this is the only place that is visible.
+async function trackRequests(view: Bun.WebView): Promise<string[]> {
+	const requests: string[] = [];
+	await view.navigate("about:blank");
+	await view.cdp("Network.enable");
+	view.addEventListener("Network.requestWillBeSent", (event) => {
+		requests.push((event as any).data.request.url);
+	});
+	return requests;
+}
+
+// waitFor(view, expression, timeoutMs, what) — poll a page expression until
+// it is true. Every wait in this suite waits for the thing it needs, never
+// for a guessed number of seconds.
+async function waitFor(view: Bun.WebView, expression: string, timeoutMs: number, what: string = expression): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let lastError: Error | null = null;
+	while (Date.now() < deadline) {
+		try {
+			if (await view.evaluate(expression)) return;
+			lastError = null;
+		} catch (err) {
+			lastError = err as Error;
+		}
+		await sleep(200);
+	}
+	throw new Error(`waited ${timeoutMs}ms and never saw: ${what}` + (lastError ? ` (last error: ${lastError.message})` : ""));
+}
+
+// A trusted input event a real Listener's finger would give — Bun.WebView's
+// click(selector) dispatches native events, so this earns real activation
+// under the browser's strict autoplay policy. click()'s actionability check
+// requires the element to be within the viewport, which the default 800x600
+// viewport does not guarantee for a button pushed down the page by the
+// status text above it — scrollTo() first, exactly as a person would swipe
+// to reach a button before tapping it.
+async function trustedTap(view: Bun.WebView, selector: string): Promise<void> {
+	await view.scrollTo(selector);
+	await view.click(selector);
+}
+
+// An untrusted click via page JavaScript — el.click() from evaluate() earns
+// NO activation at all, which is what most of this seam needs: choosing a
+// Channel must not itself satisfy the autoplay policy the retry loop's own
+// unattended play() call is later, correctly, refused under. Confirmed
+// empirically that Bun.WebView's own click() IS a trusted native event
+// (isTrusted: true) and el.click() from evaluate() is not — see the report.
+async function untrustedClick(view: Bun.WebView, selector: string): Promise<void> {
+	const clicked = await view.evaluate(
+		`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.click(); return true; })()`,
+	);
+	if (!clicked) throw new Error(`nothing on the page matches ${selector}`);
+}
+
+async function choose(view: Bun.WebView, selector: string, value: string): Promise<void> {
+	const chosen = await view.evaluate(
+		`(() => { const el = document.querySelector(${JSON.stringify(selector)});
+		  if (!el) return false;
+		  el.value = ${JSON.stringify(value)};
+		  el.dispatchEvent(new Event('change', { bubbles: true }));
+		  return el.value === ${JSON.stringify(value)}; })()`,
+	);
+	if (!chosen) throw new Error(`could not choose ${value} in ${selector}`);
+}
+
+function tapChannel(view: Bun.WebView, channel: string): Promise<void> {
+	return untrustedClick(view, `#channels button[data-channel="${channel}"]`);
+}
+
+const LISTEN_MESSAGE = "document.querySelector('#status').textContent";
+const BROADCAST_MESSAGE = "document.querySelector('#status').textContent + ' ' + document.querySelector('#note').textContent";
+
+async function openListenPage(view: Bun.WebView): Promise<void> {
+	await view.navigate(LISTEN_ORIGIN + "/");
+	await waitFor(view, "document.querySelectorAll('#channels button').length > 0", 30000, "the Channel List to be rendered");
+}
+
+async function openBroadcastPage(view: Bun.WebView): Promise<void> {
+	await view.navigate(BROADCAST_ORIGIN + "/");
+	await waitFor(view, "document.querySelectorAll('#channel option').length > 0", 30000, "the Channel dropdown to be filled");
+}
+
+// Audio that is actually playing, as a person would judge it: the player is
+// not paused, it has data, and its position is moving. A player that is
+// attached and stalled fails this, which is the failure worth catching.
+async function audioIsPlaying(view: Bun.WebView, timeoutMs: number): Promise<boolean> {
+	await waitFor(
+		view,
+		`(() => { const a = document.querySelector('#player'); return !a.paused && a.readyState >= 3 && a.currentTime > 0; })()`,
+		timeoutMs,
+		"the audio to be playing",
+	);
+	const first = await view.evaluate<number>("document.querySelector('#player').currentTime");
+	await sleep(1500);
+	const second = await view.evaluate<number>("document.querySelector('#player').currentTime");
+	return second > first;
+}
+
+function playlistAnswers(path: string, want = true): string {
+	return `fetch(${JSON.stringify(path)}, { cache: 'no-store' })
+	  .then(r => r.ok ? r.text() : '')
+	  .then(t => t.includes('#EXTM3U') === ${want})
+	  .catch(() => false)`;
+}
+
+async function servedPlaylist(url: string): Promise<boolean> {
+	const res = await fetchWithTimeout(url, 3000);
+	if (!res || !res.ok) return false;
+	return (await res.text()).includes("#EXTM3U");
+}
+
+function startTone(name: string, channel: string, seconds: number): Promise<{ output: string; status: number }> {
+	return docker([
+		"run",
+		"--rm",
+		"-d",
+		"--name",
+		name,
+		"--network",
+		COMPOSE_NETWORK,
+		"--entrypoint",
+		"ffmpeg",
+		FFMPEG_IMAGE,
+		"-re",
+		"-f",
+		"lavfi",
+		"-i",
+		"sine=frequency=440:sample_rate=48000",
+		"-ac",
+		"2",
+		"-c:a",
+		"libopus",
+		"-b:a",
+		"32k",
+		"-t",
+		String(seconds),
+		"-f",
+		"whip",
+		`http://mediamtx:8889/${channel}/whip`,
+	]);
+}
+
+let defaultWsUrl = "";
+let strictWsUrl = "";
+
+beforeAll(async () => {
+	if (!existsSync(`${ROOT}/certs/broadcast.crt`) || !existsSync(`${ROOT}/certs/broadcast.key`)) {
+		throw new Error(
+			"certs/broadcast.crt and certs/broadcast.key are missing. Caddy will not start without them. " +
+				"Generate a local-CA certificate with mkcert, or a placeholder with openssl (see CLAUDE.md).",
+		);
+	}
+
+	await docker(["image", "inspect", BROWSER_IMAGE]).then(async ({ status }) => {
+		if (status !== 0) {
+			const pulled = await docker(["pull", BROWSER_IMAGE]);
+			if (pulled.status !== 0) throw new Error(`could not fetch ${BROWSER_IMAGE}`);
+		}
+	});
+
+	await bringUpStack();
+
+	await Promise.all([
+		startChromeContainer(DEFAULT_CHROME, DEFAULT_DEBUG_PORT, "no-user-gesture-required"),
+		startChromeContainer(STRICT_CHROME, STRICT_DEBUG_PORT, "user-gesture-required"),
+	]);
+	[defaultWsUrl, strictWsUrl] = await Promise.all([webSocketDebuggerUrl(DEFAULT_DEBUG_PORT), webSocketDebuggerUrl(STRICT_DEBUG_PORT)]);
+
+	// The two Channels "a Listener picks a Channel and hears it", "...hedges
+	// on native HLS support", "...hedges and has no MediaSource", and "...
+	// opens the Listen Page with a Channel named in the address" all share,
+	// Live for the whole file's run so no scenario has to wait for its own
+	// AAC encoding to catch up.
+	await Promise.all([startTone(`${TONE}-heard`, HEARD_CHANNEL, 280), startTone(`${TONE}-other`, HEARD_OTHER_CHANNEL, 280)]);
+	for (const ch of [HEARD_CHANNEL, HEARD_OTHER_CHANNEL]) {
+		const ok = await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${ch}-aac/index.m3u8`));
+		if (!ok) throw new Error(`the test tone on ${ch} never reached its AAC encoding`);
+	}
+}, 300000);
+
+afterAll(async () => {
+	await docker(["rm", "-f", `${TONE}-heard`, `${TONE}-other`, TONE, `${TONE}-startstop`, `${TONE}-staletap`]);
+	await docker(["rm", "-f", DEFAULT_CHROME, STRICT_CHROME]);
+	await tearDownStack();
+}, 60000);
+
+// --- the controls an Interpreter is offered ---------------------------------
+//
+// Needs a real getUserMedia (fake device) and a real Web Audio level meter —
+// neither exists in a DOM emulator, so this stays here.
+test(
+	"an Interpreter looks at the controls",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			await openBroadcastPage(view);
+
+			const inputCount = await view.evaluate<number>("document.querySelectorAll('#input option').length");
+			expect(inputCount).toBeGreaterThanOrEqual(1);
+
+			const inputLabels = await view.evaluate<string>(
+				`Array.from(document.querySelectorAll('#input option')).map(o => o.textContent).join(' | ')`,
+			);
+			expect(inputLabels).not.toContain("default-");
+
+			// The meter must keep reading, not read a fixed value — see
+			// probes.ts's own note on why "keeps reading" and not "reads
+			// loud" is the assertion that matters here.
+			await view.evaluate("document.querySelector('#level').setAttribute('data-level', 'not read yet')");
+			await waitFor(
+				view,
+				"/^[0-9]+$/.test(document.querySelector('#level').getAttribute('data-level'))",
+				20000,
+				"the level meter to take a fresh reading of the input",
+			);
+
+			const goLiveDisabled = await view.evaluate<boolean>("document.querySelector('#golive').disabled");
+			expect(goLiveDisabled).toBe(false);
+		} finally {
+			view.close();
+		}
+	},
+	60000,
+);
+
+// --- an Interpreter goes Live and then stops, from a real WHIP publish -----
+test(
+	"an Interpreter goes Live and then stops",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			await openBroadcastPage(view);
+			await choose(view, "#channel", FREE_CHANNEL);
+			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled on a free Channel");
+
+			await untrustedClick(view, "#golive");
+			await waitFor(
+				view,
+				"document.querySelector('#golive').hidden === true && document.querySelector('#stop').hidden === false",
+				30000,
+				"the page to show that the Interpreter is Live",
+			);
+			const saysLive = await view.evaluate<string>(BROADCAST_MESSAGE);
+			expect(saysLive).toContain("You are live");
+
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}/index.m3u8`), PLAYLIST_APPEARS, "the Channel to go Live");
+
+			// The transcode is started by the Interpreter going Live, so it
+			// must fire for a browser publisher, not only the ffmpeg tone.
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}-aac/index.m3u8`), PLAYLIST_APPEARS, "the AAC encoding to appear");
+
+			await untrustedClick(view, "#stop");
+			await waitFor(view, "document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
+			await waitFor(
+				view,
+				playlistAnswers(`/hls/${FREE_CHANNEL}/index.m3u8`, false),
+				PLAYLIST_GOES,
+				"the Channel's playlist to stop answering",
+			);
+		} finally {
+			view.close();
+		}
+	},
+	180000,
+);
+
+// --- a Listener taps a language and hears it --------------------------------
+//
+// The whole point of the Listen Page: real audio, actually decoded, and
+// ADR 0006's one-codec rule confirmed from what the page actually asked for.
+test(
+	"a Listener picks a Channel and hears it",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			const requests = await trackRequests(view);
+			await openListenPage(view);
+			await tapChannel(view, HEARD_CHANNEL);
+
+			const playing = await audioIsPlaying(view, PLAYLIST_APPEARS);
+			expect(playing).toBe(true);
+
+			const saysListening = await view.evaluate<string>(LISTEN_MESSAGE);
+			expect(saysListening).toContain("English");
+
+			await view.evaluate("window.__sameVisit = true");
+			await tapChannel(view, HEARD_OTHER_CHANNEL);
+			expect(await audioIsPlaying(view, PLAYLIST_APPEARS)).toBe(true);
+			expect(await view.evaluate<boolean>("window.__sameVisit === true")).toBe(true);
+
+			const playedEncodings = requests
+				.filter((url) => url.includes("index.m3u8"))
+				.map((url) => new URL(url).pathname)
+				.filter((path, at, all) => all.indexOf(path) === at);
+			expect(playedEncodings).toContain(`/hls/${HEARD_OTHER_CHANNEL}-aac/index.m3u8`);
+			expect(playedEncodings).toContain(`/hls/${HEARD_OTHER_CHANNEL}/index.m3u8`);
+
+			const segmentPaths = requests
+				.filter((url) => /\.(mp4|m4s|ts)(\?|$)/.test(url))
+				.map((url) => new URL(url).pathname.split("/").slice(0, 3).join("/"))
+				.filter((path, at, all) => all.indexOf(path) === at);
+			const opusSegmentsFetched = segmentPaths.some((path) => path === `/hls/${HEARD_CHANNEL}` || path === `/hls/${HEARD_OTHER_CHANNEL}`);
+			expect(opusSegmentsFetched).toBe(false);
+		} finally {
+			view.close();
+		}
+	},
+	120000,
+);
+
+// --- a browser that hedges "maybe" on native HLS support --------------------
+test(
+	"a Listener's browser hedges on native HLS support",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			await openListenPage(view);
+			await view.evaluate(`(() => {
+			  const real = HTMLMediaElement.prototype.canPlayType;
+			  HTMLMediaElement.prototype.canPlayType = function (type) {
+			    return type === "application/vnd.apple.mpegurl" ? "maybe" : real.call(this, type);
+			  };
+			})()`);
+
+			await tapChannel(view, HEARD_CHANNEL);
+			expect(await audioIsPlaying(view, PLAYLIST_APPEARS)).toBe(true);
+			expect(await view.evaluate<boolean>("typeof window.Hls === 'function'")).toBe(true);
+		} finally {
+			view.close();
+		}
+	},
+	90000,
+);
+
+// --- a browser that hedges AND has no MediaSource, like iOS Safari ---------
+//
+// This browser cannot itself decode raw HLS the way Safari can (Chromium has
+// no HLS demuxer at all), so this does not assert audible playback — see
+// issue #25 for the real-device confirmation. What it proves is the fallback
+// branch is genuinely taken: real HTMLMediaElement.src assignment and real
+// networkState transitions, neither of which a DOM emulator can be trusted
+// to reproduce faithfully.
+test(
+	"a Listener's browser hedges and has no MediaSource, like iOS Safari",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			await openListenPage(view);
+			await view.evaluate(`(() => {
+			  const real = HTMLMediaElement.prototype.canPlayType;
+			  HTMLMediaElement.prototype.canPlayType = function (type) {
+			    return type === "application/vnd.apple.mpegurl" ? "maybe" : real.call(this, type);
+			  };
+			  delete window.MediaSource;
+			  delete window.ManagedMediaSource;
+			})()`);
+
+			await tapChannel(view, HEARD_CHANNEL);
+
+			await waitFor(
+				view,
+				"document.querySelector('#player').networkState !== 0",
+				PLAYLIST_APPEARS,
+				"the element to attempt loading the native fallback source",
+			);
+			expect(await view.evaluate<boolean>("document.querySelector('#player').src.includes('.m3u8')")).toBe(true);
+			expect(await view.evaluate<boolean>("document.querySelector('#player').networkState !== 0")).toBe(true);
+		} finally {
+			view.close();
+		}
+	},
+	90000,
+);
+
+// --- an Interpreter starts and stops while a Listener waits -----------------
+//
+// Uses real audio decode as the very proof that "started with no action"
+// means something: a page merely changing a state label is not this claim.
+test(
+	"an Interpreter starts and stops while a Listener waits",
+	async () => {
+		const view = newView(defaultWsUrl);
+		try {
+			await openListenPage(view);
+			await choose(view, "#language", "en");
+			await tapChannel(view, STARTS_AND_STOPS_CHANNEL);
+
+			await waitFor(
+				view,
+				"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+				30000,
+				"the page to say the translation has not started",
+			);
+
+			await startTone(`${TONE}-startstop`, STARTS_AND_STOPS_CHANNEL, 300);
+			expect(await audioIsPlaying(view, PLAYLIST_APPEARS + PLAYLIST_GOES)).toBe(true);
+
+			await docker(["rm", "-f", `${TONE}-startstop`]);
+			await waitFor(
+				view,
+				"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+				PLAYLIST_GOES,
+				"the page to say the translation stopped",
+			);
+			const message = await view.evaluate<string>(LISTEN_MESSAGE);
+			expect(message).toContain("The translation has not started yet.");
+		} finally {
+			view.close();
+		}
+	},
+	240000,
+);
+
+// --- a browser that refuses to autoplay, then one real tap starts it -------
+//
+// The strict-policy container: choosing the Channel is an untrusted click
+// (no activation earned), so the retry loop's own unattended play() call is
+// genuinely refused by the real browser engine — exactly the case a real
+// phone hits. One real, trusted tap recovers instantly.
+test(
+	"a Listener's browser refuses to autoplay when the Interpreter arrives",
+	async () => {
+		const view = newView(strictWsUrl);
+		try {
+			await openListenPage(view);
+			await choose(view, "#language", "en");
+			await tapChannel(view, STALE_TAP_CHANNEL);
+
+			await waitFor(
+				view,
+				"document.querySelector('#status').dataset.state === 'notBroadcasting'",
+				30000,
+				"the page to say the translation has not started",
+			);
+
+			await startTone(`${TONE}-staletap`, STALE_TAP_CHANNEL, 60);
+			await waitFor(
+				view,
+				"document.querySelector('#status').dataset.state !== 'notBroadcasting'",
+				PLAYLIST_APPEARS,
+				"the page to notice the Channel went Live",
+			);
+
+			expect(await view.evaluate<string>("document.querySelector('#status').dataset.state")).toBe("blocked");
+			expect(await view.evaluate<boolean>("!document.querySelector('#player').paused")).toBe(false);
+
+			await trustedTap(view, "#tapToListen");
+			expect(await audioIsPlaying(view, 10000)).toBe(true);
+		} finally {
+			await docker(["rm", "-f", `${TONE}-staletap`]);
+			view.close();
+		}
+	},
+	120000,
+);
+
+// --- a Listener opens the Listen Page with a Channel named in the address ---
+//
+// ADR 0007's worked example: stays WHOLE, bundled with its surrounding UI
+// assertions. Its own comment in the old probes.ts says it needs the real,
+// strict autoplay policy, and it asserts audioIsPlaying === true — splitting
+// the UI assertions away from that one assertion was considered and
+// rejected, because they are one continuous browser session telling one
+// story, not two ideas sharing a scenario name.
+test(
+	"a Listener opens the Listen Page with a Channel named in the address",
+	async () => {
+		const view = newView(strictWsUrl);
+		try {
+			await view.navigate(`${LISTEN_ORIGIN}/?channel=${HEARD_OTHER_CHANNEL}`);
+
+			await waitFor(view, "document.querySelector('#channelListSection').hidden === true", 30000, "the full Channel List to be skipped");
+			expect(await view.evaluate<string>("location.search")).toBe(`?channel=${HEARD_OTHER_CHANNEL}`);
+			expect(await view.evaluate<string>("document.documentElement.lang")).toBe("tl");
+
+			await waitFor(
+				view,
+				"document.querySelector('#status').dataset.state === 'blocked'",
+				PLAYLIST_APPEARS,
+				"the page to reach the 'tap to listen' prompt",
+			);
+			const statusText = await view.evaluate<string>(LISTEN_MESSAGE);
+			expect(statusText).toContain("Pindutin para makinig");
+
+			// One real tap, exactly as a Listener arriving by link would give it.
+			await trustedTap(view, "#tapToListen");
+			expect(await audioIsPlaying(view, 10000)).toBe(true);
+
+			// The escape hatch must not touch the Channel or its playback.
+			await untrustedClick(view, "#chooseDifferent");
+			expect(await view.evaluate<boolean>("!document.querySelector('#channelListSection').hidden")).toBe(true);
+			expect(
+				await view.evaluate<string>(`document.querySelector('#channels button[data-channel="${HEARD_OTHER_CHANNEL}"]').getAttribute('aria-pressed')`),
+			).toBe("true");
+			expect(await audioIsPlaying(view, 5000)).toBe(true);
+		} finally {
+			view.close();
+		}
+	},
+	90000,
+);

@@ -60,7 +60,44 @@ happen to share a scenario name.
 - A future reader who finds two different ways of testing the Listen and Broadcast Pages
   in this suite is not looking at an inconsistency: it is this decision, and the reason is
   here.
-- HappyDOM's own fidelity to the History API, and to importing a page module directly
-  rather than driving it through a full page load, is not proven against every scenario
-  moved to it ahead of time. Where it cannot faithfully reproduce something, the
-  real-browser seam gets that scenario back — never a mock standing in for the real stack.
+
+## Implementation findings
+
+Both seams were built and every scenario answered faithfully — no scenario needed to move
+back across the split once implementation started. Real, non-obvious gaps turned up on
+both sides; none of them are a reason to reopen this record, but each cost real debugging
+time and is worth a future implementer knowing in advance.
+
+**`Bun.WebView`, attached to the pinned `zenika/alpine-chrome` container:**
+
+- Chrome's `--headless=new` silently breaks the remote-attach path: it binds the DevTools
+  port to `127.0.0.1` inside the container's own network namespace regardless of
+  `--remote-debugging-address`, which a published Docker port cannot reach. The older
+  `--headless` flag binds `0.0.0.0` and works. Bun's own docs do not say which headless mode
+  is compatible with `backend.url` across a network boundary.
+- `WebView.click(selector)`'s actionability check requires the element inside the current
+  viewport (default 800×600); an element pushed below the fold by page content times out
+  with "timeout waiting for '...' to be actionable" rather than clicking. `view.scrollTo()`
+  before `view.click()` fixes it.
+- `Bun.WebView`'s `click()` always dispatches a real, trusted click (`isTrusted: true`).
+  Several scenarios specifically need an *untrusted* click (so they don't accidentally
+  satisfy the browser's autoplay policy) — there is no built-in way to get one; it took a
+  manual `evaluate()`-based `el.click()` helper alongside the real `view.click()`, one for
+  each trust level a scenario needs.
+
+**HappyDOM, importing `web/broadcast/broadcast.ts` and `web/listen/listen.ts` directly:**
+
+- `history.length`/`replaceState` fidelity is genuinely good — this record's own worry
+  about the History API did not materialize.
+- HappyDOM's `fetch` and `AbortController` are not interoperable with Bun's native ones
+  across the registration boundary: passing a HappyDOM `AbortSignal` to a captured native
+  `fetch` throws, silently, inside a generic timeout wrapper's `catch`. Capture both native
+  `fetch` and native `AbortController` *before* calling `GlobalRegistrator.register()`, and
+  use only the captured references for anything that is test infrastructure rather than the
+  page under test.
+- HappyDOM enforces a genuine, correct Mixed-Content check against `window.location` — which
+  a same-process test helper that is not simulating any one page's own network access must
+  not be subject to. Solved by the same fetch-capture-before-registration fix above.
+- `window.isSecureContext` is entirely unimplemented (confirmed in HappyDOM's own source,
+  not just a wrong default) and `getUserMedia`/`AudioContext` do not exist at all — both
+  expected, both bridged with small, disclosed polyfills rather than silently worked around.

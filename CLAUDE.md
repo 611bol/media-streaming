@@ -79,7 +79,7 @@ Four things about it cost real time if they are got wrong:
 - **`-aac` paths go in `mediamtx.yml` only, never in `channels.json`.** They are second
   encodings of a Channel, not Channels.
 
-It recovers from a fault on its own, and `./test/run.sh` injects three faults to prove it:
+It recovers from a fault on its own, and `test/stack.test.ts` injects three faults to prove it:
 the transcode is killed while a Listener is attached; the Interpreter drops outright and
 reconnects; and the Interpreter's connection blips briefly, which breaks the transcode's
 input without the Channel ever stopping. All three end with Listeners hearing audio again in
@@ -121,6 +121,13 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
   itself. It fails as the same silent handshake timeout as a wrong `webrtcAdditionalHosts`,
   from a completely different cause.
+- **`bun test --shard`/`--parallel` is unsafe for this suite, today.** `test/stack.test.ts`,
+  `test/page.test.ts`, and `test/page-ui.test.ts` share one Docker Compose project
+  (`mediastreaming-test`), the same container names, and ports `18080`/`18443`. `bun:test`
+  runs every file serially in one process by default, which is what keeps those three from
+  colliding — sharding or parallelizing files could put two of them on the same ports at
+  once. Do not reach for either flag on this suite without first making the Compose
+  lifecycle shard-safe (a distinct project/ports per shard, at minimum).
 
 ## Working on this
 
@@ -134,49 +141,64 @@ docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ff
 Or run the whole suite, which does that and then exercises the stack end to end:
 
 ```sh
-./test/run.sh
+bun test
 ```
 
-The tests publish on `18080` and `18443`, and suffix their container names, so they run
-beside a stack left up for a service. They run one after another, so they never contend
-for those ports.
+(`package.json`'s `"test"` script — `bun run test` works too.)
 
-Four scripts, at four seams, in the order `run.sh` runs them:
+`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443`, and suffix
+their container names, so they run beside a stack left up for a service. `bun:test` runs
+every file serially in one process by default, so they never contend for those ports —
+see the `--shard`/`--parallel` gotcha above before reaching for either flag on this suite.
 
-| Script | Seam | Asserts |
+Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
+
+| File | Seam | Asserts |
 |---|---|---|
-| `typecheck-test.sh` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
-| `config-test.sh` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
-| `stack-test.sh` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
-| `page-test.ts` | a real browser on both origins | what a page shows a person, and what a button does |
+| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
+| `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
+| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
+| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
+| `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: Channel List rendering, the retry schedule, the two failure states, address-bar/history behavior |
 
-`typecheck-test.sh` runs first because it is the cheapest: no Docker Compose, no browser,
-just `bun install` and `tsc --noEmit` inside an `oven/bun` container, so a maintainer's typo
-is reported in seconds rather than partway through a Docker Compose run.
+See ADR 0007 for why the browser-driving seam is two files instead of one, and
+`docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md`'s "Consequences" for real
+gaps found while building each (a headless-mode flag that silently breaks `Bun.WebView`'s
+remote attach, and where Bun's native `fetch`/`AbortController` and HappyDOM's do not
+interoperate).
 
-`page-test.ts` is TypeScript, run directly by `bun` — the one seam besides the type-check
-one that needs Bun on the host running `./test/run.sh`, not only inside a container. Its own
-header explains why, and what it still avoids: it needs `certs/` and a browser image, which
-it fetches once. **The image must carry a Chromium built with proprietary codecs**, because
-every Listener plays AAC (ADR 0006) and a Chromium without them answers
-`canPlayType('audio/mp4; codecs="mp4a.40.2"')` with an empty string. The Listen Page then
-fails its tests for a reason that has nothing to do with the page. Alpine's Chromium package
-has them; the Playwright image, which this suite used first, does not. It drives Chromium
-over the DevTools Protocol from `test/browser/cdp.ts`, with no test framework and no host or
-network dependency of its own — `test/assert.ts` holds this seam's own assertion
-vocabulary, ported from `test/lib.sh` (which every other seam still uses as-is).
-`test/browser/probes.ts` runs one or more named scenarios in one Chromium process —
-`page-test.ts`'s `runProbe` groups scenarios wherever grouping is safe, to boot far fewer
-Chromium instances than the suite has scenarios — reporting what each saw as `key=value`
-lines the caller asserts on.
+`typecheck.test.ts` runs first because it is the cheapest: no Docker Compose, no browser,
+just `bun install --frozen-lockfile` and `bun run typecheck` with the host's own Bun (every
+seam needs Bun on the host now, so this no longer shells into a separate `oven/bun`
+container), so a maintainer's typo is reported in seconds rather than partway through a
+Docker Compose run.
+
+`page.test.ts` drives the same pinned, codec-verified `zenika/alpine-chrome` browser image
+as before — still needs `certs/` and that image, fetched once. **The image must carry a
+Chromium built with proprietary codecs**, because every Listener plays AAC (ADR 0006) and a
+Chromium without them answers `canPlayType('audio/mp4; codecs="mp4a.40.2"')` with an empty
+string. The Listen Page then fails its tests for a reason that has nothing to do with the
+page. Alpine's Chromium package has them; the Playwright image, which this suite used
+first, does not. It drives that browser over `Bun.WebView`, attached to the container's own
+DevTools endpoint (ADR 0007) — the hand-rolled DevTools Protocol client
+(`test/browser/cdp.ts`) and the `test/browser/probes.ts` key=value-line scenario runner this
+replaced are both gone, along with `test/assert.ts` and `test/lib.sh`'s hand-rolled
+pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`.
+`test/page-ui.test.ts` needs none of that browser machinery at all — it imports
+`web/broadcast/broadcast.ts` and `web/listen/listen.ts` directly under a registered
+HappyDOM, in its own separate `bun test` process (so its global `document`/`window`/`fetch`
+can never leak into another file's process), and drives them with real DOM queries and
+events against the same running stack.
 
 ### The web build
 
 `web/broadcast/`, `web/listen/`, and `web/shared/` are built by Vite, run through Bun. This
 is the first Node-ecosystem tooling in the repository — everything above this needs only
-Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it runs. Both
-`docker-compose.yml`'s `web-build` service and `test/typecheck-test.sh` run it inside an
-`oven/bun` container instead, so a host still needs nothing but Docker to build or test.
+Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it runs.
+`docker-compose.yml`'s `web-build` service runs it inside an `oven/bun` container, so
+building the stack still needs nothing but Docker. The test suite no longer has that
+property — every seam now runs under the host's own Bun (see "Working on this" above) — but
+`test/typecheck.test.ts` still checks the exact same `tsconfig.json` this section does.
 
 - **`docker compose up` builds automatically.** The `web-build` service runs `bun install`
   then `bun run build` into a named volume, once, and exits; `caddy` waits for it
@@ -186,7 +208,7 @@ Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it 
   rebuild.** Unlike the old direct bind mount, these are compiled into `dist/` once by
   `web-build` and Caddy serves only that. Restart the stack
   (`docker compose up -d --build` does not rebuild `web-build`'s output by itself — use
-  `docker compose up -d --force-recreate web-build caddy`, or `./test/run.sh`, which always
+  `docker compose up -d --force-recreate web-build caddy`, or `bun test`, which always
   rebuilds) to pick a change up. This is `Caddyfile`'s "requires a restart" gotcha, below,
   again, for a different file.
 - **Type-check without Docker Compose**, against the same `tsconfig.json` the test seam
@@ -209,7 +231,9 @@ Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it 
   origins by the Caddyfile's existing `/shared/*` route — exactly as it was before Vite.
 - **`bun.lock` is committed.** A fresh checkout installs the exact versions this was built
   and tested against; `bun install --frozen-lockfile` (what both the build service and
-  `typecheck-test.sh` run) fails rather than silently drifting from it.
+  `test/typecheck.test.ts` run) fails rather than silently drifting from it. `.bun-version`
+  pins the Bun toolchain itself, alongside it — see the note on `Bun.WebView` in ADR 0007
+  for why.
 
 Push a test tone, when you need a Live Channel but have no interpreter. Its WHIP muxer
 rejects mono, so keep `-ac 2`:
@@ -234,15 +258,16 @@ lag, raise it if phones stutter on a congested access point. Budget ~53 kbps per
 
 Infrastructure is built and exercised end to end: WHIP ingest accepted audio-only, LL-HLS
 served master → variant → init segment over plain HTTP, MediaMTX confirmed unreachable
-from the LAN. All six Channels also serve an AAC encoding, which `./test/run.sh` exercises
+from the LAN. All six Channels also serve an AAC encoding, which `bun test` exercises
 from publish to initialisation segment.
 
 **The Broadcast Page is built.** `web/broadcast/` holds it, and `web/shared/` holds the
 words it shows and the code that picks a language. An Interpreter picks an input, watches
 a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
-and the interface language on that machine. `test/page-test.ts` drives a real browser
-against the running stack and proves the whole cycle, including that a browser publisher
-starts the AAC transcode.
+and the interface language on that machine. `test/page.test.ts` drives a real browser
+against the running stack and proves the parts that need one — the level meter, and that a
+browser publisher starts the AAC transcode; `test/page-ui.test.ts` proves the rest,
+including the occupied-Channel button and message below.
 
 Two things about it are worth knowing before changing it:
 
@@ -261,8 +286,10 @@ Two things about it are worth knowing before changing it:
 **The Listen Page is built.** `web/listen/` holds it, and it shares `web/shared/` with the
 Broadcast Page, so a message both pages show is worded once and a translator works once. A
 Listener opens one plain-HTTP address, taps their language, and hears the translation;
-`test/page-test.ts` drives a real browser and proves audio actually plays, that both
-failure states are distinguishable, and that the retry schedule is what this file says.
+`test/page.test.ts` drives a real browser and proves audio actually plays; `test/page-ui.test.ts`
+proves that both failure states are distinguishable and that the retry schedule is what
+this file says — see ADR 0007 for why audio playback and everything else split across two
+files.
 
 Five things about it are worth knowing before changing it:
 
@@ -284,8 +311,8 @@ Five things about it are worth knowing before changing it:
   started" and "has dropped" are the same 404 and cannot be told apart; ADR 0004.
 - **The retry schedule is 2s → 4s → 8s → 15s, held at 15s, for as long as the page is
   open.** A manual retry resets it to 2s, because a tap means somebody is watching and
-  expects the next attempt to be prompt. `test/page-test.ts` asserts those numbers, so the
-  spec and the code cannot drift apart.
+  expects the next attempt to be prompt. `test/page-ui.test.ts` asserts those numbers, so
+  the spec and the code cannot drift apart.
 
 Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
 language. The tag comes from `channels.json`, which keeps the Channel List the only list.
