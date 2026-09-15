@@ -368,6 +368,7 @@ async function main(): Promise<number> {
 	// probes.ts, for the rule).
 	const batch1 = await runProbe(
 		{ name: "a Listener opens the Listen Page", args: [] },
+		{ name: "a Listener opens the Listen Page with an unrecognised Channel named in the address", args: [] },
 		{ name: "an Interpreter opens the Broadcast Page", args: [] },
 		{ name: "an Interpreter looks at the controls", args: [] },
 		{ name: "an Interpreter goes Live and then stops", args: [FREE_CHANNEL] },
@@ -395,6 +396,15 @@ async function main(): Promise<number> {
 	for (const word of ["aac", "opus", "codec", "stream", "encoding"]) {
 		assertNotContains(`the word '${word}' appears nowhere a Listener can see`, probeValue(listenerSaw, "text"), word);
 	}
+
+	// A stale or mistyped link in the address must not become a dead page.
+	console.log("\n== a Listener follows a link naming an unrecognised Channel");
+	const unrecognised = scenarioOutput(batch1, "a Listener opens the Listen Page with an unrecognised Channel named in the address");
+	printDiagnostics(unrecognised);
+
+	assertEq("an unrecognised Channel in the address still shows the full Channel List", probeValue(unrecognised, "channelListShown"), "true");
+	assertEq("an unrecognised Channel in the address is not treated as a fault", probeValue(unrecognised, "phase"), "idle");
+	assertContains("the page reads as its ordinary idle state, not an error", probeValue(unrecognised, "statusText"), "Choose your language");
 
 	// Opening the page during prayer must not broadcast into the room.
 	assertEq("the page makes no sound until a Channel is chosen", probeValue(listenerSaw, "silentBeforeAnyChoice"), "true");
@@ -566,8 +576,14 @@ async function main(): Promise<number> {
 	// page for a Listener who reads nothing else.
 	assertEq("choosing a Channel puts the page into that Channel's language", probeValue(heard, "pageLanguage"), "en");
 
+	// The address always names the current Channel, written with
+	// replaceState, so switching Channel a few times must not grow history.
+	assertEq("choosing a Channel names it in the address", probeValue(heard, "urlAfterChoosing"), `?channel=${HEARD_CHANNEL}`);
+
 	assertEq("changing Channel switches the audio", probeValue(heard, "audioIsPlayingAfterChange"), "true");
 	assertEq("changing Channel needs no reload", probeValue(heard, "sameVisitAfterChange"), "true");
+	assertEq("changing Channel updates the address to name the new one", probeValue(heard, "urlAfterChangingChannel"), `?channel=${HEARD_OTHER_CHANNEL}`);
+	assertEq("changing Channel a few times does not grow the browser's history", probeValue(heard, "historyLengthUnchangedAfterChange"), "true");
 
 	// A browser that hedges "maybe" rather than answering "probably" or ""
 	// must still hear it, by falling to the player library instead of a raw
@@ -593,6 +609,25 @@ async function main(): Promise<number> {
 	// An explicit choice is respected from then on, rather than being
 	// overwritten the next time the Listener changes Channel.
 	assertEq("an explicit language choice survives a Channel change", probeValue(heard, "languageAfterChangingChannel"), "ja");
+
+	// A Channel already named in the address — a link, or a QR code built from
+	// one — while it is still Live from the block above. Its own Chromium
+	// process: this is the one other probe needing the real, strict autoplay
+	// policy, which cannot share a launch with the lenient probes above.
+	console.log("\n== a Listener opens the Listen Page with a Channel named in the address");
+	const landedByUrlOutput = await runProbe({ name: "a Listener opens the Listen Page with a Channel named in the address", args: [HEARD_OTHER_CHANNEL] });
+	const landedByUrl = scenarioOutput(landedByUrlOutput, "a Listener opens the Listen Page with a Channel named in the address");
+	printDiagnostics(landedByUrl);
+
+	assertEq("landing with a Channel named in the address skips the full Channel List", probeValue(landedByUrl, "channelListHidden"), "true");
+	assertEq("landing on a Channel named in the address keeps naming it there too", probeValue(landedByUrl, "urlAfterLanding"), `?channel=${HEARD_OTHER_CHANNEL}`);
+	assertEq("the reduced landing view is worded in that Channel's language", probeValue(landedByUrl, "pageLanguage"), "tl");
+	assertContains("the reduced landing view shows the tap-to-listen prompt in that language", probeValue(landedByUrl, "statusText"), "Pindutin para makinig");
+	assertEq("one tap starts the audio, exactly as a manual choice would", probeValue(landedByUrl, "audioIsPlaying"), "true");
+
+	assertEq("the 'choose a different language' link reveals the full Channel List", probeValue(landedByUrl, "channelListRevealed"), "true");
+	assertEq("revealing the list does not change the current Channel", probeValue(landedByUrl, "stillOnSameChannelAfterRevealing"), "true");
+	assertEq("revealing the list does not stop playback", probeValue(landedByUrl, "stillPlayingAfterRevealing"), "true");
 
 	removeContainers(`${TONE}-heard`, `${TONE}-other`);
 

@@ -188,6 +188,19 @@ const probes: Record<string, Probe> = {
 		report("asked", page.requests().join(" "));
 	},
 
+	// A stale or mistyped link must not become a dead page. Falling back to the
+	// ordinary idle list, with no error, is what makes an outdated QR code
+	// harmless rather than a fault somebody has to explain.
+	"a Listener opens the Listen Page with an unrecognised Channel named in the address": async (browser) => {
+		const page = await browser.newPage();
+		await page.open(`${LISTEN}/?channel=does-not-exist`);
+		await page.waitFor("document.querySelectorAll('#channels button').length > 0", 30000, "the Channel List to be rendered");
+
+		report("channelListShown", await page.evaluate("!document.querySelector('#channelListSection').hidden"));
+		report("phase", await page.evaluate("document.querySelector('#status').dataset.state"));
+		report("statusText", await page.evaluate(LISTEN_MESSAGE));
+	},
+
 	// The whole point of the page: a Listener taps their language and hears the
 	// translation. Both Channels named are Live before this probe starts.
 	"a Listener picks a Channel and hears it": async (browser, [channel, other]) => {
@@ -201,12 +214,20 @@ const probes: Record<string, Probe> = {
 		// this page for a Listener who reads nothing else.
 		report("pageLanguage", await page.evaluate("document.documentElement.lang"));
 
+		// The address always names the current Channel, so it can be re-shared or
+		// bookmarked — written with replaceState, so switching Channel a few
+		// times must not grow the browser's history.
+		report("urlAfterChoosing", await page.evaluate("location.search"));
+		const historyBeforeChange = await page.evaluate("history.length");
+
 		// A marker that a reload would destroy. Changing Channel must switch the
 		// audio without one.
 		await page.evaluate("window.__sameVisit = true");
 		await tapChannel(page, other);
 		report("audioIsPlayingAfterChange", await audioIsPlaying(page, PLAYLIST_APPEARS));
 		report("sameVisitAfterChange", await page.evaluate("window.__sameVisit === true"));
+		report("urlAfterChangingChannel", await page.evaluate("location.search"));
+		report("historyLengthUnchangedAfterChange", (await page.evaluate("history.length")) === historyBeforeChange);
 
 		// An explicit language choice is respected from then on, rather than
 		// being overwritten the next time the Listener changes Channel.
@@ -564,6 +585,47 @@ const probes: Record<string, Probe> = {
 		report("startedAfterTap", started);
 	},
 
+	// A Channel already named in the address (a link, or a QR code built from
+	// one) is treated as if it had been tapped, except the full Channel List is
+	// skipped: a Listener who followed a link meets one prompt in their own
+	// language, not five other scripts first. This is the same real, strict
+	// autoplay policy as the probe above, and for the same reason: only under
+	// it does a play() call with no gesture behind it end up "blocked" the way
+	// a real phone's browser does.
+	"a Listener opens the Listen Page with a Channel named in the address": async (browser, [channel]) => {
+		const page = await browser.newPage();
+		await page.open(`${LISTEN}/?channel=${channel}`);
+
+		await page.waitFor(
+			"document.querySelector('#channelListSection').hidden === true",
+			30000,
+			"the full Channel List to be skipped",
+		);
+		report("channelListHidden", "true");
+		// The address reflects the Channel on this path too, not only a tap from
+		// the full list — chooseChannel() is the one shared code path for both.
+		report("urlAfterLanding", await page.evaluate("location.search"));
+		report("pageLanguage", await page.evaluate("document.documentElement.lang"));
+
+		await page.waitFor(
+			"document.querySelector('#status').dataset.state === 'blocked'",
+			PLAYLIST_APPEARS,
+			"the page to reach the 'tap to listen' prompt",
+		);
+		report("statusText", await page.evaluate(LISTEN_MESSAGE));
+
+		// One real tap, exactly as a Listener arriving by link would give it.
+		await page.tap("#tapToListen");
+		report("audioIsPlaying", await audioIsPlaying(page, 10000));
+
+		// The escape hatch: revealing the list must not touch the Channel or its
+		// playback, so a Listener who followed the wrong link is never stuck.
+		await page.click("#chooseDifferent");
+		report("channelListRevealed", await page.evaluate("!document.querySelector('#channelListSection').hidden"));
+		report("stillOnSameChannelAfterRevealing", await page.evaluate(`document.querySelector('#channels button[data-channel="${channel}"]').getAttribute('aria-pressed')`));
+		report("stillPlayingAfterRevealing", await audioIsPlaying(page, 5000));
+	},
+
 	// A half-translated language reaching a service is a failure an Interpreter
 	// meets alone, in the one moment they are already blocked. Read the
 	// translation table itself and name what is missing.
@@ -592,10 +654,13 @@ const probes: Record<string, Probe> = {
 	},
 };
 
-// The one probe above that needs the browser's real autoplay policy rather
+// The two probes above that need the browser's real autoplay policy rather
 // than the lenient default every other probe relies on. Attached to the
 // function itself so main() need not know the probe's name.
 probes["a Listener's browser refuses to autoplay when the Interpreter arrives"].launchOptions = {
+	autoplayPolicy: "user-gesture-required",
+};
+probes["a Listener opens the Listen Page with a Channel named in the address"].launchOptions = {
 	autoplayPolicy: "user-gesture-required",
 };
 

@@ -46,7 +46,9 @@ const WHILE_PLAYING = 2;
 
 const el = {
 	language: required<HTMLSelectElement>("#language"),
+	channelListSection: required<HTMLDivElement>("#channelListSection"),
 	channels: required<HTMLUListElement>("#channels"),
+	chooseDifferent: required<HTMLButtonElement>("#chooseDifferent"),
 	status: required<HTMLElement>("#status"),
 	countdown: required<HTMLElement>("#countdown"),
 	retry: required<HTMLButtonElement>("#retry"),
@@ -69,6 +71,11 @@ const state = {
 	languageChosen: false,
 	channels: [] as Channel[],
 	channel: null as string | null,
+	// False only while landing on a Channel already named in the address, so
+	// that a Listener who followed a link meets one prompt in their own
+	// language rather than the full list first. The "choose a different
+	// language" link sets this back to true and never anything else does.
+	showChannelList: true,
 	// "idle", "connecting", "playing", "blocked", "notBroadcasting" or "offline".
 	phase: "idle" as Phase,
 	// Which entry of BACKOFF the next wait uses.
@@ -136,6 +143,9 @@ function render(): void {
 	for (const button of el.channels.querySelectorAll("button")) {
 		button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
 	}
+
+	el.channelListSection.hidden = !state.showChannelList;
+	el.chooseDifferent.hidden = state.showChannelList;
 
 	el.status.textContent = namesTheChannel(state.phase)
 		? fill(t(MESSAGE[state.phase]), { channel: channelLabel(chosenChannel()) })
@@ -240,6 +250,16 @@ async function fillChannels(): Promise<void> {
 	}
 }
 
+// The address always names the current Channel, so it can be re-shared,
+// bookmarked, or printed as a QR code by anyone. `replaceState`, not
+// `pushState`: switching Channel a few times must not turn the back button
+// into a way to step through them.
+function reflectChannelInAddress(id: string): void {
+	const url = new URL(location.href);
+	url.searchParams.set("channel", id);
+	history.replaceState(null, "", url);
+}
+
 // One tap. It starts the audio, and it puts the page into that Channel's
 // language, because choosing a Channel is choosing a language — that is the
 // whole point of this page for someone who reads nothing else.
@@ -249,6 +269,7 @@ function chooseChannel(id: string): void {
 
 	const changed = state.channel !== id;
 	state.channel = id;
+	reflectChannelInAddress(id);
 
 	if (!state.languageChosen && channel.language) useLanguage(channel.language);
 
@@ -485,6 +506,13 @@ el.retry.addEventListener("click", () => {
 	ask();
 });
 
+// The escape hatch from the reduced landing view. Revealing the list does not
+// itself change the current Channel or its playback.
+el.chooseDifferent.addEventListener("click", () => {
+	state.showChannelList = true;
+	render();
+});
+
 // The one tap a blocked Listener needs. Unlike every play() call above, this
 // one runs synchronously inside a real tap, so the browser honours it — the
 // media is already loaded, so sound starts at once, with no reconnect wait.
@@ -513,10 +541,20 @@ async function start(): Promise<void> {
 		return;
 	}
 
-	// The page makes no sound until a Channel is chosen. Somebody opening it
-	// during prayer must not broadcast into the room, so nothing is attached and
-	// the player has no source at all.
-	setPhase("idle");
+	// A Channel already named in the address is treated exactly as if it had
+	// been tapped, except the full Channel List is not shown first. An unknown
+	// or outdated id is not an error: it falls back to today's plain idle list.
+	const requested = new URLSearchParams(location.search).get("channel");
+	const named = requested ? state.channels.find((one) => one.id === requested) : undefined;
+	if (named) {
+		state.showChannelList = false;
+		chooseChannel(named.id);
+	} else {
+		// The page makes no sound until a Channel is chosen. Somebody opening it
+		// during prayer must not broadcast into the room, so nothing is attached
+		// and the player has no source at all.
+		setPhase("idle");
+	}
 	setInterval(tick, 1000);
 }
 
