@@ -545,6 +545,7 @@ async function main(): Promise<number> {
 	const batch2 = await runProbe(
 		{ name: "a Listener picks a Channel and hears it", args: [HEARD_CHANNEL, HEARD_OTHER_CHANNEL] },
 		{ name: "a Listener's browser hedges on native HLS support", args: [HEARD_CHANNEL] },
+		{ name: "a Listener's browser hedges and has no MediaSource, like iOS Safari", args: [HEARD_CHANNEL] },
 	);
 
 	const heard = scenarioOutput(batch2, "a Listener picks a Channel and hears it");
@@ -576,6 +577,18 @@ async function main(): Promise<number> {
 
 	assertEq("a browser that only hedges support still gets real audio", probeValue(hedged, "audioIsPlaying"), "true");
 	assertEq("a hedging browser is served through the player library, not raw HLS", probeValue(hedged, "wentThroughLibrary"), "true");
+
+	// iOS Safari hedges AND has no MediaSource for the player library to run
+	// on at all (issue #25) — the fallback has to be native src, the one path
+	// left that can possibly work. This test browser cannot itself decode raw
+	// HLS the way Safari can, so this only proves the fallback was taken and
+	// genuinely attempted, not that it played; see issue #25 for the
+	// real-device confirmation that it actually plays on iOS Safari.
+	const noMediaSource = scenarioOutput(batch2, "a Listener's browser hedges and has no MediaSource, like iOS Safari");
+	printDiagnostics(noMediaSource);
+
+	assertEq("with no MediaSource, the fallback is native src, not a player library that cannot run", probeValue(noMediaSource, "srcIsPlaylist"), "true");
+	assertEq("the native fallback is genuinely attempted, not silently left empty", probeValue(noMediaSource, "genuineLoadAttempted"), "true");
 
 	// An explicit choice is respected from then on, rather than being
 	// overwritten the next time the Listener changes Channel.

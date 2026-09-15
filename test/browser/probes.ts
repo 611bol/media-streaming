@@ -260,6 +260,51 @@ const probes: Record<string, Probe> = {
 		report("wentThroughLibrary", await page.evaluate("typeof window.Hls === 'function'"));
 	},
 
+	// hls.js needs MediaSource, which iOS Safari has never shipped — confirmed
+	// on a real iOS 16 device: no MediaSource, no ManagedMediaSource,
+	// Hls.isSupported() false. Combined with the "maybe" hedge above, this is
+	// the exact failure a real Listener hit: attach() took the hls.js branch,
+	// hls.js could not run, and nothing was left to fall back to (see issue
+	// #25). This probe removes both globals the way iOS Safari's own
+	// environment already does, so the regression is caught without needing
+	// an iPhone.
+	//
+	// This test browser cannot actually decode a raw .m3u8 through native
+	// <audio src> the way Safari genuinely can — Chromium has no HLS demuxer
+	// at all, hedge or no hedge. So this probe does not assert audible
+	// playback (only real Safari hardware can prove that; see issue #25's
+	// own real-device confirmation). What it proves instead is the bug's
+	// exact broken invariant is gone: previously `src` stayed unset forever
+	// while the element falsely reported "playing". Here, the fallback sets
+	// `src` to the playlist and the element genuinely attempts to load it,
+	// which this probe can observe from outside the page either way.
+	"a Listener's browser hedges and has no MediaSource, like iOS Safari": async (browser, [channel]) => {
+		const page = await openListenPage(browser);
+		await page.evaluate(`(() => {
+		  const real = HTMLMediaElement.prototype.canPlayType;
+		  HTMLMediaElement.prototype.canPlayType = function (type) {
+		    return type === "application/vnd.apple.mpegurl" ? "maybe" : real.call(this, type);
+		  };
+		  delete window.MediaSource;
+		  delete window.ManagedMediaSource;
+		})()`);
+
+		await tapChannel(page, channel);
+
+		// The fallback is native src, not a player library that cannot run
+		// here — and a genuine attempt was made, not the old bug's silent
+		// nothing: networkState leaves NETWORK_EMPTY (0) once the element has
+		// something to load, whether or not this browser can actually decode
+		// it.
+		await page.waitFor(
+			"document.querySelector('#player').networkState !== 0",
+			PLAYLIST_APPEARS,
+			"the element to attempt loading the native fallback source",
+		);
+		report("srcIsPlaylist", await page.evaluate("document.querySelector('#player').src.includes('.m3u8')"));
+		report("genuineLoadAttempted", await page.evaluate("document.querySelector('#player').networkState !== 0"));
+	},
+
 	// A Listener taps a Channel nobody is broadcasting on. This is the ordinary
 	// case of arriving before the Interpreter, and the page must say so and keep
 	// trying rather than look broken.

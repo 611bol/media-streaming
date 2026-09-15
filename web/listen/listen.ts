@@ -330,11 +330,24 @@ async function attach(channel: string): Promise<void> {
 		el.player.src = playlist;
 	} else {
 		const HlsCtor = await playerLibrary();
-		state.hls = new HlsCtor({ lowLatencyMode: true });
-		state.hls.loadSource(playlist);
-		// The same media element either way, so background playback and the lock
-		// screen controls work the same on both paths.
-		state.hls.attachMedia(el.player);
+		// hls.js needs MediaSource, which iOS Safari has never shipped —
+		// confirmed on a real iOS 16 device: no MediaSource, no
+		// ManagedMediaSource, Hls.isSupported() false. Its own
+		// canPlayType() hedge of "maybe" is Safari being unsure about the
+		// MIME type, not a real "this device cannot play it" — the device
+		// genuinely can, just not through hls.js. With no player library
+		// able to run, native src is the only path left, so it is
+		// attempted rather than leaving the element with nothing to play
+		// and no way to ever notice.
+		if (HlsCtor.isSupported()) {
+			state.hls = new HlsCtor({ lowLatencyMode: true });
+			state.hls.loadSource(playlist);
+			// The same media element either way, so background playback and the
+			// lock screen controls work the same on both paths.
+			state.hls.attachMedia(el.player);
+		} else {
+			el.player.src = playlist;
+		}
 	}
 
 	el.player.hidden = false;
@@ -408,7 +421,15 @@ async function ask(): Promise<void> {
 	if (live === true) {
 		state.attempt = 0;
 		if (!attached()) {
-			await attach(state.channel);
+			try {
+				await attach(state.channel);
+			} catch {
+				// attach() failed outright. Leave nothing half-attached behind
+				// — detach() clears state.hls and paused goes back to true —
+				// so the next poll sees attached() as false and tries again,
+				// rather than a broken attempt permanently faking "playing".
+				detach();
+			}
 		} else if (el.player.paused) {
 			// Attached, Live, and still not sounding: an earlier play() was
 			// refused. This asks again on every re-ask while playing or blocked
