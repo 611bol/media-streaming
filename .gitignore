@@ -15,3 +15,5 @@ dist/
 
 # Claude Workspaces
 .claude/worktrees/*
+# Per-machine Docker Compose settings (LAN_IP)
+.env

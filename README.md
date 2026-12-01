@@ -8,22 +8,27 @@ Six Channels exist: Mandarin, Cantonese, English, Tagalog, Indonesian, and Japan
 
 ## Status
 
-The infrastructure works end to end, and **the Broadcast Page is built**. An Interpreter
-opens it, picks an audio input, picks a Channel, and goes Live. The page is translated
-into all six languages. **The Listen Page does not exist yet**;
-`web/listen/index.html` is still a one-line placeholder.
+The infrastructure works end to end. **Both pages are built.**
 
-⚠️ **iPhone Listeners still hear nothing, but the whole server side of the remedy exists.**
-A Channel is Opus, and Apple's HLS cannot decode Opus. The server now encodes every
-Channel a second time as Advanced Audio Coding (AAC), which an iPhone can decode. No page
-plays the AAC encoding yet, so no Listener reaches it. See
-`docs/issues/ios-opus-playback.md`, and `docs/adr/0006` for why every Listener will play
-AAC rather than only iPhones.
+- The Broadcast Page: an Interpreter opens it, picks an audio input, picks a Channel, and
+  goes Live.
+- The Listen Page: a Listener opens one plain-HTTP address, taps a language, and hears the
+  translation.
+
+Both pages are translated into all six languages.
+
+⚠️ **The AAC remedy for iPhone is not yet confirmed on a real iPhone.** A Channel is Opus,
+and Apple's HLS cannot decode Opus. The server encodes every Channel a second time as
+Advanced Audio Coding (AAC). The Listen Page plays the AAC encoding on every device. The
+browser tests prove that an AAC-capable browser plays it. Test on an iPhone in the building
+before the first service. See `docs/issues/ios-opus-playback.md`, and `docs/adr/0006` for
+why every Listener plays AAC.
 
 ## Architecture
 
-Two containers on one private Docker network. **Caddy is the only thing the LAN can
-reach.** MediaMTX publishes no Hypertext Transfer Protocol (HTTP) port to the host.
+Two long-running containers on one private Docker network. **Caddy is the only thing the
+LAN can reach.** MediaMTX publishes no Hypertext Transfer Protocol (HTTP) port to the host.
+A third container, `web-build`, builds the pages once and then exits.
 
 ```
 Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
@@ -56,12 +61,14 @@ You need two things on the server:
 
 The containers carry everything else:
 
+- `oven/bun:1` — the `web-build` service. It builds both pages with Vite, then exits.
 - `caddy:2-alpine` — serves both pages, terminates Transport Layer Security (TLS), proxies
   to MediaMTX.
 - `bluenviron/mediamtx:1-ffmpeg` — the media server. The `-ffmpeg` variant is required,
   because the AAC transcode runs inside this container.
 
-The project has no build step, no package manager, and no JavaScript dependencies today.
+The server does not need Bun or Node.js. Docker runs the build. A machine that runs
+`./test/run.sh` also needs Bun, for `test/page-test.ts`.
 
 ## Set up a development environment
 
@@ -84,11 +91,22 @@ The project has no build step, no package manager, and no JavaScript dependencie
    LAN_IP=192.168.1.50 docker compose up -d
    ```
 
+   The first start pulls the images and builds the pages. This takes a few minutes.
 4. Open the Listen Page at `http://localhost:8080/` and the Broadcast Page at
    `https://localhost:8443/`.
 
-`./web` is a bind mount, so page edits appear at once. `Caddyfile` and `mediamtx.yml` are
-read at startup, so a change to either needs `docker compose restart`.
+`web/` is not a bind mount. The `web-build` service compiles it into the `web_dist` volume,
+and Caddy serves only that. To see a page edit, rebuild:
+
+```sh
+docker compose up -d --force-recreate web-build caddy
+```
+
+`Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run
+`docker compose restart caddy`. After a change to `mediamtx.yml`, run
+`docker compose restart mediamtx`.
+
+To type-check without Docker Compose, run `bun install` and then `bun run typecheck`.
 
 ## Verify the stack
 
@@ -135,16 +153,156 @@ docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ff
 
 ## Deploy
 
-The production server is a Mac on the church LAN with a static IP address.
+The production server is a Mac on the church LAN with a static IP address. It runs Docker
+Desktop. The stack needs the internet once, to pull images and install build packages.
+After that, it runs with no internet.
 
-1. Give the server a static LAN IP address, and set it in `mediamtx.yml` under
-   `webrtcAdditionalHosts`. `LAN_IP` overrides that value per machine.
-2. Create a `mkcert` certificate for that IP address, as above. Install the `mkcert` root
-   on each of the three Interpreter Macs.
-3. Run `docker compose up -d`. `restart: unless-stopped` brings the stack back after a
-   reboot.
-4. Restrict the network so the congregation subnet reaches `8080` only. `8443` and
-   `8189/udp` belong to the Interpreter machines.
+### Deploy for the first time
+
+1. Install Docker Desktop, and `mkcert` (`brew install mkcert`). Check the Compose version.
+   It must be v2.24.4 or newer:
+
+   ```sh
+   docker compose version
+   ```
+
+2. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
+   on the Mac. Find the address:
+
+   ```sh
+   ipconfig getifaddr en0
+   ```
+
+3. Clone the repository on the server:
+
+   ```sh
+   git clone https://github.com/611bol/media-streaming.git
+   cd media-streaming
+   ```
+
+4. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
+   you do not type `LAN_IP` again. `.env` is git-ignored:
+
+   ```sh
+   echo "LAN_IP=192.168.1.50" > .env
+   ```
+
+   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
+   "Gotchas that cost real time".
+5. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
+   which browsers do not trust. Replace it:
+
+   ```sh
+   mkcert -install
+   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
+     192.168.1.50 localhost 127.0.0.1
+   ```
+
+6. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
+   file with `mkcert -CAROOT`. Copy `rootCA.pem` to each Mac. Then run this on each Mac:
+
+   ```sh
+   mkcert -install
+   ```
+
+   Run it with `CAROOT` set to the folder that holds the copied file. Without the root, the
+   browser blocks the Broadcast Page.
+7. Build and start the stack:
+
+   ```sh
+   docker compose up -d
+   ```
+
+   `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
+   restarts `caddy` and `mediamtx` after a reboot.
+8. Set Docker Desktop to start at login. Without this, the stack does not return after a
+   reboot until somebody logs in.
+9. Open the macOS firewall for Docker, if the firewall is on. Restrict the network so the
+   congregation subnet reaches `8080` only. `8443` and `8189/udp` belong to the Interpreter
+   Macs.
+
+### Check the deployment
+
+1. Check that `caddy` and `mediamtx` are `Up`. `web-build` shows `Exited (0)`. This is
+   correct:
+
+   ```sh
+   docker compose ps -a
+   ```
+
+2. Check that MediaMTX loaded the configuration and opened the listeners:
+
+   ```sh
+   docker compose logs mediamtx
+   ```
+
+3. Check that Caddy serves the Listen Page, from the server itself and then from a phone:
+
+   ```sh
+   curl -sI http://192.168.1.50:8080/
+   ```
+
+4. Check that MediaMTX is not reachable. Both commands must fail to connect:
+
+   ```sh
+   curl -m 3 http://192.168.1.50:8888/
+   curl -m 3 http://192.168.1.50:9997/
+   ```
+
+5. Push the test tone from "Verify the stack". Then open `http://192.168.1.50:8080/` on a
+   phone, tap the language, and listen. Test on an iPhone as well as an Android phone.
+6. On an Interpreter Mac, open `https://192.168.1.50:8443/`. The browser must show no
+   certificate warning. Go Live on a Channel, and check that a phone hears it.
+
+### Operate the deployment
+
+| Task | Command |
+|---|---|
+| Show container state | `docker compose ps -a` |
+| Follow the media server log | `docker compose logs -f mediamtx` |
+| Follow the web server log | `docker compose logs -f caddy` |
+| Stop the stack | `docker compose down` |
+| Start the stack again | `docker compose up -d` |
+| Restart after a `mediamtx.yml` change | `docker compose restart mediamtx` |
+| Restart after a `Caddyfile` change | `docker compose restart caddy` |
+
+`docker compose down` keeps the volumes. Do not add `-v`. It deletes `web_dist`, so the
+next start rebuilds the pages and needs the internet.
+
+If Listeners on iPhones hear silence, search the media server log for
+`runOnAvailable command exited`. A transcode that died writes that line and names its
+Channel.
+
+### Update the deployment
+
+1. Pull the new code:
+
+   ```sh
+   git pull
+   ```
+
+2. Rebuild the pages and recreate the web containers. A plain `docker compose up -d` does
+   not rebuild `web-build`'s output:
+
+   ```sh
+   docker compose up -d --force-recreate web-build caddy
+   ```
+
+3. If `mediamtx.yml` changed, restart the media server. This ends every Live Channel for a
+   few seconds, so do it between services:
+
+   ```sh
+   docker compose restart mediamtx
+   ```
+
+4. If a new image version is needed, pull it first:
+
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
+
+### Tune the stream
 
 Latency is a dial, not a constant. `hlsPartDuration` in `mediamtx.yml` sets the floor at
 about three times its value. Lower it for less lag. Raise it if phones stutter on a busy
