@@ -1,0 +1,763 @@
+// Acceptance tests for the running stack.
+//
+// The Listener-facing seam is the HLS endpoint through Caddy, exactly as a
+// Listener reaches it. Everything a Listener or an Interpreter can observe is
+// asserted there and nowhere else: an HTTP status, a codec in a playlist.
+// Nothing here asserts how MediaMTX is configured internally, so the
+// configuration stays free to change.
+//
+// The reachability checks are the exception, and they are deliberate. Two of
+// this ticket's acceptance criteria are about a port rather than about audio:
+// the internal RTSP listener must exist, and it must be reachable only from
+// the private compose network. Neither is observable at the HLS seam, because
+// the point of them is that they are not.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, tearDownStack } from "./helpers";
+
+const FFMPEG_IMAGE = mediamtxImage();
+const CHANNEL = "mandarin";
+// The AAC encoding of that same Channel. Not a Channel of its own: it carries
+// the same translation, it is absent from the Channel List, and a Listener
+// never chooses it by name.
+const AAC = `${CHANNEL}-aac`;
+// The other five Channels. `mandarin` above proves the full chain end to
+// end; these prove every other Channel gets the same working AAC encoding,
+// without repeating the full-chain checks six times over.
+const OTHER_CHANNELS = ["cantonese", "english", "tagalog", "indonesian", "japanese"];
+// A name that is not one of the six. It must never be publishable.
+const BOGUS_CHANNEL = "notalanguage";
+const TONE = "mediastreaming-test-tone";
+// The media server container, named by the test overlay. Two checks below
+// have to look inside it.
+const SERVER = "mediamtx-test";
+
+// The ingest side is configured as one regular-expression path, not six
+// literal ones (see mediamtx.yml), so `config/paths/get` has to be asked for
+// by that pattern — the config key — rather than by a Channel name like
+// "mandarin", which is not itself a key and 404s.
+const INGEST_PATTERN = "~^(mandarin|cantonese|english|tagalog|indonesian|japanese)$";
+
+// Longer than the AAC path's own publisher session takes to be reaped, and
+// shorter than a stale WebRTC publisher session on the ingest path (~40s). A
+// recovery inside this window cannot have been waiting for either.
+const RECOVERY_WINDOW = 30;
+
+// --- local helpers, specific to this file (see issue #26) -----------------
+
+// How many transcode processes the media server is running. The transcode is
+// a process with a lifetime, and two of this ticket's acceptance criteria are
+// about that lifetime rather than about audio, so they are not observable at
+// the Listener seam. This is the same exception the RTSP checks below make.
+async function transcodesRunning(): Promise<number> {
+  const { output } = await docker(["exec", SERVER, "ps"]);
+  return output.split("\n").filter((line) => line.includes("ffmpeg")).length;
+}
+
+// The conditions the waits below are waiting for, named so that a wait reads
+// as the thing it is waiting for rather than as a loop.
+async function servedPlaylist(url: string): Promise<boolean> {
+  const res = await fetchWithTimeout(url, 3000);
+  if (!res || !res.ok) return false;
+  const body = await res.text();
+  return body.includes("#EXTM3U");
+}
+
+async function answers404(url: string): Promise<boolean> {
+  const res = await fetchWithTimeout(url, 3000);
+  return (res?.status ?? 0) === 404;
+}
+
+async function noTranscodeRunning(): Promise<boolean> {
+  return (await transcodesRunning()) === 0;
+}
+
+function lastNonEmptyLine(body: string): string {
+  const lines = body
+    .split("\n")
+    .map((l) => l.replace(/\r$/, ""))
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  return lines.length > 0 ? lines[lines.length - 1] : "";
+}
+
+// The newest segment an encoding is publishing, as a Listener's player would
+// find it: master playlist, then variant playlist, then the last segment it
+// names. A fresh fetch each time, because MediaMTX hands out a session with
+// the playlist and a session outlives the muxer that issued it — reusing one
+// reads a stale playlist and reports a live encoding as a dead one.
+async function newestSegment(base: string): Promise<string | null> {
+  const masterRes = await fetchWithTimeout(`${base}/index.m3u8`, 5000);
+  if (!masterRes || !masterRes.ok) return null;
+  const variant = lastNonEmptyLine(await masterRes.text());
+  if (!variant) return null;
+
+  const variantRes = await fetchWithTimeout(`${base}/${variant}`, 5000);
+  if (!variantRes || !variantRes.ok) return null;
+  const segment = lastNonEmptyLine(await variantRes.text());
+  if (!segment) return null;
+
+  // The session is a query parameter, and it changes on every read.
+  return segment.split("?")[0];
+}
+
+// True once the encoding has published a segment it was not publishing
+// before. This is what "serving audio again" means: a playlist that still
+// answers proves nothing, because MediaMTX keeps answering with the last one
+// it wrote.
+async function servingNewAudio(base: string, previous: string | null): Promise<boolean> {
+  const now = await newestSegment(base);
+  if (now === null) return false;
+  return now !== previous;
+}
+
+// Whether anything on the host can reach the internal RTSP listener directly,
+// bypassing Caddy. Implemented as a raw TCP connect rather than shelling out
+// to `nc`, so it needs nothing beyond Bun on the host.
+async function hostCanReachRtsp(): Promise<boolean> {
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(false), 2000);
+    Bun.connect({
+      hostname: "127.0.0.1",
+      port: 8554,
+      socket: {
+        open(socket) {
+          clearTimeout(timer);
+          socket.end();
+          finish(true);
+        },
+        data() {},
+        error() {
+          clearTimeout(timer);
+          finish(false);
+        },
+        close() {
+          clearTimeout(timer);
+          finish(false);
+        },
+      },
+    }).catch(() => {
+      clearTimeout(timer);
+      finish(false);
+    });
+  });
+}
+
+async function publishTone(name: string, channel: string, seconds: number): Promise<void> {
+  await docker([
+    "run",
+    "--rm",
+    "-d",
+    "--name",
+    name,
+    "--network",
+    COMPOSE_NETWORK,
+    "--entrypoint",
+    "ffmpeg",
+    FFMPEG_IMAGE,
+    "-re",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000",
+    "-ac",
+    "2",
+    "-c:a",
+    "libopus",
+    "-b:a",
+    "32k",
+    "-t",
+    String(seconds),
+    "-f",
+    "whip",
+    `http://mediamtx:8889/${channel}/whip`,
+  ]);
+}
+
+async function bodyOf(url: string, timeoutMs: number): Promise<string> {
+  const res = await fetchWithTimeout(url, timeoutMs);
+  if (!res) return "";
+  return await res.text();
+}
+
+// `docker compose port` prints an error line to stderr when the port is not
+// published at all ("no port 8554/tcp for container ..."), and nothing on
+// stdout — the same distinction the original script drew with `2>/dev/null`.
+// Reading only stdout here keeps "published nowhere" reading as an empty
+// string rather than that error text.
+async function composePortStdout(service: string, port: number): Promise<string> {
+  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "port", service, String(port)], { stdout: "pipe", stderr: "pipe" });
+  const stdout = await new Response(proc.stdout).text();
+  await proc.exited;
+  return stdout.trim();
+}
+
+// --- stack lifecycle --------------------------------------------------------
+
+beforeAll(async () => {
+  console.log("== starting the stack");
+  await bringUpStack();
+}, 60000);
+
+afterAll(async () => {
+  const extras = [TONE, ...OTHER_CHANNELS.map((ch) => `${TONE}-${ch}`)];
+  await tearDownStack(extras);
+}, 60000);
+
+// --- with nobody publishing --------------------------------------------
+
+describe("with no Interpreter publishing", () => {
+  let channelsJson: string;
+  let publishedRtspPort: string;
+  let bogusWhipStatus: number;
+  let bogusBody: string;
+
+  beforeAll(async () => {
+    channelsJson = await bodyOf(`${LISTEN}/channels.json`, 5000);
+
+    publishedRtspPort = await composePortStdout("mediamtx", 8554);
+
+    // A Channel name outside the enumeration must fail loudly, not create a
+    // phantom Channel nobody is listening to. There is deliberately no
+    // `all_others` catch-all in mediamtx.yml for exactly this reason. Publish
+    // straight to the media server's WHIP port from inside the container,
+    // over loopback, the same way `path_config` reaches the control API.
+    const bogusResult = await docker([
+      "exec",
+      SERVER,
+      "wget",
+      "-qO-",
+      "--header=Content-Type: application/sdp",
+      "--post-data=v=0",
+      `http://127.0.0.1:8889/${BOGUS_CHANNEL}/whip`,
+    ]);
+    bogusWhipStatus = bogusResult.status;
+
+    bogusBody = await bodyOf(`${LISTEN}/hls/${BOGUS_CHANNEL}/index.m3u8`, 10000);
+  }, 20000);
+
+  test("an idle Channel is 404, so the Listen Page can say 'not broadcasting'", async () => {
+    const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    expect(res?.status).toBe(404);
+  });
+
+  // Counted on the `id` KEY, colon included. Without the colon this also
+  // counts Indonesian's `"language": "id"`, and reports seven Channels.
+  test("the Channel List still offers six Channels", () => {
+    const count = (channelsJson.match(/"id":/g) ?? []).length;
+    expect(count).toBe(6);
+  });
+
+  // The transcode is publisher-driven, so with no Interpreter it must not
+  // exist. A process left running between services burns CPU for an
+  // audience of nobody.
+  test("no transcode runs while no Interpreter is Live", async () => {
+    expect(await transcodesRunning()).toBe(0);
+  });
+
+  // The RTSP listener is internal. Nothing on the host or the LAN may reach it.
+  test("the RTSP port is published nowhere", () => {
+    expect(publishedRtspPort).toBe("");
+  });
+
+  test("the RTSP port does not answer on the host", async () => {
+    expect(await hostCanReachRtsp()).toBe(false);
+  });
+
+  test("a Channel name outside the enumeration cannot be published to", () => {
+    expect(bogusWhipStatus).not.toBe(0);
+  });
+
+  // An unconfigured path is not merely idle, so MediaMTX answers with an
+  // error rather than the 404 an idle-but-real Channel gets (the same
+  // distinction the "encoding of the encoding" check below makes). Assert on
+  // the body, not the status: what matters is that no playlist ever comes
+  // back.
+  test("a Channel name outside the enumeration serves no playlist", () => {
+    expect(bogusBody).not.toContain("#EXTM3U");
+  });
+});
+
+// --- with a Channel Live ------------------------------------------------
+
+describe("with a Channel Live", () => {
+  let master: string;
+  let variant: string;
+  let variantStatus: number | null;
+  let init: string;
+  let initStatus: number | null;
+
+  beforeAll(async () => {
+    await publishTone(TONE, CHANNEL, 420);
+
+    // Wait for the master playlist itself, not merely for a response.
+    // MediaMTX answers the moment a publisher connects, with a cookie
+    // redirect, well before the muxer has written a segment. Polling the
+    // status alone races that.
+    const live = await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+
+    // A test tone that never goes Live makes every assertion below fail for
+    // the same uninformative reason, so say so once and show what the
+    // publisher did.
+    if (!live) {
+      console.error("  the test tone never went Live. Publisher output:");
+      const logs = await docker(["logs", TONE]);
+      console.error(
+        logs.output
+          .split("\n")
+          .slice(-15)
+          .join("\n"),
+      );
+    }
+
+    master = await bodyOf(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    variant = lastNonEmptyLine(master);
+
+    if (variant) {
+      const variantRes = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/${variant}`, 10000);
+      variantStatus = variantRes?.status ?? null;
+      const variantText = variantRes ? await variantRes.text() : "";
+      const match = variantText.match(/#EXT-X-MAP:URI="([^"]*)"/);
+      init = match?.[1] ?? "";
+      if (init) {
+        const initRes = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/${init}`, 10000);
+        initStatus = initRes?.status ?? null;
+      } else {
+        initStatus = null;
+      }
+    } else {
+      variantStatus = null;
+      init = "";
+      initStatus = null;
+    }
+  }, 60000);
+
+  test("a Live Channel serves a master playlist", () => {
+    expect(master).toContain("#EXTM3U");
+  });
+
+  test("the Channel is still Opus, unchanged by this work", () => {
+    expect(master).toContain("opus");
+  });
+
+  test("the variant playlist is fetchable", () => {
+    expect(variant).not.toBe("");
+    expect(variantStatus).toBe(200);
+  });
+
+  test("the initialisation segment is fetchable, so the muxer produced real output", () => {
+    expect(init).not.toBe("");
+    expect(initStatus).toBe(200);
+  });
+});
+
+// --- the AAC encoding of that same Channel ------------------------------
+//
+// The Channel is Opus, and Apple's HLS cannot decode Opus, so iPhone
+// Listeners hear silence. The server therefore encodes the Live Channel a
+// second time as AAC. Everything below is asserted at the Listener seam,
+// because that is where an iPhone meets it.
+
+describe("the AAC encoding of that same Channel", () => {
+  let aacMaster: string;
+  let aacVariant: string;
+  let aacVariantStatus: number | null;
+  let aacInit: string;
+  let aacInitStatus: number | null;
+
+  beforeAll(async () => {
+    // The transcode starts when the Channel becomes available, so its
+    // playlist appears a little after the Channel's own. Poll for the
+    // playlist itself, for the same reason the Opus poll above does.
+    await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${AAC}/index.m3u8`));
+
+    aacMaster = await bodyOf(`${LISTEN}/hls/${AAC}/index.m3u8`, 20000);
+    aacVariant = lastNonEmptyLine(aacMaster);
+
+    if (aacVariant) {
+      const variantRes = await fetchWithTimeout(`${LISTEN}/hls/${AAC}/${aacVariant}`, 10000);
+      aacVariantStatus = variantRes?.status ?? null;
+      const variantText = variantRes ? await variantRes.text() : "";
+      const match = variantText.match(/#EXT-X-MAP:URI="([^"]*)"/);
+      aacInit = match?.[1] ?? "";
+      if (aacInit) {
+        const initRes = await fetchWithTimeout(`${LISTEN}/hls/${AAC}/${aacInit}`, 10000);
+        aacInitStatus = initRes?.status ?? null;
+      } else {
+        aacInitStatus = null;
+      }
+    } else {
+      aacVariantStatus = null;
+      aacInit = "";
+      aacInitStatus = null;
+    }
+  }, 60000);
+
+  test("the AAC encoding serves a master playlist", () => {
+    expect(aacMaster).toContain("#EXTM3U");
+  });
+
+  test("the AAC encoding declares AAC-LC, which an iPhone can decode", () => {
+    expect(aacMaster).toContain("mp4a.40.2");
+  });
+
+  test("the AAC encoding carries no Opus", () => {
+    expect(aacMaster).not.toContain("opus");
+  });
+
+  test("the AAC variant playlist is fetchable", () => {
+    expect(aacVariant).not.toBe("");
+    expect(aacVariantStatus).toBe(200);
+  });
+
+  test("the AAC initialisation segment is fetchable, so the muxer produced real output", () => {
+    expect(aacInit).not.toBe("");
+    expect(aacInitStatus).toBe(200);
+  });
+});
+
+describe("the transcode and the internal RTSP listener", () => {
+  // Exactly one. The trigger that starts the transcode is attached to the
+  // Channel and to nothing else. Were it attached globally, or by a pattern,
+  // the AAC path becoming available would start a transcode of the AAC path,
+  // whose output would start another, without end.
+  test("exactly one transcode runs, so nothing transcodes its own output", async () => {
+    expect(await transcodesRunning()).toBe(1);
+  });
+
+  // The same fact from the outside: an encoding of the encoding does not
+  // exist. Its path is not configured at all, which MediaMTX answers with an
+  // error rather than the 404 an idle Channel gets, so assert on the body
+  // instead of the status: what matters is that no playlist comes back.
+  test("an encoding of the encoding is not served", async () => {
+    const body = await bodyOf(`${LISTEN}/hls/${AAC}-aac/index.m3u8`, 10000);
+    expect(body).not.toContain("#EXTM3U");
+  });
+
+  // The internal RTSP listener has to be present and carrying a Live
+  // Channel, and has to stay unreachable from anywhere else. Reading it from
+  // a container on the compose network is the only way to observe that pair
+  // of facts.
+  test("a Live Channel is readable over RTSP from inside the private network", async () => {
+    const { output } = await docker([
+      "run",
+      "--rm",
+      "--network",
+      COMPOSE_NETWORK,
+      "--entrypoint",
+      "ffprobe",
+      FFMPEG_IMAGE,
+      "-v",
+      "error",
+      "-rtsp_transport",
+      "tcp",
+      "-show_entries",
+      "stream=codec_name",
+      "-of",
+      "csv=p=0",
+      `rtsp://mediamtx:8554/${CHANNEL}`,
+    ]);
+    expect(output).toContain("opus");
+  }, 20000);
+
+  // ... and not from outside it. This is the half that matters: the media
+  // server must stay unreachable to everything except Caddy and its own
+  // processes, and this change added a port.
+  test("a Live Channel is NOT readable over RTSP from off the private network", async () => {
+    const { output } = await docker([
+      "run",
+      "--rm",
+      "--entrypoint",
+      "ffprobe",
+      FFMPEG_IMAGE,
+      "-v",
+      "error",
+      "-rtsp_transport",
+      "tcp",
+      "-rw_timeout",
+      "5000000",
+      "-show_entries",
+      "stream=codec_name",
+      "-of",
+      "csv=p=0",
+      `rtsp://host.docker.internal:8554/${CHANNEL}`,
+    ]);
+    expect(output).not.toContain("opus");
+  }, 20000);
+});
+
+// --- publisher override, by path role -----------------------------------
+//
+// The two roles want opposite answers, and getting them the wrong way round
+// is silent. On a Channel the second publisher is a person, so refusing them
+// keeps a Live Interpreter from being cut off mid-sentence. On the AAC path
+// the second publisher is the transcode restarting against its own stale
+// session, so refusing it would leave the Interpreter Live while every
+// Listener heard silence.
+//
+// Asserted against the running server's effective configuration, over the
+// control API from inside the container. That is one step short of proving
+// the behaviour, which has a ticket of its own; this catches the two values
+// being swapped.
+
+describe("publisher override, by path role", () => {
+  test("an Interpreter cannot be displaced on their Channel", async () => {
+    const { output } = await docker(["exec", SERVER, "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${INGEST_PATTERN}`]);
+    expect(output).toContain('"overridePublisher":false');
+  });
+
+  test("the transcode can retake its own AAC path after a restart", async () => {
+    const { output } = await docker(["exec", SERVER, "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${AAC}`]);
+    expect(output).toContain('"overridePublisher":true');
+  });
+});
+
+// --- the transcode recovers from a fault --------------------------------
+//
+// The defect these guard is invisible on a happy path. A transcode that dies
+// and does not come back leaves the Interpreter happily Live, the Channel
+// answering 200, and every Listener hearing silence. Nothing surfaces as an
+// error, and it passes every test that only checks the good case.
+//
+// So both faults are injected on purpose. Both happen in real use: a
+// transcode crashes or is restarted, and an Interpreter's WiFi blips at the
+// sound desk.
+//
+// Every assertion here is at the Listener's seam, and asks for new audio
+// rather than for a playlist. A playlist that still answers proves nothing:
+// MediaMTX keeps answering with the last thing it wrote, which is exactly
+// what a wedged transcode looks like from outside.
+
+describe("the transcode recovers from a fault", () => {
+  describe("fault one: the transcode dies while a Listener is attached", () => {
+    let recovered: boolean;
+    let faultLog: string;
+
+    beforeAll(async () => {
+      // What the encoding was serving before the fault, and where the log
+      // had got to.
+      const beforeFault = await newestSegment(`${LISTEN}/hls/${AAC}`);
+      const logsBefore = await docker(["logs", SERVER]);
+      const logLinesBefore = logsBefore.output.split("\n").length;
+
+      // The reads above left an HLS session on this encoding, which is what
+      // "attached" means here.
+      await docker(["exec", SERVER, "pkill", "-f", AAC]);
+      const killedAt = Date.now();
+
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeFault));
+      if (recovered) {
+        console.log(`     | recovered in ${Math.round((Date.now() - killedAt) / 1000)}s`);
+      }
+
+      const logsAfter = await docker(["logs", SERVER]);
+      const newLines = logsAfter.output.split("\n").slice(logLinesBefore);
+      faultLog = newLines.filter((l) => l.includes("command exited")).join("\n");
+    }, (RECOVERY_WINDOW + 20) * 1000);
+
+    test("killing the transcode: the AAC encoding serves audio again, with nobody intervening", () => {
+      expect(recovered).toBe(true);
+    });
+
+    test("the recovery does not wait for a stale publisher session to time out", () => {
+      expect(recovered).toBe(true);
+    });
+
+    // The Interpreter is on the ingest path and must not be touched by any
+    // of this. A recovery that displaced them would be a worse fault than
+    // the one it fixed.
+    test("the Interpreter is not displaced by the transcode dying", async () => {
+      const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+      expect(res?.status).toBe(200);
+    });
+
+    // "Silence on iPhones" has to be diagnosable by a volunteer rather than
+    // mysterious, so the failure has to say which Channel it happened on.
+    // MediaMTX names the path and says the command exited, which is the
+    // line to look for; a Channel ending normally says the command was
+    // stopped instead.
+    test("a transcode failure produces a log line naming the affected Channel", () => {
+      expect(faultLog).toContain(`[path ${CHANNEL}]`);
+    });
+  });
+
+  // Fault two: the Interpreter drops and reconnects. The publisher is killed
+  // outright, so its WebRTC session is left stale, and the same Interpreter
+  // comes back on the same Channel.
+  //
+  // The reconnect waits for that stale session to be reaped, and that wait
+  // is not what this ticket is about: it is the ingest path's own documented
+  // behaviour, because `overridePublisher: false` refuses a second publisher
+  // outright to keep a Live Interpreter from being cut off mid-sentence. The
+  // AAC encoding is the subject here, so its recovery is measured from the
+  // moment the Channel is Live again — and at that moment the previous
+  // transcode's own session on the AAC path may still be there. Being
+  // blocked by THAT is the defect this ticket names, and
+  // `overridePublisher: true` on the AAC path is what prevents it.
+  describe("fault two: the Interpreter drops outright and reconnects", () => {
+    let reconnectedLive: boolean;
+    let recovered: boolean;
+
+    beforeAll(async () => {
+      const beforeReconnect = await newestSegment(`${LISTEN}/hls/${AAC}`);
+      await docker(["rm", "-f", TONE]);
+
+      const reaped = await pollUntil(90, () => answers404(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+      if (!reaped) {
+        console.error("  the dropped Interpreter's session was never reaped; the reconnect cannot be tested");
+      }
+
+      await publishTone(TONE, CHANNEL, 300);
+
+      reconnectedLive = await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+      const reconnectedAt = Date.now();
+
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeReconnect));
+      if (recovered) {
+        console.log(`     | recovered in ${Math.round((Date.now() - reconnectedAt) / 1000)}s after the Channel was Live again`);
+      }
+    }, (90 + 60 + RECOVERY_WINDOW + 30) * 1000);
+
+    test("an Interpreter who dropped can take their own Channel again", () => {
+      expect(reconnectedLive).toBe(true);
+    });
+
+    test("an Interpreter dropping and reconnecting: the AAC encoding recovers on its own", () => {
+      expect(recovered).toBe(true);
+    });
+
+    test("the returning transcode is not refused by its own stale session on the AAC path", () => {
+      expect(recovered).toBe(true);
+    });
+  });
+
+  // Fault three: the Interpreter's WiFi blips at the sound desk, briefly
+  // enough that the WebRTC session survives it. This is the same story as
+  // fault two told at a shorter timescale, and it breaks something
+  // different: the ingest path never goes away, so nothing restarts the
+  // transcode on the Channel's account. What recovers it is the transcode
+  // noticing its own input has stopped. Pausing the publisher is exactly
+  // that: the process is alive and sending nothing.
+  describe("fault three: the Interpreter's connection blips", () => {
+    let recovered: boolean;
+
+    beforeAll(async () => {
+      const beforeBlip = await newestSegment(`${LISTEN}/hls/${AAC}`);
+      await docker(["pause", TONE]);
+
+      // Not a wait for the server to catch up — this number IS the fault. It
+      // has to outlast the transcode's own read timeout on its input, or
+      // nothing breaks and the test proves nothing, and it has to be
+      // shorter than the WebRTC session timeout, or this is fault two again
+      // rather than a blip.
+      await new Promise((resolve) => setTimeout(resolve, 20000));
+      await docker(["unpause", TONE]);
+      const blipEndedAt = Date.now();
+
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeBlip));
+      if (recovered) {
+        console.log(`     | recovered in ${Math.round((Date.now() - blipEndedAt) / 1000)}s`);
+      }
+    }, (20 + RECOVERY_WINDOW + 20) * 1000);
+
+    // The Channel never stopped being Live, which is what makes this a
+    // blip. If it did, this is fault two over again and proves nothing new.
+    test("the Interpreter is not displaced by their own connection blipping", async () => {
+      const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+      expect(res?.status).toBe(200);
+    });
+
+    test("an Interpreter's connection blipping: the AAC encoding recovers on its own", () => {
+      expect(recovered).toBe(true);
+    });
+  });
+
+  // One transcode, still. A fault that left the old process behind would
+  // burn a core for the rest of the service and publish nothing.
+  test("one transcode runs after the faults, not two", async () => {
+    expect(await transcodesRunning()).toBe(1);
+  }, 15000);
+});
+
+// --- every other Channel also gets a working AAC encoding ---------------
+//
+// `mandarin` above proves the full chain: master playlist, codec, variant
+// playlist, and a fetchable initialisation segment. Proving that six times
+// over would triple this file's run time for no more confidence, so every
+// other Channel proves its AAC master playlist declares AAC-LC and that the
+// variant playlist it names is fetchable — enough to show each Channel's own
+// transcode is running and producing real output, not just that one is.
+
+describe("every other Channel also gets a working AAC encoding", () => {
+  beforeAll(async () => {
+    await Promise.all(OTHER_CHANNELS.map((ch) => publishTone(`${TONE}-${ch}`, ch, 120)));
+  }, 30000);
+
+  for (const ch of OTHER_CHANNELS) {
+    describe(ch, () => {
+      let chMaster: string;
+      let chVariant: string;
+      let chVariantStatus: number | null;
+
+      beforeAll(async () => {
+        await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${ch}-aac/index.m3u8`));
+
+        chMaster = await bodyOf(`${LISTEN}/hls/${ch}-aac/index.m3u8`, 20000);
+        chVariant = lastNonEmptyLine(chMaster);
+
+        if (chVariant) {
+          const res = await fetchWithTimeout(`${LISTEN}/hls/${ch}-aac/${chVariant}`, 10000);
+          chVariantStatus = res?.status ?? null;
+        } else {
+          chVariantStatus = null;
+        }
+      }, 60000);
+
+      test(`the ${ch} Channel's AAC encoding declares AAC-LC, which an iPhone can decode`, () => {
+        expect(chMaster).toContain("mp4a.40.2");
+      });
+
+      test(`the ${ch} Channel's AAC variant playlist is fetchable`, () => {
+        expect(chVariant).not.toBe("");
+        expect(chVariantStatus).toBe(200);
+      });
+    });
+  }
+});
+
+// --- after every Interpreter stops ---------------------------------------
+//
+// The transcode's lifetime is the Interpreter's, not a Listener's. When a
+// Channel stops, the process it started must stop with it. All six Channels
+// are Live at this point, so this is six transcodes winding down, not one.
+
+describe("after every Interpreter stops", () => {
+  beforeAll(async () => {
+    await docker(["stop", "-t", "5", TONE]);
+    for (const ch of OTHER_CHANNELS) {
+      await docker(["stop", "-t", "5", `${TONE}-${ch}`]);
+    }
+
+    // The publishers are killed rather than asked to leave, so MediaMTX
+    // waits out the WebRTC session before each Channel goes away. Poll for
+    // that.
+    await pollUntil(60, () => answers404(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+
+    // Give the hooks a moment to reap the processes they started.
+    await pollUntil(20, noTranscodeRunning);
+  }, 100000);
+
+  test("a stopped Channel is 404 again, so 'not broadcasting' still reads correctly", async () => {
+    const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    expect(res?.status).toBe(404);
+  });
+
+  test("every transcode stops with its Interpreter", async () => {
+    expect(await transcodesRunning()).toBe(0);
+  });
+});

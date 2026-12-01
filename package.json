@@ -5,13 +5,15 @@
   "scripts": {
     "build": "vite build && bash scripts/copy-static.sh",
     "typecheck": "tsc --noEmit",
-    "dev": "vite"
+    "dev": "vite",
+    "test": "bun test test/typecheck.test.ts test/config.test.ts test/stack.test.ts test/page.test.ts && bun test test/page-ui.test.ts"
   },
   "devDependencies": {
+    "@happy-dom/global-registrator": "^20.14.5",
+    "@types/bun": "latest",
     "@types/node": "22.10.5",
     "typescript": "5.7.3",
-    "vite": "6.0.7",
-    "@types/bun": "latest"
+    "vite": "6.0.7"
   },
   "dependencies": {
     "hls.js": "1.5.20"
