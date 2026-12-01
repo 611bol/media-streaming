@@ -56,8 +56,8 @@ You need two things on the server:
 
 - **Docker** with Compose v2.24.4 or newer. The test overlay uses `!override`, which needs
   that version.
-- **`mkcert`**, to make the Broadcast Page certificate. Install it with
-  `brew install mkcert` on macOS.
+- **`mkcert`**, to make the Broadcast Page certificate. On Linux, install it from your
+  package manager or from its releases page. On macOS, run `brew install mkcert`.
 
 The containers carry everything else:
 
@@ -68,12 +68,12 @@ The containers carry everything else:
   because the AAC transcode runs inside this container.
 
 The server does not need Bun or Node.js. Docker runs the build. A machine that runs
-`./test/run.sh` also needs Bun, for `test/page-test.ts`.
+`bun test` also needs Bun on the host. `.bun-version` pins the exact version.
 
 ## Set up a development environment
 
-1. Find the server's LAN Internet Protocol (IP) address. On macOS run
-   `ipconfig getifaddr en0`.
+1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
+   macOS run `ipconfig getifaddr en0`.
 2. Create the certificate for the Broadcast Page. `getUserMedia` needs a secure context,
    so this step is mandatory:
 
@@ -154,11 +154,109 @@ docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ff
 
 ## Deploy
 
-The production server is a Mac on the church LAN with a static IP address. It runs Docker
-Desktop. The stack needs the internet once, to pull images and install build packages.
-After that, it runs with no internet.
+The production server is a Linux or macOS machine on the church LAN with a static IP
+address. Linux is the default. The stack needs the internet once, to pull images and install
+build packages. After that, it runs with no internet. The three Interpreter machines are
+Macs in both cases.
 
-### Deploy for the first time
+Do the first-time steps for your server: "Deploy to Linux" or "Deploy to macOS". Then use
+the shared sections: "Check the deployment", "Operate the deployment", "Update the
+deployment", and "Tune the stream".
+
+### Deploy to Linux
+
+1. Install Docker Engine with the Compose plugin. Follow
+   <https://docs.docker.com/engine/install/> for your distribution. Some distribution
+   packages, such as `docker.io`, have no Compose plugin. Check the Compose version. It
+   must be v2.24.4 or newer:
+
+   ```sh
+   docker compose version
+   ```
+
+2. Install `mkcert` from your package manager, or from
+   <https://github.com/FiloSottile/mkcert/releases>. On Debian and Ubuntu, also install the
+   browser trust tools:
+
+   ```sh
+   sudo apt install libnss3-tools
+   ```
+
+3. Let your user run Docker without `sudo`. Then log out and log in again:
+
+   ```sh
+   sudo usermod -aG docker "$USER"
+   ```
+
+4. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
+   on the server. Find the address. The command lists every address, so pick the LAN one:
+
+   ```sh
+   hostname -I
+   ```
+
+5. Clone the repository on the server:
+
+   ```sh
+   git clone https://github.com/611bol/media-streaming.git
+   cd media-streaming
+   ```
+
+6. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
+   you do not type `LAN_IP` again. `.env` is git-ignored:
+
+   ```sh
+   echo "LAN_IP=192.168.1.50" > .env
+   ```
+
+   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
+   "Gotchas that cost real time".
+7. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
+   which browsers do not trust. Replace it:
+
+   ```sh
+   mkcert -install
+   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
+     192.168.1.50 localhost 127.0.0.1
+   ```
+
+8. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
+   file on the server with `mkcert -CAROOT`. Copy `rootCA.pem` to a folder on each Mac.
+   Install `mkcert` on each Mac with `brew install mkcert`. Then run this on each Mac, with
+   `CAROOT` set to the folder that holds the copied file:
+
+   ```sh
+   CAROOT=/path/to/folder mkcert -install
+   ```
+
+   Without the root, the browser blocks the Broadcast Page.
+9. Build and start the stack:
+
+   ```sh
+   docker compose up -d
+   ```
+
+   `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
+   restarts `caddy` and `mediamtx` after a reboot.
+10. Start Docker at boot. Without this, the stack does not return after a reboot:
+
+    ```sh
+    sudo systemctl enable --now docker
+    ```
+
+11. Restrict the network so the congregation subnet reaches `8080` only. `8443` and
+    `8189/udp` belong to the Interpreter Macs. **`ufw` and `firewalld` rules do not filter
+    ports that Docker publishes.** Docker adds its own `iptables` rules first. Restrict at
+    the router or the switch. Or use the `DOCKER-USER` chain, as in
+    <https://docs.docker.com/engine/network/packet-filtering-firewalls/>.
+
+If a bind mount fails with "Permission denied" on a system with SELinux, such as Fedora or
+RHEL, add `:z` to the mount in `docker-compose.yml`. For example, use
+`./Caddyfile:/etc/caddy/Caddyfile:ro,z`.
+
+### Deploy to macOS
+
+The server is a Mac. It runs Docker Desktop.
 
 1. Install Docker Desktop, and `mkcert` (`brew install mkcert`). Check the Compose version.
    It must be v2.24.4 or newer:
