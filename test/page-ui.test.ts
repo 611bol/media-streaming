@@ -49,19 +49,10 @@ const NativeAbortController: typeof AbortController = globalThis.AbortController
 await GlobalRegistrator.register({
 	settings: {
 		fetch: {
-			// The Broadcast Page is HTTPS with a certs/ placeholder no browser
-			// trusts by default (see CLAUDE.md's certs/ gotcha). The
-			// real-browser seam's Chrome containers are launched with
-			// --ignore-certificate-errors for the same reason.
+			// The test stack may use a self-signed certificate for both pages.
+			// The real-browser tests use --ignore-certificate-errors.
 			disableStrictSSL: true,
-			// This file's own helpers (bringUpStack's polling, and the
-			// stack-driven waits below) fetch both the Listener origin and
-			// the Interpreter origin from outside any one page's document,
-			// which HappyDOM's default same-origin policy would otherwise
-			// block. Neither page's OWN same-origin behaviour is what this
-			// suite is testing — that is a browser concern the real-browser
-			// seam already covers — so this is disabled suite-wide rather
-			// than proven per request.
+			// The real-browser tests cover the browser's same-origin policy.
 			disableSameOriginPolicy: true,
 		},
 	},
@@ -79,7 +70,10 @@ async function rawFetchWithTimeout(url: string, timeoutMs: number): Promise<Resp
 	try {
 		const controller = new NativeAbortController();
 		const timeout = setTimeout(() => controller.abort(), timeoutMs);
-		const res = await nativeFetch(url, { signal: controller.signal });
+		const res = await nativeFetch(url, {
+			signal: controller.signal,
+			tls: new URL(url).origin === LISTEN ? { rejectUnauthorized: false } : undefined,
+		});
 		clearTimeout(timeout);
 		return res;
 	} catch {
@@ -95,7 +89,7 @@ async function rawFetchWithTimeout(url: string, timeoutMs: number): Promise<Resp
 async function bringUpTestStack(): Promise<void> {
 	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"]);
 	if (status !== 0) {
-		throw new Error("could not start the stack; is another copy already using :18080/:18443?");
+		throw new Error("could not start the stack; is another copy already using :18443?");
 	}
 	const up = await pollUntil(30, async () => (await rawFetchWithTimeout(`${LISTEN}/channels.json`, 2000))?.ok ?? false);
 	if (!up) throw new Error("the stack came up but never answered channels.json");
@@ -179,12 +173,8 @@ Object.defineProperty(window, "isSecureContext", {
 	get: () => location.protocol === "https:" || location.hostname === "localhost",
 });
 
-// The origins as this process reaches them: published host ports, not the
-// compose network's service names, because this file runs on the host, not
-// inside a container — unlike test/browser/probes.ts and test/page.test.ts's
-// Chrome containers.
+// HappyDOM runs on the host and reaches Caddy through the published port.
 const LISTEN_ORIGIN = LISTEN;
-const BROADCAST_ORIGIN = "https://localhost:18443";
 
 // The Channel List, read from the file that is the Channel List, so this
 // file cannot drift from it (ADR 0004).
@@ -337,7 +327,7 @@ async function openListenPage(search = ""): Promise<void> {
 
 async function openBroadcastPage(): Promise<void> {
 	document.body.innerHTML = BROADCAST_BODY;
-	window.happyDOM.setURL(`${BROADCAST_ORIGIN}/`);
+	window.happyDOM.setURL(`${LISTEN_ORIGIN}/interpreter`);
 	counter += 1;
 	await import(`../web/broadcast/broadcast.ts?instance=${counter}`);
 	await waitFor(

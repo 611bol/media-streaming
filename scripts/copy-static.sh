@@ -6,9 +6,8 @@
 # dist/ on its own.
 #
 # web/shared/ stays the one source directory both pages read (ADR 0004).
-# messages.json is copied ONCE here, to dist/shared/, and served on both
-# origins by the Caddyfile's existing /shared/* route — the same single-file
-# shape as before Vite. Nothing here duplicates it.
+# Caddy serves the single copy of messages.json from dist/shared/ at /shared/
+# and the Channel List from dist/listen/ at /channels.json.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

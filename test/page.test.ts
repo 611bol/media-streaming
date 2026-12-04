@@ -47,8 +47,7 @@ const STRICT_DEBUG_PORT = 19223;
 // The origins as the browser containers reach them, by service name on the
 // private compose network — exactly as production's Interpreter and
 // Listener origins are named, and exactly as test/page-test.ts reached them.
-const LISTEN_ORIGIN = "http://caddy:8080";
-const BROADCAST_ORIGIN = "https://caddy:8443";
+const LISTEN_ORIGIN = "https://caddy";
 
 const FFMPEG_IMAGE = mediamtxImage(ROOT);
 const TONE = "mediastreaming-page-test-tone";
@@ -89,7 +88,7 @@ async function startChromeContainer(name: string, hostPort: number, autoplayPoli
 		"--remote-debugging-address=0.0.0.0",
 		"--no-sandbox",
 		"--disable-dev-shm-usage",
-		// The Interpreter origin is HTTPS with a certificate no browser
+		// The shared HTTPS origin uses a certificate no browser
 		// trusts by default.
 		"--ignore-certificate-errors",
 		// A headless browser has no microphone and nobody to grant it.
@@ -202,7 +201,7 @@ async function openListenPage(view: Bun.WebView): Promise<void> {
 }
 
 async function openBroadcastPage(view: Bun.WebView): Promise<void> {
-	await view.navigate(BROADCAST_ORIGIN + "/");
+	await view.navigate(LISTEN_ORIGIN + "/interpreter");
 	await waitFor(view, "document.querySelectorAll('#channel option').length > 0", 30000, "the Channel dropdown to be filled");
 }
 

@@ -1,0 +1,19 @@
+# docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+services:
+  caddy:
+    image: media-streaming-caddy:cloudflare
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      SITE_HOST: ${SITE_HOST:?Set SITE_HOST to your production hostname in .env}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in .env}
+    volumes: !override
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.routes:/etc/caddy/Caddyfile.routes:ro
+      - web_dist:/srv:ro
+      - caddy_data:/data
+
+  mediamtx:
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: ${LAN_IP:?Set LAN_IP to the server LAN IP in .env}

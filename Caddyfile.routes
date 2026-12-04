@@ -1,0 +1,32 @@
+# WHIP returns a root-relative session URL for PATCH and DELETE.
+@whip path_regexp ^/[^/]+/whip(/.*)?$
+handle @whip {
+	reverse_proxy mediamtx:8889
+}
+
+# MediaMTX's cookieCheck redirect omits the /hls prefix.
+handle_path /hls/* {
+	reverse_proxy mediamtx:8888 {
+		header_down Location "^/(.*)$" "/hls/$1"
+	}
+}
+
+# Runtime translations and Vite's shared, content-hashed bundles.
+@shared path /shared/* /assets/*
+handle @shared {
+	root * /srv
+	file_server
+}
+
+@interpreter path /interpreter /interpreter/
+handle @interpreter {
+	root * /srv/broadcast
+	rewrite * /index.html
+	file_server
+}
+
+# The Listen Page and the Channel List used by both pages.
+handle {
+	root * /srv/listen
+	file_server
+}

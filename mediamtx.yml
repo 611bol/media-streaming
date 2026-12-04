@@ -84,7 +84,7 @@ webrtcLocalUDPAddress: :8189
 
 ###############################################
 # LL-HLS read (server -> congregation phones)
-# Proxied by Caddy over plain HTTP.
+# Caddy serves HLS over HTTPS and proxies it over the private Docker network.
 
 hls: true
 hlsAddress: :8888

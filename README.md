@@ -31,10 +31,10 @@ LAN can reach.** MediaMTX publishes no Hypertext Transfer Protocol (HTTP) port t
 A third container, `web-build`, builds the pages once and then exits.
 
 ```
-Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
+Interpreter Mac ──WHIP/HTTPS──► Caddy :443 ──► mediamtx:8889   (signalling)
                 └──DTLS-SRTP/UDP────────────────► host :8189      (media, direct)
 
-Phone ──────────HTTP──────────► Caddy :8080 ──► mediamtx:8888   (LL-HLS)
+Phone ──────────HTTPS─────────► Caddy :443 ──► mediamtx:8888   (LL-HLS)
 ```
 
 WebRTC signalling is proxied. WebRTC media is not. Caddy speaks HTTP, and media is not
@@ -42,9 +42,10 @@ HTTP. So `8189/udp` is the one MediaMTX port published to the host.
 
 | Port | Protocol | Who needs it |
 |---|---|---|
-| `8080` | HTTP | Every congregation phone. Listen Page and LL-HLS. |
-| `8443` | HTTPS | The three Interpreter Macs only. Broadcast Page and WHIP. |
+| `443/tcp` | HTTPS | Listen Page at `/`, Interpreter Page at `/interpreter`, LL-HLS, and WHIP. |
 | `8189/udp` | DTLS-SRTP | The three Interpreter Macs only. WebRTC media. |
+
+Both pages and WHIP are reachable from any subnet allowed to connect to port 443.
 
 MediaMTX also listens on `8554` for Real Time Streaming Protocol (RTSP) over TCP. It is
 published nowhere. It is both the input and the output of the AAC transcode, which runs as
@@ -52,18 +53,18 @@ an ffmpeg process inside the MediaMTX container. See `docs/adr/0005`.
 
 ## Dependencies
 
-You need two things on the server:
+Install Docker on the server. Local development also uses `mkcert`.
 
-- **Docker** with Compose v2.24.4 or newer. The test overlay uses `!override`, which needs
-  that version.
-- **`mkcert`**, to make the Broadcast Page certificate. On Linux, install it from your
+- **Docker** with Compose v2.24.4 or newer. The production and test overlays
+  use `!override`.
+- **`mkcert`**, to make a local HTTPS certificate. On Linux, install it from your
   package manager or from its releases page. On macOS, run `brew install mkcert`.
 
 The containers carry everything else:
 
 - `oven/bun:1` — the `web-build` service. It builds both pages with Vite, then exits.
-- `caddy:2-alpine` — serves both pages, terminates Transport Layer Security (TLS), proxies
-  to MediaMTX.
+- Caddy serves both pages and proxies to MediaMTX. Development uses `caddy:2-alpine`.
+  Production builds the Cloudflare DNS module into Caddy using the `Dockerfile`.
 - `bluenviron/mediamtx:1-ffmpeg` — the media server. The `-ffmpeg` variant is required,
   because the AAC transcode runs inside this container.
 
@@ -72,12 +73,15 @@ The server does not need Bun or Node.js. Docker runs the build. A machine that r
 
 ## Set up a development environment
 
+Use the base `docker-compose.yml` with a local certificate. Cloudflare credentials are
+only needed for the production overlay.
+
 1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
    macOS run `ipconfig getifaddr en0`.
-2. Create the certificate for the Broadcast Page. `getUserMedia` needs a secure context,
-   so this step is mandatory:
+2. Create the HTTPS certificate for both pages:
 
    ```sh
+   mkdir -p certs
    mkcert -install
    mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
      192.168.1.50 localhost 127.0.0.1
@@ -92,11 +96,11 @@ The server does not need Bun or Node.js. Docker runs the build. A machine that r
    ```
 
    The first start pulls the images and builds the pages. This takes a few minutes.
-4. Open the Listen Page at `http://localhost:8080/` and the Broadcast Page at
-   `https://localhost:8443/`.
+4. Open the Listen Page at `https://localhost/` and the Interpreter Page at
+   `https://localhost/interpreter`.
 
-`web/` is not a bind mount. The `web-build` service compiles it into the `web_dist` volume,
-and Caddy serves only that. To see a page edit, rebuild:
+`web-build` mounts the source read-only and compiles it into `web_dist`. Caddy serves
+the built output. To see a page edit, rebuild:
 
 ```sh
 docker compose up -d --force-recreate web-build caddy
@@ -122,7 +126,7 @@ docker run --rm --network media-streaming_default --entrypoint ffmpeg \
 Then read the playlist. A 200 with `CODECS="opus"` proves the whole chain works:
 
 ```sh
-curl -sL http://localhost:8080/hls/mandarin/index.m3u8
+curl -sL https://localhost/hls/mandarin/index.m3u8
 ```
 
 Run the full suite. It validates the config, then exercises the stack end to end:
@@ -131,7 +135,7 @@ Run the full suite. It validates the config, then exercises the stack end to end
 bun test
 ```
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
+The Docker-backed tests publish HTTPS on loopback port `18443` and suffix
 their container names. So they run beside a stack that is up for a service. `bun:test`
 runs every file serially in one process, so they never contend for those ports — never run
 this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
@@ -143,8 +147,8 @@ drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
 `test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see
 `docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md` for why the browser-driving
 seam is two files. Every seam needs Bun on the host now (`.bun-version` pins the exact
-version). `test/page.test.ts` also needs `certs/`, and the pinned browser image it starts
-once.
+version). The tests that start Caddy need `certs/`. `test/page.test.ts` also needs the
+pinned browser image it starts once.
 
 Validate a MediaMTX config change alone. The server exits at once on a bad config:
 
@@ -152,173 +156,34 @@ Validate a MediaMTX config change alone. The server exits at once on a bad confi
 docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
 ```
 
-## Deploy
+## Deploy to production with Cloudflare DNS-01
 
-The production server is a Linux or macOS machine on the church LAN with a static IP
-address. Linux is the default. The stack needs the internet once, to pull images and install
-build packages. After that, it runs with no internet. The three Interpreter machines are
-Macs in both cases.
+Use a Linux or macOS server with Docker Compose and a static LAN IP. Choose a hostname
+under a domain whose public DNS is managed by Cloudflare, such as `interpret.example.com`.
 
-Do the first-time steps for your server: "Deploy to Linux" or "Deploy to macOS". Then use
-the shared sections: "Check the deployment", "Operate the deployment", "Update the
-deployment", and "Tune the stream".
-
-### Deploy to Linux
-
-1. Install Docker Engine with the Compose plugin. Follow
-   <https://docs.docker.com/engine/install/> for your distribution. Some distribution
-   packages, such as `docker.io`, have no Compose plugin. Check the Compose version. It
-   must be v2.24.4 or newer:
+1. Configure LAN DNS so that the hostname resolves to the server's LAN IP on the
+   congregation and Interpreter networks. The public Cloudflare zone is used to publish
+   the ACME challenge TXT record. DNS-01 can issue a certificate for a site that is
+   reachable only on the LAN. [Let's Encrypt DNS-01 documentation](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
+2. Create a Cloudflare API token scoped to that zone with **Zone:Zone Read** and
+   **Zone:DNS Edit**. [Cloudflare module token permissions](https://github.com/caddy-dns/cloudflare#configuration)
+3. In the repository on the server, create `.env` from [`.env.example`](.env.example).
+   Set `SITE_HOST` to the hostname without a scheme or port, `LAN_IP` to the server's
+   static LAN IP, and `CLOUDFLARE_API_TOKEN` to the token. `.env` is Git-ignored.
+4. Select the production Compose files and start the stack:
 
    ```sh
-   docker compose version
+   export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+   docker compose up -d --build
+   docker compose logs -f caddy
    ```
 
-2. Install `mkcert` from your package manager, or from
-   <https://github.com/FiloSottile/mkcert/releases>. On Debian and Ubuntu, also install the
-   browser trust tools:
-
-   ```sh
-   sudo apt install libnss3-tools
-   ```
-
-3. Let your user run Docker without `sudo`. Then log out and log in again:
-
-   ```sh
-   sudo usermod -aG docker "$USER"
-   ```
-
-4. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
-   on the server. Find the address. The command lists every address, so pick the LAN one:
-
-   ```sh
-   hostname -I
-   ```
-
-5. Clone the repository on the server:
-
-   ```sh
-   git clone https://github.com/611bol/media-streaming.git
-   cd media-streaming
-   ```
-
-6. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
-   you do not type `LAN_IP` again. `.env` is git-ignored:
-
-   ```sh
-   echo "LAN_IP=192.168.1.50" > .env
-   ```
-
-   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
-   "Gotchas that cost real time".
-7. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
-   which browsers do not trust. Replace it:
-
-   ```sh
-   mkcert -install
-   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
-     192.168.1.50 localhost 127.0.0.1
-   ```
-
-8. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
-   file on the server with `mkcert -CAROOT`. Copy `rootCA.pem` to a folder on each Mac.
-   Install `mkcert` on each Mac with `brew install mkcert`. Then run this on each Mac, with
-   `CAROOT` set to the folder that holds the copied file:
-
-   ```sh
-   CAROOT=/path/to/folder mkcert -install
-   ```
-
-   Without the root, the browser blocks the Broadcast Page.
-9. Build and start the stack:
-
-   ```sh
-   docker compose up -d
-   ```
-
-   `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
-   restarts `caddy` and `mediamtx` after a reboot.
-10. Start Docker at boot. Without this, the stack does not return after a reboot:
-
-    ```sh
-    sudo systemctl enable --now docker
-    ```
-
-11. Restrict the network so the congregation subnet reaches `8080` only. `8443` and
-    `8189/udp` belong to the Interpreter Macs. **`ufw` and `firewalld` rules do not filter
-    ports that Docker publishes.** Docker adds its own `iptables` rules first. Restrict at
-    the router or the switch. Or use the `DOCKER-USER` chain, as in
-    <https://docs.docker.com/engine/network/packet-filtering-firewalls/>.
-
-If a bind mount fails with "Permission denied" on a system with SELinux, such as Fedora or
-RHEL, add `:z` to the mount in `docker-compose.yml`. For example, use
-`./Caddyfile:/etc/caddy/Caddyfile:ro,z`.
-
-### Deploy to macOS
-
-The server is a Mac. It runs Docker Desktop.
-
-1. Install Docker Desktop, and `mkcert` (`brew install mkcert`). Check the Compose version.
-   It must be v2.24.4 or newer:
-
-   ```sh
-   docker compose version
-   ```
-
-2. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
-   on the Mac. Find the address:
-
-   ```sh
-   ipconfig getifaddr en0
-   ```
-
-3. Clone the repository on the server:
-
-   ```sh
-   git clone https://github.com/611bol/media-streaming.git
-   cd media-streaming
-   ```
-
-4. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
-   you do not type `LAN_IP` again. `.env` is git-ignored:
-
-   ```sh
-   echo "LAN_IP=192.168.1.50" > .env
-   ```
-
-   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
-   "Gotchas that cost real time".
-5. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
-   which browsers do not trust. Replace it:
-
-   ```sh
-   mkcert -install
-   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
-     192.168.1.50 localhost 127.0.0.1
-   ```
-
-6. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
-   file with `mkcert -CAROOT`. Copy `rootCA.pem` to each Mac. Then run this on each Mac:
-
-   ```sh
-   mkcert -install
-   ```
-
-   Run it with `CAROOT` set to the folder that holds the copied file. Without the root, the
-   browser blocks the Broadcast Page.
-7. Build and start the stack:
-
-   ```sh
-   docker compose up -d
-   ```
-
-   `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
-   restarts `caddy` and `mediamtx` after a reboot.
-8. Set Docker Desktop to start at login. Without this, the stack does not return after a
-   reboot until somebody logs in.
-9. Open the macOS firewall for Docker, if the firewall is on. Restrict the network so the
-   congregation subnet reaches `8080` only. `8443` and `8189/udp` belong to the Interpreter
-   Macs.
+   Use the same `COMPOSE_FILE` setting in each shell that runs production commands.
+   Caddy obtains and renews the Let's Encrypt certificate using the Cloudflare API.
+   Allow outbound access to Cloudflare, Let's Encrypt, and public DNS for issuance and
+   renewal. Keep the `caddy_data` volume to preserve certificates and ACME state.
+5. Allow LAN clients to reach `443/tcp` and the Interpreter Macs to reach `8189/udp`.
+   Configure the LAN firewall accordingly and enable Docker startup on reboot.
 
 ### Check the deployment
 
@@ -338,7 +203,8 @@ The server is a Mac. It runs Docker Desktop.
 3. Check that Caddy serves the Listen Page, from the server itself and then from a phone:
 
    ```sh
-   curl -sI http://192.168.1.50:8080/
+   curl -fsSI https://interpret.example.com/
+   curl -fsSI https://interpret.example.com/interpreter
    ```
 
 4. Check that MediaMTX is not reachable. Both commands must fail to connect:
@@ -348,10 +214,10 @@ The server is a Mac. It runs Docker Desktop.
    curl -m 3 http://192.168.1.50:9997/
    ```
 
-5. Push the test tone from "Verify the stack". Then open `http://192.168.1.50:8080/` on a
-   phone, tap the language, and listen. Test on an iPhone as well as an Android phone.
-6. On an Interpreter Mac, open `https://192.168.1.50:8443/`. The browser must show no
-   certificate warning. Go Live on a Channel, and check that a phone hears it.
+5. Open the production hostname at `/interpreter` on an Interpreter Mac and go Live on
+   a Channel. On a phone connected to the LAN, open the same hostname at `/`, choose
+   that Channel, and check that you hear it. Both pages should open without a certificate
+   warning.
 
 ### Operate the deployment
 
@@ -365,8 +231,8 @@ The server is a Mac. It runs Docker Desktop.
 | Restart after a `mediamtx.yml` change | `docker compose restart mediamtx` |
 | Restart after a `Caddyfile` change | `docker compose restart caddy` |
 
-`docker compose down` keeps the volumes. Do not add `-v`. It deletes `web_dist`, so the
-next start rebuilds the pages and needs the internet.
+`docker compose down` keeps named volumes. Adding `-v` deletes both `web_dist` and
+`caddy_data`, including Caddy's certificate and ACME state.
 
 If Listeners on iPhones hear silence, search the media server log for
 `runOnAvailable command exited`. A transcode that died writes that line and names its
@@ -384,7 +250,7 @@ Channel.
    not rebuild `web-build`'s output:
 
    ```sh
-   docker compose up -d --force-recreate web-build caddy
+   docker compose up -d --build --force-recreate web-build caddy
    ```
 
 3. If `mediamtx.yml` changed, restart the media server. This ends every Live Channel for a
@@ -397,7 +263,7 @@ Channel.
 4. If a new image version is needed, pull it first:
 
    ```sh
-   docker compose pull
+   docker compose pull --ignore-buildable
    docker compose up -d
    ```
 
@@ -449,7 +315,7 @@ would break the design.
 | `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Floor, Live. |
 | `CLAUDE.md` | Working instructions for agents, and the long form of this README. |
 | `docs/adr/0001` | No database, no accounts. |
-| `docs/adr/0002` | Listeners get plain HTTP, deliberately. Read before you touch TLS. |
+| `docs/adr/0002` | Records the previous split-port setup and the move to shared HTTPS. |
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the slower playback transport won. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand. |
 | `docs/adr/0005` | RTSP is on again, deliberately. Read before you turn it back off. |

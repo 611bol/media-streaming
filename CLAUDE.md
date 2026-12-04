@@ -14,7 +14,7 @@ break the design.
 |---|---|
 | `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Floor, Live. |
 | `docs/adr/0001` | No database, no accounts. What "stateless" does and does not mean here. |
-| `docs/adr/0002` | **Listeners get plain HTTP, deliberately.** Read before touching TLS. |
+| `docs/adr/0002` | Records the previous split-port setup and the move to shared HTTPS. |
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
 | `docs/adr/0005` | **RTSP is on again, deliberately.** Read before turning it back off. |
@@ -28,10 +28,10 @@ Two containers. **Caddy is the only thing the network can reach**; MediaMTX's HT
 are published nowhere and are reachable only over the private compose network.
 
 ```
-Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
+Interpreter Mac ──WHIP/HTTPS──► Caddy :443 ──► mediamtx:8889   (signalling)
                 └──DTLS-SRTP/UDP────────────────► host :8189      (media, direct)
 
-Phone ──────────HTTP──────────► Caddy :8080 ──► mediamtx:8888   (LL-HLS)
+Phone ──────────HTTPS─────────► Caddy :443 ──► mediamtx:8888   (LL-HLS)
 ```
 
 The split on the top two lines is the thing to understand. **WebRTC signalling is proxied;
@@ -40,8 +40,8 @@ WebRTC media is not.** After the SDP exchange the browser sends audio straight t
 `8189/udp` is the one MediaMTX port published to the host, and why `webrtcAdditionalHosts`
 must name the server's real LAN IP.
 
-Only the three Interpreter machines need `8443` and `8189/udp`. Listeners need `8080`
-alone, so the congregation's subnet should reach nothing else.
+Both pages use `443/tcp`. The Listen Page is at `/` and the Interpreter Page is at
+`/interpreter`. Restrict `8189/udp` to the Interpreter machines.
 
 MediaMTX also listens on `8554` for RTSP, over TCP only. It is published nowhere. It is
 both the input and the output of the Opus → AAC transcode, which runs as an ffmpeg
@@ -97,25 +97,23 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   silent five-second DTLS timeout: MediaMTX logs a created session, then nothing. It does
   not look like a config error. It is the most common cause of "WebRTC just doesn't
   connect".
-- **Editing `Caddyfile` requires `docker compose restart caddy`.** It is read at startup.
+- **Editing a Caddyfile requires `docker compose restart caddy`.** It is read at startup.
   A change that appears to have no effect is usually this. `./web` is no longer a bind
   mount and needs its own rebuild instead — see "The web build" below.
 - **MediaMTX's HLS server issues a `cookieCheck` 302 whose `Location` is prefix-unaware.**
-  The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
+  The `header_down Location` rewrite in `Caddyfile.routes` exists for that. Removing it sends
   listeners into the static file server and 404s.
-- **`certs/` holds an openssl self-signed placeholder**, generated only so the stack would
-  boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
-  Interpreter Mac.
+- **Development uses `mkcert` files from git-ignored `certs/`.** Production uses the
+  Cloudflare DNS-01 overlay and the custom Caddy image. The Cloudflare API token comes
+  from git-ignored `.env`, and Caddy keeps certificate and ACME state in `caddy_data`.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
   beside it; then the Channel goes into `web/listen/channels.json`, whose `language` field
   names the interface language the Listen Page switches to when somebody taps it. Nothing
   enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
   steps.
-- **`channels.json` is served on both origins from its one copy**, by a `handle` route in
-  the broadcast site of the `Caddyfile`. The same is true of `web/shared/`, which holds the
-  words both pages show. Copying either into `web/broadcast/` would create a second list to
-  keep in sync, which is the cost ADR 0004 exists to avoid.
+- **Both pages fetch `/channels.json` and `/shared/messages.json` on the shared origin.**
+  Caddy serves one copy of each from the build output.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -123,7 +121,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   from a completely different cause.
 - **`bun test --shard`/`--parallel` is unsafe for this suite, today.** `test/stack.test.ts`,
   `test/page.test.ts`, and `test/page-ui.test.ts` share one Docker Compose project
-  (`mediastreaming-test`), the same container names, and ports `18080`/`18443`. `bun:test`
+  (`mediastreaming-test`), the same container names, and port `18443`. `bun:test`
   runs every file serially in one process by default, which is what keeps those three from
   colliding — sharding or parallelizing files could put two of them on the same ports at
   once. Do not reach for either flag on this suite without first making the Compose
@@ -146,7 +144,7 @@ bun test
 
 (`package.json`'s `"test"` script — `bun run test` works too.)
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443`, and suffix
+The Docker-backed tests publish HTTPS on loopback port `18443` and suffix
 their container names, so they run beside a stack left up for a service. `bun:test` runs
 every file serially in one process by default, so they never contend for those ports —
 see the `--shard`/`--parallel` gotcha above before reaching for either flag on this suite.
@@ -158,7 +156,7 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 | `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
-| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
+| `page.test.ts` | a real browser on both pages, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: Channel List rendering, the retry schedule, the two failure states, address-bar/history behavior |
 
 See ADR 0007 for why the browser-driving seam is two files instead of one, and
@@ -227,8 +225,8 @@ property — every seam now runs under the host's own Bun (see "Working on this"
 - **`web/shared/` stays the one source directory** both pages' builds read (ADR 0004).
   Nothing in the build duplicates it: `i18n.ts` is imported by both pages, so Vite gives it
   one shared chunk in `dist/assets/`; `messages.json` is fetched at runtime instead of
-  imported, so `scripts/copy-static.sh` copies it once, to `dist/shared/`, served on both
-  origins by the Caddyfile's existing `/shared/*` route — exactly as it was before Vite.
+  imported, so `scripts/copy-static.sh` copies it once, to `dist/shared/`. Both pages fetch
+  it through Caddy's `/shared/*` route.
 - **`bun.lock` is committed.** A fresh checkout installs the exact versions this was built
   and tested against; `bun install --frozen-lockfile` (what both the build service and
   `test/typecheck.test.ts` run) fails rather than silently drifting from it. `.bun-version`
@@ -247,7 +245,7 @@ docker run --rm --network media-streaming_default --entrypoint ffmpeg \
 Then confirm it is flowing. A 200 with `CODECS="opus"` means the whole chain works:
 
 ```sh
-curl -sL http://localhost:8080/hls/mandarin/index.m3u8
+curl -sL https://localhost/hls/mandarin/index.m3u8
 ```
 
 Latency is a dial, not a constant: `hlsPartDuration` sets the floor at roughly
@@ -276,7 +274,7 @@ Two things about it are worth knowing before changing it:
   on an occupied Channel the go-live button is disabled and the page says *"Someone is
   already broadcasting on this channel. If you wish to broadcast, you have to request them
   to end their session first."* Occupancy is read by polling `/hls/<channel>/index.m3u8`
-  on the page's own `:8443` origin — 200 means occupied, 404 means free — which needs no
+  on the shared HTTPS origin — 200 means occupied, 404 means free — which needs no
   control-API exposure, so ADR 0004 is untouched. It is **advisory**: the playlist appears
   slightly after a publisher starts and lingers briefly after one drops. The real
   enforcement is `overridePublisher: false`; the poll only drives the UI.

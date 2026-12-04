@@ -1,4 +1,5 @@
 # Church LAN translation broadcast.
+# Local development defaults. Add docker-compose.prod.yml for Cloudflare DNS-01.
 #
 # Three containers on one private network:
 #   web-build — builds web/ once, then exits; caddy waits for it
@@ -24,7 +25,12 @@ services:
     container_name: web-build
     working_dir: /app
     volumes:
-      - .:/app
+      - ./package.json:/app/package.json:ro
+      - ./bun.lock:/app/bun.lock:ro
+      - ./tsconfig.json:/app/tsconfig.json:ro
+      - ./vite.config.ts:/app/vite.config.ts:ro
+      - ./scripts:/app/scripts:ro
+      - ./web:/app/web:ro
       - web_node_modules:/app/node_modules
       - web_dist:/app/dist
     command: sh -c "bun install --frozen-lockfile && bun run build"
@@ -40,19 +46,14 @@ services:
         condition: service_completed_successfully
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.routes:/etc/caddy/Caddyfile.routes:ro
       # Vite's build output — dist/broadcast, dist/listen, dist/shared and
-      # dist/assets — written by the web-build service above. This replaces
-      # the direct ./web/broadcast, ./web/listen and ./web/shared bind mounts:
-      # Caddy now serves what was actually type-checked and bundled, never
-      # raw source. The Caddyfile's routes are unchanged in shape; only what
-      # sits behind `/srv` moved from the source tree to the build output.
+      # dist/assets — written by the web-build service above.
       - web_dist:/srv:ro
       - ./certs:/certs:ro
       - caddy_data:/data
     ports:
-      - "8443:8443"   # Broadcast Page (HTTPS) — restrict to the interpreter
-                      # room subnet at the network layer, per Q7
-      - "8080:8080"   # Listen Page (HTTP) — the congregation
+      - "443:443"     # Listen Page and Interpreter Page (HTTPS)
 
   mediamtx:
     # The -ffmpeg variant, not the base image. The Opus -> AAC transcode will

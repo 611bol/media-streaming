@@ -1,7 +1,7 @@
 // Vite config for both pages. `root` is `web/`, so each page's own directory
 // becomes the top of its own build output — dist/broadcast/, dist/listen/ —
 // matching the layout the Caddyfile already serves from `/srv/broadcast` and
-// `/srv/listen`. That keeps this ticket's Caddyfile diff to volume paths only.
+// `/srv/listen`. Caddy maps the Interpreter Page to /interpreter.
 //
 // web/shared/i18n.ts is not a separate entry. Both pages import it (as
 // `../shared/i18n`, extensionless — Vite resolves that against the file
@@ -10,8 +10,7 @@
 // shared, content-hashed chunk under `dist/assets/`, referenced by a
 // root-absolute `<script src>` in each page's own HTML — Rollup does NOT
 // inline a second copy into each page. That is why the Caddyfile needs an
-// `/assets/*` route mirrored onto both origins, the same way it already
-// mirrors `/shared/*`: see the Caddyfile's own note on that route.
+// `/assets/*` route for both pages, alongside `/shared/*`.
 //
 // messages.json and channels.json are fetched at RUNTIME (`fetch()`), never
 // imported, so Vite's import graph never sees them. `scripts/copy-static.sh`

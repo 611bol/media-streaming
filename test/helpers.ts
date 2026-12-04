@@ -22,7 +22,7 @@ export const ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/,
 export const COMPOSE_PROJECT = "mediastreaming-test";
 export const COMPOSE_NETWORK = `${COMPOSE_PROJECT}_default`;
 export const COMPOSE_ARGS = ["compose", "-p", COMPOSE_PROJECT, "-f", "docker-compose.yml", "-f", "test/docker-compose.test.yml"];
-export const LISTEN = "http://localhost:18080";
+export const LISTEN = "https://127.0.0.1:18443";
 
 // The media server image, read from docker-compose.yml so a test can never
 // assert against a different image from the one production runs.
@@ -59,7 +59,11 @@ export async function fetchWithTimeout(url: string, timeoutMs: number): Promise<
 	try {
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), timeoutMs);
-		const res = await fetch(url, { signal: controller.signal });
+		const res = await fetch(url, {
+			signal: controller.signal,
+			// The local test stack may use a self-signed certificate.
+			tls: new URL(url).origin === LISTEN ? { rejectUnauthorized: false } : undefined,
+		});
 		clearTimeout(timeout);
 		return res;
 	} catch {
@@ -90,7 +94,7 @@ export function docker(args: string[]): Promise<{ output: string; status: number
 export async function bringUpStack(): Promise<void> {
 	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"]);
 	if (status !== 0) {
-		throw new Error("could not start the stack; is another copy already using :18080/:18443?");
+		throw new Error("could not start the stack; is another copy already using :18443?");
 	}
 	const up = await pollUntil(30, async () => (await fetchWithTimeout(`${LISTEN}/channels.json`, 2000))?.ok ?? false);
 	if (!up) throw new Error("the stack came up but never answered channels.json");

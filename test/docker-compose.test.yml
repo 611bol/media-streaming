@@ -45,5 +45,4 @@ services:
   caddy:
     container_name: caddy-test
     ports: !override
-      - "18080:8080"
-      - "18443:8443"
+      - "127.0.0.1:18443:443"

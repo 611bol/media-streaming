@@ -1,11 +1,15 @@
 ---
-status: accepted
+status: superseded
 date: 2026-08-28
 ---
 
 # Listeners are served over plain HTTP; TLS only where a browser demands it
 
-The Listen Page and its audio are served over **plain HTTP, with no certificate**. TLS is
+**Current deployment** uses one HTTPS origin on port 443 for the Listen Page at `/`,
+the Interpreter Page at `/interpreter`, LL-HLS, and WHIP. Both Listener and Interpreter
+devices must trust the certificate for the address they open.
+
+The original deployment served the Listen Page and its audio over **plain HTTP**. TLS was
 used only for the Broadcast Page, and only because browsers require it there.
 
 A future reader will look at an HTTPS-less page in 2026 and assume it is an oversight. It
@@ -33,7 +37,7 @@ Because on this network there is no cheap way to be trusted by ~50 unmanaged pho
 Plain HTTP has none of those failure modes. Access is controlled at the network layer
 instead, which is where it was always going to be controlled.
 
-## Consequences
+## Consequences of the original decision
 
 - Do not "fix" the missing HTTPS on the Listen Page. It is load-bearing.
 - MoQ is unusable for Listeners for exactly this reason — see

@@ -1,0 +1,14 @@
+{
+	admin off
+	auto_https disable_redirects
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+}
+
+https://{$SITE_HOST} {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		# Check public DNS when the site hostname has a private LAN override.
+		resolvers 1.1.1.1 1.0.0.1
+	}
+	import Caddyfile.routes
+}

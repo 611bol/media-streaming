@@ -15,5 +15,5 @@ dist/
 
 # Claude Workspaces
 .claude/worktrees/*
-# Per-machine Docker Compose settings (LAN_IP)
+# Per-machine Docker Compose settings and the production Cloudflare token.
 .env
