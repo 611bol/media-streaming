@@ -70,88 +70,6 @@ The containers carry everything else:
 The server does not need Bun or Node.js. Docker runs the build. A machine that runs
 `bun test` also needs Bun on the host. `.bun-version` pins the exact version.
 
-## Set up a development environment
-
-1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
-   macOS run `ipconfig getifaddr en0`.
-2. Create the certificate for the Broadcast Page. `getUserMedia` needs a secure context,
-   so this step is mandatory:
-
-   ```sh
-   mkcert -install
-   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
-     192.168.1.50 localhost 127.0.0.1
-   ```
-
-   Use your own IP address in place of `192.168.1.50`. `certs/` is git-ignored, so every
-   machine makes its own.
-3. Start the stack. Pass your LAN IP address in `LAN_IP`:
-
-   ```sh
-   LAN_IP=192.168.1.50 docker compose up -d
-   ```
-
-   The first start pulls the images and builds the pages. This takes a few minutes.
-4. Open the Listen Page at `http://localhost:8080/` and the Broadcast Page at
-   `https://localhost:8443/`.
-
-`web/` is not a bind mount. The `web-build` service compiles it into the `web_dist` volume,
-and Caddy serves only that. To see a page edit, rebuild:
-
-```sh
-docker compose up -d --force-recreate web-build caddy
-```
-
-`Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run
-`docker compose restart caddy`. After a change to `mediamtx.yml`, run
-`docker compose restart mediamtx`.
-
-To type-check without Docker Compose, run `bun install` and then `bun run typecheck`.
-
-## Verify the stack
-
-Push a test tone, when you need a Live Channel but have no Interpreter. The WHIP muxer
-rejects mono audio, so keep `-ac 2`:
-
-```sh
-docker run --rm --network media-streaming_default --entrypoint ffmpeg \
-  bluenviron/mediamtx:1-ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
-  -ac 2 -c:a libopus -b:a 32k -t 30 -f whip "http://mediamtx:8889/mandarin/whip"
-```
-
-Then read the playlist. A 200 with `CODECS="opus"` proves the whole chain works:
-
-```sh
-curl -sL http://localhost:8080/hls/mandarin/index.m3u8
-```
-
-Run the full suite. It validates the config, then exercises the stack end to end:
-
-```sh
-bun test
-```
-
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
-their container names. So they run beside a stack that is up for a service. `bun:test`
-runs every file serially in one process, so they never contend for those ports — never run
-this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
-
-Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
-and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
-`test/stack.test.ts` reads playlists through Caddy, as a phone does. `test/page.test.ts`
-drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
-`test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see
-`docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md` for why the browser-driving
-seam is two files. Every seam needs Bun on the host now (`.bun-version` pins the exact
-version). `test/page.test.ts` also needs `certs/`, and the pinned browser image it starts
-once.
-
-Validate a MediaMTX config change alone. The server exits at once on a bad config:
-
-```sh
-docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
-```
-
 ## Deploy
 
 The production server is a Linux or macOS machine on the church LAN with a static IP
@@ -408,6 +326,88 @@ about three times its value. Lower it for less lag. Raise it if phones stutter o
 access point.
 
 Budget about 53 kilobits per second for each Listener.
+
+## Set up a development environment
+
+1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
+   macOS run `ipconfig getifaddr en0`.
+2. Create the certificate for the Broadcast Page. `getUserMedia` needs a secure context,
+   so this step is mandatory:
+
+   ```sh
+   mkcert -install
+   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
+     192.168.1.50 localhost 127.0.0.1
+   ```
+
+   Use your own IP address in place of `192.168.1.50`. `certs/` is git-ignored, so every
+   machine makes its own.
+3. Start the stack. Pass your LAN IP address in `LAN_IP`:
+
+   ```sh
+   LAN_IP=192.168.1.50 docker compose up -d
+   ```
+
+   The first start pulls the images and builds the pages. This takes a few minutes.
+4. Open the Listen Page at `http://localhost:8080/` and the Broadcast Page at
+   `https://localhost:8443/`.
+
+`web/` is not a bind mount. The `web-build` service compiles it into the `web_dist` volume,
+and Caddy serves only that. To see a page edit, rebuild:
+
+```sh
+docker compose up -d --force-recreate web-build caddy
+```
+
+`Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run
+`docker compose restart caddy`. After a change to `mediamtx.yml`, run
+`docker compose restart mediamtx`.
+
+To type-check without Docker Compose, run `bun install` and then `bun run typecheck`.
+
+## Verify the stack
+
+Push a test tone, when you need a Live Channel but have no Interpreter. The WHIP muxer
+rejects mono audio, so keep `-ac 2`:
+
+```sh
+docker run --rm --network media-streaming_default --entrypoint ffmpeg \
+  bluenviron/mediamtx:1-ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+  -ac 2 -c:a libopus -b:a 32k -t 30 -f whip "http://mediamtx:8889/mandarin/whip"
+```
+
+Then read the playlist. A 200 with `CODECS="opus"` proves the whole chain works:
+
+```sh
+curl -sL http://localhost:8080/hls/mandarin/index.m3u8
+```
+
+Run the full suite. It validates the config, then exercises the stack end to end:
+
+```sh
+bun test
+```
+
+`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
+their container names. So they run beside a stack that is up for a service. `bun:test`
+runs every file serially in one process, so they never contend for those ports — never run
+this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
+
+Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
+and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
+`test/stack.test.ts` reads playlists through Caddy, as a phone does. `test/page.test.ts`
+drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
+`test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see
+`docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md` for why the browser-driving
+seam is two files. Every seam needs Bun on the host now (`.bun-version` pins the exact
+version). `test/page.test.ts` also needs `certs/`, and the pinned browser image it starts
+once.
+
+Validate a MediaMTX config change alone. The server exits at once on a bad config:
+
+```sh
+docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
+```
 
 ## Add a language
 
