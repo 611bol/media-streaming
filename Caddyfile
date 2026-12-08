@@ -1,8 +1,8 @@
 {
-	# We supply our own certificate and use non-standard ports, so Caddy's
-	# automatic ACME/Let's Encrypt machinery must be off. It would fail
-	# anyway: this server has no public DNS name.
-	auto_https off
+	# ACME is on for the Broadcast site only (the Listen site is http://, which
+	# automatic HTTPS skips). Nothing listens on port 80, so no redirects.
+	auto_https disable_redirects
+	email {$ACME_EMAIL}
 	admin off
 }
 
@@ -10,11 +10,13 @@
 # BROADCAST PAGE  —  https, interpreter Macs only
 #
 # HTTPS is mandatory here and nowhere else: getUserMedia only exists in
-# a secure context. Cert is a local CA (mkcert), whose root is installed
-# once on each of the three interpreter Macs.
+# a secure context. The hostname comes from .env, and the certificate is
+# Let's Encrypt over DNS-01 (ADR 0002). The `tls` block sits in the file
+# BROADCAST_TLS names. The test stack swaps in a self-signed one, and sets an
+# empty hostname so the site answers on any name.
 ################################################################
-https://:8443 {
-	tls /certs/broadcast.crt /certs/broadcast.key
+https://{$BROADCAST_HOST}:8443 {
+	import {$BROADCAST_TLS}
 
 	# WHIP is matched at the ROOT, not under a prefix, on purpose.
 	# A WHIP POST returns a Location header pointing at the session

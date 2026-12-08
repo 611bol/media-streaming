@@ -30,7 +30,10 @@ services:
     command: sh -c "bun install --frozen-lockfile && bun run build"
 
   caddy:
-    image: caddy:2-alpine
+    # Caddy built with the Cloudflare DNS module (caddy/Dockerfile), not the
+    # stock image, so it can get a certificate over DNS-01. See ADR 0002.
+    image: media-streaming-caddy:cloudflare
+    build: ./caddy
     container_name: caddy
     restart: unless-stopped
     depends_on:
@@ -38,8 +41,18 @@ services:
         condition: service_started
       web-build:
         condition: service_completed_successfully
+    environment:
+      # Read by the Caddyfile. All come from .env. Compose stops and names
+      # the key when one is empty.
+      BROADCAST_HOST: ${BROADCAST_HOST:?Set BROADCAST_HOST in .env (the Broadcast Page hostname)}
+      CF_API_TOKEN: ${CF_API_TOKEN:?Set CF_API_TOKEN in .env (Cloudflare token for DNS-01)}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env (Let's Encrypt account email)}
+      # Which file holds the Broadcast site's `tls` block. Production gets a
+      # certificate over DNS-01. The test overlay swaps in a self-signed one.
+      BROADCAST_TLS: /etc/caddy/tls-acme.caddy
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/tls-acme.caddy:/etc/caddy/tls-acme.caddy:ro
       # Vite's build output — dist/broadcast, dist/listen, dist/shared and
       # dist/assets — written by the web-build service above. This replaces
       # the direct ./web/broadcast, ./web/listen and ./web/shared bind mounts:
@@ -47,12 +60,14 @@ services:
       # raw source. The Caddyfile's routes are unchanged in shape; only what
       # sits behind `/srv` moved from the source tree to the build output.
       - web_dist:/srv:ro
-      - ./certs:/certs:ro
+      # The certificate and its renewal state live here.
       - caddy_data:/data
     ports:
-      - "8443:8443"   # Broadcast Page (HTTPS) — restrict to the interpreter
-                      # room subnet at the network layer, per Q7
-      - "8080:8080"   # Listen Page (HTTP) — the congregation
+      # Only the host side comes from .env. The container side is fixed,
+      # because the Caddyfile names it.
+      - "${BROADCAST_PORT:-8443}:8443"   # Broadcast Page (HTTPS) — restrict to the
+                                         # interpreter room subnet at the network layer
+      - "${LISTEN_PORT:-8080}:8080"      # Listen Page (HTTP) — the congregation
 
   mediamtx:
     # The -ffmpeg variant, not the base image. The Opus -> AAC transcode will
@@ -65,12 +80,10 @@ services:
       # The single most common failure in this project is this value being
       # wrong: WHIP publishing dies as a silent five-second DTLS timeout with
       # nothing useful in the logs. MTX_* env vars override mediamtx.yml, so
-      # each machine can set its own without editing tracked config:
-      #
-      #   LAN_IP=192.168.1.106 docker compose up -d
-      #
-      # The fallback is the production server's static IP in mediamtx.yml.
-      MTX_WEBRTCADDITIONALHOSTS: ${LAN_IP:-192.168.1.50}
+      # each machine can set its own without editing tracked config.
+      # It is required, and comes from .env. Compose stops and names the key
+      # when it is empty.
+      MTX_WEBRTCADDITIONALHOSTS: ${LAN_IP:?Set LAN_IP in .env (the server LAN address)}
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
       # Uncomment when recording is switched on (Q18):

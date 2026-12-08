@@ -103,9 +103,22 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **MediaMTX's HLS server issues a `cookieCheck` 302 whose `Location` is prefix-unaware.**
   The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
   listeners into the static file server and 404s.
-- **`certs/` holds an openssl self-signed placeholder**, generated only so the stack would
-  boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
-  Interpreter Mac.
+- **Deployment values live in `.env`, never in tracked files.** `.env.example` lists every
+  key. `BROADCAST_HOST`, `CF_API_TOKEN`, `ACME_EMAIL` and `LAN_IP` are required
+  (`${VAR:?}`), so Compose stops and names a missing key. `LISTEN_PORT` and
+  `BROADCAST_PORT` only change the *host* side of the port mappings; container ports and
+  the Caddyfile's site ports stay fixed.
+- **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
+  Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
+  (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
+  block from the file `$BROADCAST_TLS` names: `caddy/tls-acme.caddy` in production,
+  `test/tls-selfsigned.caddy` in the test overlay. The Listen site stays `http://` and
+  never asks for a certificate. The Cloudflare record must be "DNS only".
+- **The test stack never reads `.env`.** `COMPOSE_ARGS` in `test/helpers.ts` passes
+  `--env-file test/test.env`, and the overlay sets an empty `BROADCAST_HOST` (the site
+  answers on any name) and the self-signed `certs/` placeholder. `certs/` is git-ignored;
+  make the placeholder with openssl or `mkcert` before the first test run. Real Let's
+  Encrypt issuance is not tested; check it by hand on the production server.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
   beside it; then the Channel goes into `web/listen/channels.json`, whose `language` field
