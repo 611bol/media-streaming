@@ -290,7 +290,7 @@ const BROADCAST_BODY = `
 </div>
 <button id="golive" type="button" data-message="goLive" disabled></button>
 <button id="stop" type="button" data-message="stop" hidden></button>
-<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden></button>
+<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden><span id="mute-label"></span></button>
 <p id="muted-warning" role="alert" hidden></p>
 <p id="status" data-state="idle"></p>
 <p id="note"></p>

@@ -79,6 +79,37 @@
 
 	#stop { background: #b3261e; color: #fff; }
 
+	#mute {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 0.4rem;
+		width: 10rem;
+		height: 10rem;
+		margin: 1.25rem auto 0;
+		border-radius: 50%;
+		padding: 1rem;
+		font-size: 0.95rem;
+		color: #fff;
+	}
+
+	#mute[hidden] { display: none; }
+	#mute[data-state="muted"] { background: #1b7a3a; }
+	#mute[data-state="heard"] { background: #b3261e; }
+	#mute[data-state="muted"] .icon-heard { display: none; }
+	#mute[data-state="heard"] .icon-muted { display: none; }
+
+	#muted-warning {
+		margin-top: 0.75rem;
+		padding: 0.9rem;
+		border: 2px solid #b3261e;
+		border-radius: 0.4rem;
+		font-weight: 600;
+	}
+
+	#muted-warning[hidden] { display: none; }
+
 	#status {
 		margin-top: 1.25rem;
 		padding: 0.9rem;
@@ -151,6 +182,21 @@
 
 <button id="golive" type="button" data-message="goLive" disabled></button>
 <button id="stop" type="button" data-message="stop" hidden></button>
+
+<!-- Mute. Round, in the colours of a production room: green and crossed while
+     Muted, red while the Interpreter is heard. The words carry the state too,
+     so that nobody depends on a colour. The label is filled by the page. -->
+<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden>
+	<svg class="icon-muted" viewBox="0 0 24 24" width="40" height="40" aria-hidden="true">
+		<path fill="currentColor" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/>
+		<line x1="3" y1="3" x2="21" y2="21" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+	</svg>
+	<svg class="icon-heard" viewBox="0 0 24 24" width="40" height="40" aria-hidden="true">
+		<path fill="currentColor" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/>
+	</svg>
+	<span id="mute-label"></span>
+</button>
+<p id="muted-warning" role="alert" hidden></p>
 
 <p id="status" data-state="idle"></p>
 <p id="note"></p>

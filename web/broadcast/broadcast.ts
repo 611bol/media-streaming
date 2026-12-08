@@ -28,6 +28,13 @@ const OCCUPANCY_INTERVAL = 2000;
 // mid-service must not make the meter look like a dead input.
 const LEVEL_INTERVAL = 100;
 
+// The meter level (0 to 100) at which an Interpreter is taken to be speaking,
+// and how long that reading is held. Speech has gaps between words, and a
+// warning that flickered on each gap would be read as a fault. The hold keeps
+// the warning steady until the Interpreter has been quiet for a moment.
+const SPEECH_LEVEL = 15;
+const SPEECH_HOLD = 1500;
+
 // What this machine remembers, and where. Client-side only: ADR 0001 is about
 // server-side state, and a desk that is always the Mandarin desk should not
 // need setting up every week.
@@ -46,6 +53,9 @@ const el = {
 	note: required<HTMLElement>("#note"),
 	panel: required<HTMLElement>("#channel-panel"),
 	banner: required<HTMLElement>("#server-banner"),
+	mute: required<HTMLButtonElement>("#mute"),
+	muteLabel: required<HTMLElement>("#mute-label"),
+	warning: required<HTMLElement>("#muted-warning"),
 };
 
 // What one read of a Channel's playlist can mean. `live` is a 200 and `notLive`
@@ -72,6 +82,16 @@ interface AppState {
 	// global actually resolves here.
 	levelTimer: ReturnType<typeof setInterval> | null;
 	connection: RTCPeerConnection | null;
+	// The track the connection sends: a clone of the microphone's own track.
+	// Muting disables this clone and never the original, which the level meter
+	// reads. A disabled track reads as silence to everything downstream, so
+	// muting the original would blind the meter and the muted-speech warning.
+	sendTrack: MediaStreamTrack | null;
+	// Muted is a kind of Live. The session is up and the Channel is held, and
+	// the sending track sends silence.
+	muted: boolean;
+	// When the meter last read speech, in milliseconds; 0 for never.
+	speechAt: number;
 	sessionUrl: string | null;
 	live: boolean;
 	starting: boolean;
@@ -101,6 +121,9 @@ const state: AppState = {
 	silence: null,
 	levelTimer: null,
 	connection: null,
+	sendTrack: null,
+	muted: true,
+	speechAt: 0,
 	sessionUrl: null,
 	live: false,
 	starting: false,
@@ -154,6 +177,15 @@ function render(): void {
 	el.banner.hidden = !state.serverDown;
 	el.banner.textContent = t("broadcastServerDown");
 
+	// The button is a toggle. Its state is in its colour, its icon, its words,
+	// and `aria-pressed`, which is true while Muted.
+	el.mute.hidden = !state.live;
+	el.mute.dataset.state = state.muted ? "muted" : "heard";
+	el.mute.setAttribute("aria-pressed", String(state.muted));
+	el.muteLabel.textContent = t(state.muted ? "broadcastMuteMuted" : "broadcastMuteHeard");
+	el.warning.textContent = t("broadcastMutedSpeech");
+	renderWarning();
+
 	el.status.textContent = t(state.message);
 	el.status.dataset.state = state.live ? "live" : "idle";
 
@@ -162,6 +194,12 @@ function render(): void {
 	el.note.textContent = state.occupied && !state.live ? t("recoveryNote") : "";
 
 	renderPanel();
+}
+
+// The warning shows while the Interpreter is Muted and the meter has read
+// speech lately. Unmuting clears it at once, because it asks the state first.
+function renderWarning(): void {
+	el.warning.hidden = !(state.live && state.muted && Date.now() - state.speechAt < SPEECH_HOLD);
 }
 
 const PANEL_WORDS: Record<ChannelStatus, MessageKey> = {
@@ -307,7 +345,15 @@ async function useInput(deviceId: string | null): Promise<void> {
 	// While Live, changing input must not interrupt the broadcast, so the track
 	// is swapped inside the existing connection rather than reconnecting.
 	const sender = state.connection?.getSenders().find((one) => one.track?.kind === "audio");
-	if (sender) await sender.replaceTrack(stream.getAudioTracks()[0]);
+	if (sender) {
+		// The new input joins the connection as a clone, in the state the
+		// Interpreter left the button in. A change of input must never unmute.
+		const sendTrack = stream.getAudioTracks()[0].clone();
+		sendTrack.enabled = !state.muted;
+		await sender.replaceTrack(sendTrack);
+		state.sendTrack?.stop();
+		state.sendTrack = sendTrack;
+	}
 
 	for (const track of state.stream?.getTracks() ?? []) track.stop();
 	state.stream = stream;
@@ -389,6 +435,8 @@ function meter(stream: MediaStream): void {
 		const level = Math.min(100, Math.round(Math.sqrt(sum / samples.length) * 300));
 		el.level.dataset.level = String(level);
 		el.levelFill.style.width = `${level}%`;
+		if (level >= SPEECH_LEVEL) state.speechAt = Date.now();
+		renderWarning();
 	}, LEVEL_INTERVAL);
 }
 
@@ -495,7 +543,13 @@ async function goLive(): Promise<void> {
 	});
 
 	try {
-		connection.addTrack(state.stream.getAudioTracks()[0], state.stream);
+		// Going Live starts Muted. The track is disabled before it is added, so
+		// not one frame of the room reaches the Channel before the Interpreter
+		// chooses to be heard.
+		state.muted = true;
+		state.sendTrack = state.stream.getAudioTracks()[0].clone();
+		state.sendTrack.enabled = false;
+		connection.addTrack(state.sendTrack, state.stream);
 		await connection.setLocalDescription(await connection.createOffer());
 		await gathered(connection);
 
@@ -531,7 +585,7 @@ async function goLive(): Promise<void> {
 
 		state.live = true;
 		state.starting = false;
-		say("statusLive");
+		say("broadcastStatusMuted");
 	} catch {
 		teardown();
 		state.starting = false;
@@ -539,8 +593,21 @@ async function goLive(): Promise<void> {
 	}
 }
 
+// Mute and unmute only enable and disable the sending track. The WebRTC
+// session stays up and the media server keeps the path, so unmuting is
+// instant and nobody waits for a reconnect.
+function toggleMute(): void {
+	if (!state.live || !state.sendTrack) return;
+	state.muted = !state.muted;
+	state.sendTrack.enabled = !state.muted;
+	say(state.muted ? "broadcastStatusMuted" : "statusLive");
+}
+
 function teardown(): void {
 	state.live = false;
+	state.muted = true;
+	state.sendTrack?.stop();
+	state.sendTrack = null;
 	state.sessionUrl = null;
 	if (state.connection) {
 		state.connection.close();
@@ -572,6 +639,7 @@ window.addEventListener("pagehide", () => {
 
 el.goLive.addEventListener("click", goLive);
 el.stop.addEventListener("click", stop);
+el.mute.addEventListener("click", toggleMute);
 
 async function start(): Promise<void> {
 	state.messages = await loadMessages();
