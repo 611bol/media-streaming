@@ -265,18 +265,42 @@ from publish to initialisation segment.
 words it shows and the code that picks a language. An Interpreter picks an input, watches
 a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
 and the interface language on that machine. `test/page.test.ts` drives a real browser
-against the running stack and proves the parts that need one — the level meter, and that a
-browser publisher starts the AAC transcode; `test/page-ui.test.ts` proves the rest,
+against the running stack and proves the parts that need one — the level meter, that a browser
+publisher starts the AAC transcode, and mute (its Chrome containers are given a loud WAV as
+the fake microphone, because the default fake device is silent in headless Chrome); `test/page-ui.test.ts` proves the rest,
 including the occupied-Channel button and message below.
 
-Two things about it are worth knowing before changing it:
+Four things about it are worth knowing before changing it:
 
+- **Going Live starts Muted, and mute is client-side only.** One round button toggles it:
+  green with a crossed microphone while Muted, red with a microphone while the Interpreter
+  is heard, each with a text label, and `aria-pressed` is true while Muted. Muting disables
+  the outgoing audio track. The WebRTC session stays up, MediaMTX keeps the path, the
+  playlist keeps answering `200`, and the AAC transcode keeps running — MediaMTX never
+  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). The page sends a
+  **clone** of the microphone track and mutes the clone. The level meter reads the
+  original. A disabled track reads as silence, so muting the original would blind the
+  meter. A change of input while Live joins the connection in whatever state the button
+  is in, and never unmutes. While Muted, if the meter shows speech (level 15 or more, held
+  1.5 s so gaps between words do not flicker it), a warning says the congregation cannot
+  hear. Unmuting clears it at once. Only the Interpreter's own browser knows about a mute:
+  the panel below cannot show another Channel as Muted. That needs the later status service.
+- **The page tells the media server being down apart from a Channel being free.** The
+  playlist poll reads `200` as Live, `404` as not Live, `5xx` as *the media server is not
+  responding*, and no answer at all as unknown. A `5xx` is never read as free: a banner
+  says the server is not responding, and the go-live button is disabled until it
+  recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
+  and is not a management panel. One poll every two seconds reads all six playlists, and
+  it keeps running while the Interpreter is Live, so a colleague's dropped Channel shows.
+  The banner is tested against a real `502`, by stopping `mediamtx-test` (and always
+  starting it again).
 - **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
   `mediamtx.yml`, so MediaMTX refuses a second publisher outright. The page matches that:
   on an occupied Channel the go-live button is disabled and the page says *"Someone is
   already broadcasting on this channel. If you wish to broadcast, you have to request them
   to end their session first."* Occupancy is read by polling `/hls/<channel>/index.m3u8`
-  on the page's own `:8443` origin — 200 means occupied, 404 means free — which needs no
+  on the page's own `:8443` origin — 200 means occupied, 404 means free (a `5xx` means
+  neither; see above) — which needs no
   control-API exposure, so ADR 0004 is untouched. It is **advisory**: the playlist appears
   slightly after a publisher starts and lingers briefly after one drops. The real
   enforcement is `overridePublisher: false`; the poll only drives the UI.
