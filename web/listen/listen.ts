@@ -30,6 +30,7 @@ import {
 } from "../shared/i18n";
 import type { Language, MessageKey, Messages } from "../shared/i18n";
 import { required } from "../shared/dom";
+import { channelName, channelStatus } from "../shared/channel";
 import type { Channel } from "../shared/channel";
 import type Hls from "hls.js";
 
@@ -70,6 +71,13 @@ const el = {
 // it.
 type Phase = "idle" | "connecting" | "playing" | "blocked" | "notBroadcasting" | "offline";
 
+// The two sections of the Channel List.
+type Section = "live" | "rest";
+
+function sectionOf(live: boolean): Section {
+	return live ? "live" : "rest";
+}
+
 // Everything the page knows. `phase` is the one fact the whole page turns on,
 // and render() is the only thing that reads it.
 const state = {
@@ -98,13 +106,13 @@ const state = {
 	// What the page last heard about each Channel's own playlist. A Channel with
 	// no entry has not been heard from, and is shown as not Live.
 	live: new Map<string, boolean>(),
-	// False until the first round of questions about the list has been answered
-	// or has failed, so the page does not claim "nothing is Live" before it has
-	// asked.
+	// False until the server has answered one question about the list, so the
+	// page does not claim "nothing is Live" before it has heard anything. A
+	// phone that cannot reach the server leaves it false.
 	polled: false,
-	// Whether the chosen Channel was Live when the Listener chose it, which is
-	// the section it stays in for as long as it is chosen. null: not yet known.
-	pinned: null as boolean | null,
+	// The section the chosen Channel was in when the Listener chose it, which is
+	// where it stays for as long as it is chosen. null: not yet known.
+	pinned: null as Section | null,
 	// True while a round of questions about the list is in flight.
 	listAsking: false,
 	// The sections as last drawn, so a poll that changes nothing moves nothing.
@@ -152,9 +160,7 @@ function chosenChannel(): Channel | null {
 // translation table carries the page's own words and must not restate them.
 function channelLabel(channel: Channel | null): string {
 	if (!channel) return "";
-	return channel.labelEn && channel.labelEn !== channel.label
-		? `${channel.label} (${channel.labelEn})`
-		: channel.label;
+	return channelName(channel);
 }
 
 function render(): void {
@@ -194,14 +200,14 @@ function render(): void {
 // The chosen Channel is pinned. It stays in the section it was in when it was
 // chosen, so the screen a Listener is reading never moves away from them, and
 // its own wait, message and retry schedule carry on as they always did.
-function isShownLive(channel: Channel): boolean {
-	if (channel.id === state.channel) return state.pinned ?? false;
+function isShownInLive(channel: Channel): boolean {
+	if (channel.id === state.channel) return state.pinned === "live";
 	return state.live.get(channel.id) ?? false;
 }
 
 function renderChannelList(): void {
-	const live = state.channels.filter(isShownLive);
-	const rest = state.channels.filter((channel) => !isShownLive(channel));
+	const live = state.channels.filter(isShownInLive);
+	const rest = state.channels.filter((channel) => !isShownInLive(channel));
 
 	const layout = `${live.map((c) => c.id).join(",")}|${rest.map((c) => c.id).join(",")}`;
 	if (layout !== state.layout) {
@@ -216,26 +222,26 @@ function renderChannelList(): void {
 }
 
 // One round of questions about every Channel, as often as LIST_POLL says and
-// only while the list is on screen. The chosen Channel is left out: it is
-// pinned, and ask() already asks about it. A request that gets no answer at all
-// leaves that Channel as it was, so a walk past a thick wall does not empty the
-// list; any answer that is not a 200, a 5xx included, is "not Live".
+// only while the list is on screen. The chosen Channel is asked about too, so
+// that what the page knows of it stays fresh; it is pinned, so it does not
+// move. A request that gets no answer at all leaves that Channel as it was, so
+// a walk past a thick wall does not empty the list. `polled` waits for a real
+// answer for the same reason.
 async function askAboutList(): Promise<void> {
 	if (state.listAsking || !state.showChannelList) return;
 	state.listAsking = true;
 	try {
 		await Promise.all(
-			state.channels
-				.filter((channel) => channel.id !== state.channel)
-				.map(async (channel) => {
-					const live = await channelIsLive(channel.id);
-					if (live !== null) state.live.set(channel.id, live);
-				}),
+			state.channels.map(async (channel) => {
+				const live = await channelIsLive(channel.id);
+				if (live === null) return;
+				state.live.set(channel.id, live);
+				state.polled = true;
+			}),
 		);
 	} finally {
 		state.listAsking = false;
 	}
-	state.polled = true;
 	render();
 }
 
@@ -350,7 +356,11 @@ function chooseChannel(id: string): void {
 
 	const changed = state.channel !== id;
 	state.channel = id;
-	if (changed) state.pinned = state.live.get(id) ?? null;
+	// Every tap is a fresh choice, the same Channel again included: the Listener
+	// may have come back from "choose a different channel" long after the
+	// Channel's section changed.
+	const heard = state.live.get(id);
+	state.pinned = heard === undefined ? null : sectionOf(heard);
 	reflectChannelInAddress(id);
 
 	if (!state.languageChosen && channel.language) useLanguage(channel.language);
@@ -478,14 +488,12 @@ function detach(): void {
 // call for opposite responses — wait, or go and fix your phone — so the page
 // must never report one when it means the other.
 //
-// Returns true for Live, false for not Live, and null for could not ask.
+// Returns true for Live, false for not Live (a 5xx included: Listeners have no
+// "server down" state), and null for could not ask.
 async function channelIsLive(channel: string): Promise<boolean | null> {
-	try {
-		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
-		return response.ok;
-	} catch {
-		return null;
-	}
+	const status = await channelStatus(channel);
+	if (status === "unknown") return null;
+	return status === "live";
 }
 
 function setPhase(phase: Phase): void {
@@ -526,7 +534,7 @@ async function ask(): Promise<void> {
 	// its first answer fixes it.
 	if (live !== null) {
 		state.live.set(asked, live);
-		if (state.pinned === null) state.pinned = live;
+		if (state.pinned === null) state.pinned = sectionOf(live);
 	}
 
 	if (live === true) {

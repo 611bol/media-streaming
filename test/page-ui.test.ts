@@ -856,6 +856,61 @@ describe("the Listen Page shows Live Channels first", () => {
 	);
 
 	test(
+		"a phone that is offline when the page opens does not claim that no translation has started",
+		async () => {
+			let say: "unreachable" | number = "unreachable";
+			const restore = standInFor(() => say);
+			try {
+				await openListenPage();
+				// Long enough for the first ask and one more poll.
+				await new Promise((resolve) => setTimeout(resolve, 5000));
+				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+				expect(document.querySelector<HTMLElement>("#otherChannels")!.hidden).toBe(true);
+
+				// The network returns and the server says nothing is Live.
+				say = 404;
+				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message once the server answered");
+				expect(text("#noneLive")).toContain("No translation has started yet");
+			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"tapping the same Channel again, after it went Live, puts it in the Live section",
+		async () => {
+			let english = 404;
+			const restore = standInFor((channel) => (channel === "english" ? english : 404));
+			try {
+				await openListenPage();
+				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+				tapChannel("english");
+				await waitFor(
+					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+					30000,
+					"the not-broadcasting wait",
+				);
+				expect(collapsedSection()).toContain("english");
+
+				// The Channel goes Live. The chosen Channel stays where it was
+				// pinned, as before.
+				english = 200;
+				await new Promise((resolve) => setTimeout(resolve, 7000));
+
+				// The same tap again is a fresh choice: it takes its section
+				// from what the page last heard.
+				tapChannel("english");
+				expect(liveSection()).toContain("english");
+			} finally {
+				restore();
+			}
+		},
+		90000,
+	);
+
+	test(
 		"the page polls the list only while the list is on screen",
 		async () => {
 			const tracked = trackFetches();

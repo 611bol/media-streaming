@@ -10,7 +10,8 @@
 import { FALLBACK, applyTranslations, bestLanguage, loadMessages, translator } from "../shared/i18n";
 import type { Language, MessageKey, Messages } from "../shared/i18n";
 import { required } from "../shared/dom";
-import type { Channel } from "../shared/channel";
+import { channelName, channelStatus } from "../shared/channel";
+import type { Channel, ChannelStatus } from "../shared/channel";
 
 // How often the page asks whether each Channel is Live. Two seconds is short
 // enough that an Interpreter waiting for a colleague to stop sees the button
@@ -21,7 +22,7 @@ import type { Channel } from "../shared/channel";
 // while its own Interpreter is Live, so the panel stays true. So a Broadcast
 // Page left open all morning is the loudest thing in that log. That is log
 // volume, not load.
-const OCCUPANCY_INTERVAL = 2000;
+const STATUS_INTERVAL = 2000;
 
 // How often the level meter is read. A meter driven by requestAnimationFrame
 // stops when the tab is not visible, and an Interpreter minimising the window
@@ -57,12 +58,6 @@ const el = {
 	muteLabel: required<HTMLElement>("#mute-label"),
 	warning: required<HTMLElement>("#muted-warning"),
 };
-
-// What one read of a Channel's playlist can mean. `live` is a 200 and `notLive`
-// is a 404. `down` is a 5xx: the media server is not responding properly, which
-// says nothing about the Channel. `unknown` is everything else, including no
-// answer at all. Only `notLive` may ever be read as "free".
-type ChannelStatus = "live" | "notLive" | "down" | "unknown";
 
 interface AppState {
 	messages: Messages | null;
@@ -202,19 +197,25 @@ function renderWarning(): void {
 	el.warning.hidden = !(state.live && state.muted && Date.now() - state.speechAt < SPEECH_HOLD);
 }
 
-const PANEL_WORDS: Record<ChannelStatus, MessageKey> = {
+type PanelStatus = "live" | "notLive" | "unknown";
+
+const PANEL_WORDS: Record<PanelStatus, MessageKey> = {
 	live: "broadcastPanelLive",
 	notLive: "broadcastPanelNotLive",
-	down: "broadcastPanelUnknown",
 	unknown: "broadcastPanelUnknown",
 };
+
+// A 5xx says nothing about a Channel, so the panel shows it as unknown.
+function panelStatusOf(status: ChannelStatus): PanelStatus {
+	return status === "down" ? "unknown" : status;
+}
 
 // The panel shows what the last poll found on every Channel. A Channel the
 // poll has not reached yet reads as unknown, never as not Live.
 function renderPanel(): void {
 	for (const row of el.panel.querySelectorAll<HTMLElement>("li[data-channel]")) {
-		const status = state.statuses[row.dataset.channel as string] ?? "unknown";
-		row.dataset.status = status === "down" ? "unknown" : status;
+		const status = panelStatusOf(state.statuses[row.dataset.channel as string] ?? "unknown");
+		row.dataset.status = status;
 		row.querySelector(".panel-status")!.textContent = state.translate(PANEL_WORDS[status]);
 	}
 }
@@ -274,12 +275,6 @@ function fillLanguages(): void {
 }
 
 // --- the Channels -------------------------------------------------------
-
-function channelName(channel: Channel): string {
-	return channel.labelEn && channel.labelEn !== channel.label
-		? `${channel.label} (${channel.labelEn})`
-		: channel.label;
-}
 
 async function fillChannels(): Promise<void> {
 	const response = await fetch("/channels.json", { cache: "no-store" });
@@ -442,20 +437,6 @@ function meter(stream: MediaStream): void {
 
 // --- whether each Channel is Live ---------------------------------------
 
-async function statusOf(channel: string): Promise<ChannelStatus> {
-	try {
-		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
-		if (response.ok) return "live";
-		if (response.status === 404) return "notLive";
-		if (response.status >= 500) return "down";
-		return "unknown";
-	} catch {
-		// The page could not ask. It must not claim a Channel is free, and it
-		// must not claim it is occupied either.
-		return "unknown";
-	}
-}
-
 // Read from each Channel's own playlist on this page's own origin, not from
 // the control API, so ADR 0004 is untouched and no control API is exposed. A
 // 200 means Live and a 404 means not Live.
@@ -468,9 +449,21 @@ async function statusOf(channel: string): Promise<ChannelStatus> {
 // One poll reads all six Channels: the panel shows them all, and the selected
 // one is the Channel whose answer decides whether the go-live button is
 // enabled.
-async function refreshStatuses(): Promise<void> {
+// The poll now in flight, if any. A slow poll must not overlap the next one:
+// two in flight could answer out of order, and an older answer would
+// overwrite a newer one. A caller that arrives meanwhile shares this poll.
+let statusPoll: Promise<void> | null = null;
+
+function refreshStatuses(): Promise<void> {
+	statusPoll ??= pollStatuses().finally(() => {
+		statusPoll = null;
+	});
+	return statusPoll;
+}
+
+async function pollStatuses(): Promise<void> {
 	const ids = state.channels.map((channel) => channel.id);
-	const answers = await Promise.all(ids.map(statusOf));
+	const answers = await Promise.all(ids.map(channelStatus));
 	ids.forEach((id, index) => {
 		state.statuses[id] = answers[index];
 	});
@@ -570,6 +563,9 @@ async function goLive(): Promise<void> {
 			// the two things happened.
 			teardown();
 			state.starting = false;
+			// A poll already in flight began before the refusal, so wait it out
+			// and read again.
+			await statusPoll;
 			await refreshStatuses();
 			if (!state.occupied) say("connectionFailed");
 			return;
@@ -661,7 +657,7 @@ async function start(): Promise<void> {
 
 	say("statusIdle");
 	await refreshStatuses();
-	setInterval(refreshStatuses, OCCUPANCY_INTERVAL);
+	setInterval(refreshStatuses, STATUS_INTERVAL);
 }
 
 start().catch(() => say("channelsUnavailable"));
