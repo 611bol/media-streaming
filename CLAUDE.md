@@ -103,9 +103,24 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **MediaMTX's HLS server issues a `cookieCheck` 302 whose `Location` is prefix-unaware.**
   The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
   listeners into the static file server and 404s.
-- **`certs/` holds an openssl self-signed placeholder**, generated only so the stack would
-  boot. Real use needs a `mkcert` local-CA certificate with its root installed on each
-  Interpreter Mac.
+- **Deployment values live in `.env`, never in tracked files.** `.env.example` lists every
+  key. `BROADCAST_HOST`, `CF_API_TOKEN`, `ACME_EMAIL` and `LAN_IP` are required
+  (`${VAR:?}`), so Compose stops and names a missing key. `LISTEN_PORT` and
+  `BROADCAST_PORT` only change the *host* side of the port mappings; container ports and
+  the Caddyfile's site ports stay fixed.
+- **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
+  Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
+  (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
+  block from the file `$BROADCAST_TLS` names: `caddy/tls-acme.caddy` in production,
+  `test/tls-selfsigned.caddy` in the test overlay. The Listen site stays `http://` and
+  never asks for a certificate. The Cloudflare record must be "DNS only".
+- **The test stack never reads `.env`.** `COMPOSE_ARGS` in `test/helpers.ts` passes
+  `--env-file test/test.env`, and the overlay sets an empty `BROADCAST_HOST` (the site
+  answers on any name) and the self-signed `certs/` placeholder. `certs/` is git-ignored;
+  the test files make the placeholder with openssl when it is missing (`prepareStack()` in
+  `test/helpers.ts`, which also builds the images first, so the ~100 s xcaddy build never
+  runs inside a test hook's timer). Real Let's
+  Encrypt issuance is not tested; check it by hand on the production server.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
   beside it; then the Channel goes into `web/listen/channels.json`, whose `language` field
@@ -265,18 +280,45 @@ from publish to initialisation segment.
 words it shows and the code that picks a language. An Interpreter picks an input, watches
 a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
 and the interface language on that machine. `test/page.test.ts` drives a real browser
-against the running stack and proves the parts that need one — the level meter, and that a
-browser publisher starts the AAC transcode; `test/page-ui.test.ts` proves the rest,
+against the running stack and proves the parts that need one — the level meter, that a browser
+publisher starts the AAC transcode, and mute (its Chrome containers are given a loud WAV as
+the fake microphone, because the default fake device is silent in headless Chrome); `test/page-ui.test.ts` proves the rest,
 including the occupied-Channel button and message below.
 
-Two things about it are worth knowing before changing it:
+Four things about it are worth knowing before changing it:
 
+- **Going Live starts Muted, and mute is client-side only.** One round button toggles it:
+  green with a crossed microphone while Muted, red with a microphone while the Interpreter
+  is heard, each with a text label, and `aria-pressed` is true while Muted. Muting disables
+  the outgoing audio track. The WebRTC session stays up, MediaMTX keeps the path, the
+  playlist keeps answering `200`, and the AAC transcode keeps running — MediaMTX never
+  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). Toggling the mute is tested in
+  `test/page.test.ts`, because HappyDOM has no WebRTC; `test/page-ui.test.ts` checks only the
+  button's initial markup. That same test also covers a Listener hearing silence while Muted,
+  then the Interpreter once unmuted, by reading the level of the decoded audio. The page sends a
+  **clone** of the microphone track and mutes the clone. The level meter reads the
+  original. A disabled track reads as silence, so muting the original would blind the
+  meter. A change of input while Live joins the connection in whatever state the button
+  is in, and never unmutes. While Muted, if the meter shows speech (level 15 or more, held
+  1.5 s so gaps between words do not flicker it), a warning says the congregation cannot
+  hear. Unmuting clears it at once. Only the Interpreter's own browser knows about a mute:
+  the panel below cannot show another Channel as Muted. That needs the later status service.
+- **The page tells the media server being down apart from a Channel being free.** The
+  playlist poll reads `200` as Live, `404` as not Live, `5xx` as *the media server is not
+  responding*, and no answer at all as unknown. A `5xx` is never read as free: a banner
+  says the server is not responding, and the go-live button is disabled until it
+  recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
+  and is not a management panel. One poll every two seconds reads all six playlists, and
+  it keeps running while the Interpreter is Live, so a colleague's dropped Channel shows.
+  The banner is tested against a real `502`, by stopping `mediamtx-test` (and always
+  starting it again).
 - **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
   `mediamtx.yml`, so MediaMTX refuses a second publisher outright. The page matches that:
   on an occupied Channel the go-live button is disabled and the page says *"Someone is
   already broadcasting on this channel. If you wish to broadcast, you have to request them
   to end their session first."* Occupancy is read by polling `/hls/<channel>/index.m3u8`
-  on the page's own `:8443` origin — 200 means occupied, 404 means free — which needs no
+  on the page's own `:8443` origin — 200 means occupied, 404 means free (a `5xx` means
+  neither; see above) — which needs no
   control-API exposure, so ADR 0004 is untouched. It is **advisory**: the playlist appears
   slightly after a publisher starts and lingers briefly after one drops. The real
   enforcement is `overridePublisher: false`; the poll only drives the UI.
@@ -291,7 +333,7 @@ proves that both failure states are distinguishable and that the retry schedule 
 this file says — see ADR 0007 for why audio playback and everything else split across two
 files.
 
-Five things about it are worth knowing before changing it:
+Six things about it are worth knowing before changing it:
 
 - **It plays `<channel>-aac`, and reads liveness from `<channel>`.** Every Listener plays
   the AAC encoding on every device (ADR 0006); a Channel is Live when an Interpreter is
@@ -313,6 +355,16 @@ Five things about it are worth knowing before changing it:
   open.** A manual retry resets it to 2s, because a tap means somebody is watching and
   expects the next attempt to be prompt. `test/page-ui.test.ts` asserts those numbers, so
   the spec and the code cannot drift apart.
+
+- **Live Channels are listed first; the rest sit in a collapsed `<details>` labelled with
+  their count.** While the Channel List is visible the page asks `/hls/<channel>/index.m3u8`
+  for all six Channels every `LIST_POLL` (3) seconds. A `200` is Live and any other status,
+  a `5xx` included, is not Live: Listeners have no "server down" state. A request that gets
+  no answer leaves that Channel where it was. When the list is hidden (a link that named a
+  Channel) only that Channel is polled. The chosen Channel is **pinned** to the section it
+  was in when chosen, so the screen does not move under a Listener; its "Not broadcasting"
+  message and retry schedule are unchanged. Each section keeps Channel List order. Liveness
+  still comes from the Channel's own path, never from `-aac`.
 
 Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
 language. The tag comes from `channels.json`, which keeps the Channel List the only list.

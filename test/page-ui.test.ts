@@ -69,7 +69,10 @@ await GlobalRegistrator.register({
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack } from "./helpers";
+import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+
+// Certs and images are made before any hook timer starts (see helpers.ts).
+await prepareStack();
 
 // A fetch that gives up after timeoutMs, resolving null on any failure —
 // the same shape as helpers.ts's own fetchWithTimeout, but built on the
@@ -259,7 +262,14 @@ const LISTEN_BODY = `
 <button id="chooseDifferent" type="button" data-message="chooseDifferentLanguage" hidden></button>
 <div id="channelListSection">
 	<h2 data-message="chooseChannel"></h2>
-	<ul id="channels"></ul>
+	<div id="channels">
+		<p id="noneLive" data-message="listenNoneLive" hidden></p>
+		<ul id="liveChannels"></ul>
+		<details id="otherChannels" hidden>
+			<summary id="otherChannelsLabel"></summary>
+			<ul id="notLiveChannels"></ul>
+		</details>
+	</div>
 </div>
 <p id="status" data-state="idle" aria-live="polite"></p>
 <p id="countdown" aria-live="polite" hidden></p>
@@ -290,8 +300,15 @@ const BROADCAST_BODY = `
 </div>
 <button id="golive" type="button" data-message="goLive" disabled></button>
 <button id="stop" type="button" data-message="stop" hidden></button>
+<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden><span id="mute-label"></span></button>
+<p id="muted-warning" role="alert" hidden></p>
 <p id="status" data-state="idle"></p>
 <p id="note"></p>
+<p id="server-banner" role="alert" hidden></p>
+<section>
+	<h2 data-message="broadcastPanelHeading"></h2>
+	<ul id="channel-panel"></ul>
+</section>
 `;
 
 // Every URL a page instance asked for, resolved to an absolute URL exactly as
@@ -379,6 +396,21 @@ function choose(selector: string, value: string): void {
 	el.value = value;
 	el.dispatchEvent(new Event("change", { bubbles: true }));
 }
+
+describe("the Broadcast Page's mute button, before anyone is Live", () => {
+	// Toggling a mute needs a WebRTC session, which HappyDOM does not have, so
+	// test/page.test.ts covers that against a real browser. What HappyDOM can
+	// check is the markup the page is served with. This reads the real
+	// index.html, not the copy in BROADCAST_BODY.
+	test("is hidden, and says Muted for assistive technology, until the Interpreter goes Live", () => {
+		const page = document.createElement("div");
+		page.innerHTML = readFileSync(`${ROOT}/web/broadcast/index.html`, "utf8");
+		const button = page.querySelector<HTMLButtonElement>("#mute")!;
+		expect(button.hidden).toBe(true);
+		expect(button.getAttribute("aria-pressed")).toBe("true");
+		expect(button.dataset.state).toBe("muted");
+	});
+});
 
 describe("the translations", () => {
 	// This scenario needs no HappyDOM and no stack at all: it is a plain read
@@ -691,3 +723,344 @@ describe("the Listen Page and the Broadcast Page", () => {
 		60000,
 	);
 });
+
+
+// --- Listen Page: Live Channels first (issue #32) ---------------------------
+//
+// A Listener who opens the page sees the Channels that are Live at the top and
+// the rest in a collapsed section. Every assertion below is about what is on
+// the screen: which Channel is in which section, in what order, with what
+// words. Liveness is made real with the ffmpeg test tone where it can be, and
+// answered by a stand-in for the one case a tone cannot make (a 5xx, and a
+// phone that cannot reach the server at all).
+
+const LIVE_FIRST_TONE = "mediastreaming-page-ui-live-first-tone";
+
+function idsIn(selector: string): string[] {
+	return Array.from(document.querySelectorAll<HTMLButtonElement>(`${selector} button`)).map((b) => b.dataset.channel!);
+}
+
+const liveSection = (): string[] => idsIn("#liveChannels");
+const collapsedSection = (): string[] => idsIn("#notLiveChannels");
+const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
+const sectionIsOpen = (): boolean => document.querySelector<HTMLDetailsElement>("#otherChannels")!.open;
+
+// Answer the playlist of the named Channels as Live (200), another with a
+// status, and the rest as the real server would. `answer` is read on every
+// request, so a scenario changes what a Listener's phone hears mid-test.
+function standInFor(answer: (channel: string) => number | "unreachable" | "real"): () => void {
+	const real = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const match = new URL(raw, location.href).pathname.match(/^\/hls\/([a-z]+)\/index\.m3u8$/);
+		if (match) {
+			const said = answer(match[1]);
+			if (said === "unreachable") throw new TypeError("network request failed (simulated)");
+			if (said !== "real") return new Response(said === 200 ? "#EXTM3U\n" : "", { status: said });
+		}
+		return real(input as any, init);
+	}) as typeof fetch;
+	return () => {
+		globalThis.fetch = real;
+	};
+}
+
+describe("the Listen Page shows Live Channels first", () => {
+	beforeAll(async () => {
+		await bringUpTestStack();
+	}, 120000);
+
+	afterAll(async () => {
+		await docker(["rm", "-f", LIVE_FIRST_TONE]);
+		await tearDownStack();
+	}, 60000);
+
+	afterEach(async () => {
+		await window.happyDOM.abort().catch(() => {});
+	});
+
+	test(
+		"with nothing Live, the page says so and keeps every Channel in the collapsed section, in Channel List order",
+		async () => {
+			await openListenPage();
+			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message");
+
+			expect(text("#noneLive")).toContain("No translation has started yet");
+			expect(liveSection()).toEqual([]);
+			expect(collapsedSection().join(",")).toBe(CHANNEL_LIST);
+			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (6)");
+			// Collapsed until a Listener opens it.
+			expect(sectionIsOpen()).toBe(false);
+
+			// The same words in the Listener's own language.
+			choose("#language", "ja");
+			expect(text("#noneLive")).not.toContain("No translation has started yet");
+			expect(text("#noneLive")).not.toBe("");
+			expect(text("#otherChannelsLabel")).not.toContain("Not broadcasting yet");
+			expect(text("#otherChannelsLabel")).toContain("6");
+		},
+		60000,
+	);
+
+	test(
+		"a Channel moves to the top when it goes Live, with no reload, and a Listener who tapped it keeps their place when it stops",
+		async () => {
+			await openListenPage();
+			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+
+			await docker(["rm", "-f", LIVE_FIRST_TONE]);
+			await startTone(LIVE_FIRST_TONE, "english", 90);
+			await waitFor(() => liveSection().join(",") === "english", 60000, "english to appear at the top");
+
+			expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+			expect(collapsedSection().join(",")).toBe("mandarin,cantonese,tagalog,indonesian,japanese");
+			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (5)");
+
+			// A Channel in the collapsed section can still be tapped. The
+			// Listener then waits for it exactly as before.
+			tapChannel("japanese");
+			await waitFor(
+				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+				30000,
+				"the existing not-broadcasting wait for a collapsed Channel",
+			);
+			expect(collapsedSection()).toContain("japanese");
+
+			// Choosing the Live Channel pins it. Its Interpreter dropping must
+			// not move it away from under the Listener's thumb.
+			tapChannel("english");
+			await waitFor(() => ["playing", "blocked"].includes(document.querySelector<HTMLElement>("#status")!.dataset.state!), 30000, "english to connect");
+			await docker(["rm", "-f", LIVE_FIRST_TONE]);
+			await waitFor(
+				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+				60000,
+				"the existing not-broadcasting message once the Interpreter dropped",
+			);
+			// Wait past one more poll of the list, then check nothing moved.
+			await new Promise((resolve) => setTimeout(resolve, 7000));
+			expect(liveSection()).toEqual(["english"]);
+		},
+		240000,
+	);
+
+	test(
+		"a 5xx counts as not Live, and a phone that cannot reach the server leaves the list as it was",
+		async () => {
+			let say: Record<string, number | "unreachable"> = { mandarin: 200, tagalog: 200 };
+			const restore = standInFor((channel) => say[channel] ?? 404);
+			try {
+				await openListenPage();
+				await waitFor(() => liveSection().join(",") === "mandarin,tagalog", 15000, "two Live Channels at the top");
+				// Order follows the Channel List, not the order they answered.
+				expect(collapsedSection().join(",")).toBe("cantonese,english,indonesian,japanese");
+
+				// The phone loses the network: nothing moves.
+				say = { mandarin: "unreachable", tagalog: "unreachable" };
+				await new Promise((resolve) => setTimeout(resolve, 7000));
+				expect(liveSection().join(",")).toBe("mandarin,tagalog");
+				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+
+				// MediaMTX is down behind Caddy: Listeners see "not Live", not
+				// "the server is down".
+				say = { mandarin: 502, tagalog: 200 };
+				await waitFor(() => liveSection().join(",") === "tagalog", 15000, "a 502 to count as not Live");
+				expect(collapsedSection()).toContain("mandarin");
+				expect(document.body.textContent?.toLowerCase()).not.toContain("server");
+			} finally {
+				restore();
+			}
+		},
+		90000,
+	);
+
+	test(
+		"a phone that is offline when the page opens does not claim that no translation has started",
+		async () => {
+			let say: "unreachable" | number = "unreachable";
+			const restore = standInFor(() => say);
+			try {
+				await openListenPage();
+				// Long enough for the first ask and one more poll.
+				await new Promise((resolve) => setTimeout(resolve, 5000));
+				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+				expect(document.querySelector<HTMLElement>("#otherChannels")!.hidden).toBe(true);
+
+				// The network returns and the server says nothing is Live.
+				say = 404;
+				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message once the server answered");
+				expect(text("#noneLive")).toContain("No translation has started yet");
+			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"tapping the same Channel again, after it went Live, puts it in the Live section",
+		async () => {
+			let english = 404;
+			const restore = standInFor((channel) => (channel === "english" ? english : 404));
+			try {
+				await openListenPage();
+				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+				tapChannel("english");
+				await waitFor(
+					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+					30000,
+					"the not-broadcasting wait",
+				);
+				expect(collapsedSection()).toContain("english");
+
+				// The Channel goes Live. The chosen Channel stays where it was
+				// pinned, as before.
+				english = 200;
+				await new Promise((resolve) => setTimeout(resolve, 7000));
+
+				// The same tap again is a fresh choice: it takes its section
+				// from what the page last heard.
+				tapChannel("english");
+				expect(liveSection()).toContain("english");
+			} finally {
+				restore();
+			}
+		},
+		90000,
+	);
+
+	test(
+		"the page polls the list only while the list is on screen",
+		async () => {
+			const tracked = trackFetches();
+			try {
+				await openListenPage("?channel=mandarin");
+				expect(document.querySelector<HTMLDivElement>("#channelListSection")!.hidden).toBe(true);
+				// Long enough for several list polls, were any being made.
+				await new Promise((resolve) => setTimeout(resolve, 8000));
+				const polled = new Set(
+					tracked.requests.filter((url) => url.includes("/index.m3u8")).map((url) => new URL(url).pathname),
+				);
+				expect(Array.from(polled)).toEqual(["/hls/mandarin/index.m3u8"]);
+
+				// Revealing the list starts polling every Channel again.
+				document.querySelector<HTMLButtonElement>("#chooseDifferent")!.click();
+				await waitFor(
+					() => CHANNEL_LIST.split(",").every((id) => tracked.requests.some((url) => url.includes(`/hls/${id}/index.m3u8`))),
+					15000,
+					"every Channel to be polled once the list is visible",
+				);
+			} finally {
+				tracked.restore();
+			}
+		},
+		60000,
+	);
+});
+
+
+// --- mute, the media server banner, and the all-Channels panel (issue #33) ---
+//
+// Its own describe and its own stack, so that a test here may stop the media
+// server without any other scenario in this file noticing. Mute itself needs
+// a real WebRTC session, so test/page.test.ts covers it; this block covers
+// what a Broadcast Page tells an Interpreter about the server and the six
+// Channels.
+const PANEL_CHANNEL = "english";
+const PANEL_TONE = "mediastreaming-page-ui-panel-tone";
+const MEDIA_SERVER = "mediamtx-test";
+
+function panelStatus(channel: string): string | null {
+	return document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${channel}"]`)?.dataset.status ?? null;
+}
+
+describe("the Broadcast Page tells an Interpreter about the server and the Channels", () => {
+	beforeAll(async () => {
+		await bringUpTestStack();
+	}, 120000);
+
+	afterAll(async () => {
+		await docker(["rm", "-f", PANEL_TONE]);
+		await tearDownStack();
+	}, 60000);
+
+	afterEach(async () => {
+		await window.happyDOM.abort().catch(() => {});
+	});
+
+	test(
+		"the panel shows all six Channels as Live or not Live",
+		async () => {
+			await openBroadcastPage();
+			choose("#language", "en");
+
+			const ids = () => Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.channel);
+			await waitFor(() => ids().join(",") === CHANNEL_LIST, 15000, "the panel to list every Channel in the Channel List");
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 15000, "the idle Channel to read as not Live");
+			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Not live");
+
+			// A Channel somebody else publishes on shows as Live, though it is
+			// not the Channel this Interpreter selected.
+			await docker(["rm", "-f", PANEL_TONE]);
+			await startTone(PANEL_TONE, PANEL_CHANNEL, 40);
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "live", 60000, "the panel to show the other Channel as Live");
+			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Live");
+
+			// ...and goes back to not Live when the publisher stops.
+			await docker(["rm", "-f", PANEL_TONE]);
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 120000, "the panel to show the Channel as not Live again");
+
+			// In the Interpreter's own language.
+			choose("#language", "ja");
+			const heading = document.querySelector<HTMLElement>("h2[data-message='broadcastPanelHeading']")!.textContent ?? "";
+			expect(heading).not.toBe("");
+			expect(heading).not.toContain("All channels");
+		},
+		240000,
+	);
+
+	test(
+		"the page says the media server is not responding, and never calls a Channel free",
+		async () => {
+			await openBroadcastPage();
+			choose("#language", "en");
+			choose("#channel", "mandarin");
+			const banner = () => document.querySelector<HTMLElement>("#server-banner")!;
+			const goLive = () => document.querySelector<HTMLButtonElement>("#golive")!;
+
+			// A healthy server: no banner, and a free Channel can be taken.
+			await waitFor(() => goLive().disabled === false, 15000, "the go-live button to be enabled on a free Channel");
+			expect(banner().hidden).toBe(true);
+
+			try {
+				// A real 5xx: Caddy answers 502 for every playlist once the media
+				// server is gone.
+				await docker(["stop", "-t", "2", MEDIA_SERVER]);
+				await waitFor(() => banner().hidden === false, 30000, "the banner to say the media server is not responding");
+				expect(banner().textContent).toContain("The media server is not responding");
+
+				// The page must not call the Channel free: go-live is disabled,
+				// no Channel claims to be not Live, and the page says it cannot tell.
+				expect(goLive().disabled).toBe(true);
+				const rows = Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.status);
+				expect(rows.length).toBeGreaterThan(0);
+				expect(rows.every((status) => status === "unknown")).toBe(true);
+				expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("cannot tell");
+
+				// In the Interpreter's own language.
+				choose("#language", "ja");
+				expect(banner().textContent).not.toContain("The media server");
+				expect(banner().textContent).not.toBe("");
+				choose("#language", "en");
+			} finally {
+				await docker(["start", MEDIA_SERVER]);
+			}
+
+			// The server returns: the banner goes, with no reload, and the
+			// Channel can be taken again.
+			await waitFor(() => banner().hidden === true, 60000, "the banner to clear once the media server is back");
+			await waitFor(() => goLive().disabled === false, 15000, "the go-live button to be enabled again");
+		},
+		200000,
+	);
+});
+

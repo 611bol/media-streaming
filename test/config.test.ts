@@ -6,7 +6,9 @@
 // already documents, with assertions around it.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { docker, mediamtxImage, ROOT } from "./helpers";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { docker, mediamtxImage, ROOT, run } from "./helpers";
 
 const CONTAINER = "mediastreaming-config-test";
 
@@ -90,4 +92,119 @@ test("the image carries an ffmpeg that decodes Opus", () => {
 
 test("the image carries an ffmpeg that encodes AAC", () => {
   expect(ffmpeg).toContain("aac");
+});
+
+// --- Deployment settings (.env) -------------------------------------------
+//
+// What a maintainer sees: a complete .env starts the stack, and an incomplete
+// one stops Docker Compose with a message that names the missing key. These
+// tests run `docker compose config`, which interpolates without starting
+// anything. They use an explicit --env-file, so a real .env in the checkout
+// never changes the result.
+
+const REQUIRED_KEYS = ["BROADCAST_HOST", "CF_API_TOKEN", "ACME_EMAIL", "LAN_IP"];
+
+const KEYS_FROM_ENV_FILE = [...REQUIRED_KEYS, "LISTEN_PORT", "BROADCAST_PORT"];
+
+// Compose lets the shell override an env file, so a maintainer's exported
+// LAN_IP must not decide these tests.
+function cleanEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !KEYS_FROM_ENV_FILE.includes(key)) env[key] = value;
+  }
+  return env;
+}
+
+async function composeConfig(envFile: string, files: string[] = ["docker-compose.yml"]) {
+  const args = ["compose", "--env-file", envFile, ...files.flatMap((f) => ["-f", f]), "config", "--format", "json"];
+  const proc = Bun.spawn(["docker", ...args], { cwd: ROOT, env: cleanEnv(), stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const status = await proc.exited;
+  return { status, stdout, stderr, json: status === 0 ? JSON.parse(stdout) : undefined };
+}
+
+function envFileWithout(missing?: string, extra: string[] = []): string {
+  const lines = readFileSync(`${ROOT}/.env.example`, "utf8")
+    .split("\n")
+    .filter((line) => !(missing && line.startsWith(`${missing}=`)));
+  const dir = mkdtempSync(`${tmpdir()}/envtest-`);
+  const path = `${dir}/env`;
+  writeFileSync(path, [...lines, ...extra].join("\n"));
+  return path;
+}
+
+test(".env.example lists every deployment key", () => {
+  const text = readFileSync(`${ROOT}/.env.example`, "utf8");
+  for (const key of KEYS_FROM_ENV_FILE) expect(text).toContain(`${key}=`);
+});
+
+test("a complete .env starts the stack's configuration", async () => {
+  const result = await composeConfig(envFileWithout());
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+});
+
+for (const key of REQUIRED_KEYS) {
+  test(`Compose refuses to start without ${key}, and names it`, async () => {
+    const result = await composeConfig(envFileWithout(key));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(key);
+  });
+
+  test(`Compose refuses an empty ${key}, and names it`, async () => {
+    const result = await composeConfig(envFileWithout(key, [`${key}=`]));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(key);
+  });
+}
+
+test("the host ports come from .env and the container ports stay fixed", async () => {
+  const result = await composeConfig(envFileWithout(undefined, ["LISTEN_PORT=9090", "BROADCAST_PORT=9443"]));
+  const ports = result.json.services.caddy.ports.map((p: { published: string; target: number }) => [p.published, p.target]);
+  expect(ports).toContainEqual(["9090", 8080]);
+  expect(ports).toContainEqual(["9443", 8443]);
+});
+
+test("the host ports default to 8080 and 8443", async () => {
+  const result = await composeConfig(envFileWithout());
+  const ports = result.json.services.caddy.ports.map((p: { published: string; target: number }) => [p.published, p.target]);
+  expect(ports).toContainEqual(["8080", 8080]);
+  expect(ports).toContainEqual(["8443", 8443]);
+});
+
+test("the media server advertises the LAN_IP from .env", async () => {
+  const result = await composeConfig(envFileWithout("LAN_IP", ["LAN_IP=10.1.2.3"]));
+  expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("10.1.2.3");
+});
+
+test("the Caddy container receives the hostname, the email and the token", async () => {
+  const result = await composeConfig(
+    envFileWithout(undefined, ["BROADCAST_HOST=interpret.example.org", "ACME_EMAIL=ops@example.org", "CF_API_TOKEN=tok"]),
+  );
+  const env = result.json.services.caddy.environment;
+  expect(env.BROADCAST_HOST).toBe("interpret.example.org");
+  expect(env.ACME_EMAIL).toBe("ops@example.org");
+  expect(env.CF_API_TOKEN).toBe("tok");
+});
+
+test("the test stack keeps its own ports and takes no production value", async () => {
+  const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
+  expect(result.status).toBe(0);
+  const caddy = result.json.services.caddy;
+  const ports = caddy.ports.map((p: { published: string; target: number }) => [p.published, p.target]);
+  expect(ports).toEqual([
+    ["18080", 8080],
+    ["18443", 8443],
+  ]);
+  // Empty hostname: the test site answers on any name, with the self-signed certificate.
+  expect(caddy.environment.BROADCAST_HOST).toBe("");
+  expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("");
+});
+
+test(".env is ignored by git and .env.example is not", async () => {
+  const ignored = await run("git", ["check-ignore", ".env"]);
+  expect(ignored.status).toBe(0);
+  const example = await run("git", ["check-ignore", ".env.example"]);
+  expect(example.status).not.toBe(0);
 });

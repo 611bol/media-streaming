@@ -13,7 +13,10 @@
 // the point of them is that they are not.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, tearDownStack } from "./helpers";
+import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, tearDownStack, prepareStack } from "./helpers";
+
+// Certs and images are made before any hook timer starts (see helpers.ts).
+await prepareStack();
 
 const FFMPEG_IMAGE = mediamtxImage();
 const CHANNEL = "mandarin";

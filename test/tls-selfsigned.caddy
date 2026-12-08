@@ -1,0 +1,2 @@
+# Test certificate: the self-signed placeholder in certs/. No ACME, no network.
+tls /certs/broadcast.crt /certs/broadcast.key

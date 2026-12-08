@@ -44,6 +44,14 @@ services:
 
   caddy:
     container_name: caddy-test
+    # The test site answers on any name, with the self-signed certificate in
+    # certs/. No ACME, no network, and no production value reaches it.
+    environment:
+      BROADCAST_HOST: ""
+      BROADCAST_TLS: /etc/caddy/tls-selfsigned.caddy
+    volumes:
+      - ./test/tls-selfsigned.caddy:/etc/caddy/tls-selfsigned.caddy:ro
+      - ./certs:/certs:ro
     ports: !override
       - "18080:8080"
       - "18443:8443"

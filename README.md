@@ -46,6 +46,13 @@ HTTP. So `8189/udp` is the one MediaMTX port published to the host.
 | `8443` | HTTPS | The three Interpreter Macs only. Broadcast Page and WHIP. |
 | `8189/udp` | DTLS-SRTP | The three Interpreter Macs only. WebRTC media. |
 
+These are the default host ports. `LISTEN_PORT` and `BROADCAST_PORT` in `.env` change the
+host side. The container side is fixed.
+
+The server also needs outbound access. Caddy uses the Cloudflare API over HTTPS to get the
+certificate. It also checks the DNS-01 challenge record through the public resolvers
+`1.1.1.1` and `1.0.0.1` (port 53), because a LAN resolver often cannot see that record.
+
 MediaMTX also listens on `8554` for Real Time Streaming Protocol (RTSP) over TCP. It is
 published nowhere. It is both the input and the output of the AAC transcode, which runs as
 an ffmpeg process inside the MediaMTX container. See `docs/adr/0005`.
@@ -56,8 +63,10 @@ You need two things on the server:
 
 - **Docker** with Compose v2.24.4 or newer. The test overlay uses `!override`, which needs
   that version.
-- **`mkcert`**, to make the Broadcast Page certificate. On Linux, install it from your
-  package manager or from its releases page. On macOS, run `brew install mkcert`.
+- **A Cloudflare zone**, for the Broadcast Page hostname and its certificate. A production
+  server needs a hostname, an API token and an email address. See the deploy steps.
+- **`mkcert`**, only for a development machine that must trust its own test certificate. A
+  production server does not need it.
 
 The containers carry everything else:
 
@@ -92,63 +101,52 @@ deployment", and "Tune the stream".
    docker compose version
    ```
 
-2. Install `mkcert` from your package manager, or from
-   <https://github.com/FiloSottile/mkcert/releases>. On Debian and Ubuntu, also install the
-   browser trust tools:
-
-   ```sh
-   sudo apt install libnss3-tools
-   ```
-
-3. Let your user run Docker without `sudo`. Then log out and log in again:
+2. Let your user run Docker without `sudo`. Then log out and log in again:
 
    ```sh
    sudo usermod -aG docker "$USER"
    ```
 
-4. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
+3. Give the server a static LAN IP address. Set it in the router as a DHCP reservation, or
    on the server. Find the address. The command lists every address, so pick the LAN one:
 
    ```sh
    hostname -I
    ```
 
-5. Clone the repository on the server:
+4. Clone the repository on the server:
 
    ```sh
    git clone https://github.com/611bol/media-streaming.git
    cd media-streaming
    ```
 
-6. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
-   you do not type `LAN_IP` again. `.env` is git-ignored:
+5. Copy the example settings file to `.env`. Restrict it to your user, because it holds the
+   Cloudflare token. `.env` is git-ignored:
 
    ```sh
-   echo "LAN_IP=192.168.1.50" > .env
+   cp .env.example .env
+   chmod 600 .env
    ```
 
-   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
-   "Gotchas that cost real time".
-7. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
-   which browsers do not trust. Replace it:
+   Edit `.env`. Every key has a comment in `.env.example`. Set `LAN_IP` to the address from
+   the previous step. A wrong value causes a silent five-second DTLS timeout. See "Gotchas
+   that cost real time". Docker Compose stops and names the key when a required key is empty.
+   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains.
+6. Prepare the Broadcast Page hostname and certificate. Caddy gets a Let's Encrypt
+   certificate by itself over the DNS-01 challenge through Cloudflare, and renews it. No
+   `mkcert` root is needed on the Interpreter Macs. Do these steps once:
 
-   ```sh
-   mkcert -install
-   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
-     192.168.1.50 localhost 127.0.0.1
-   ```
+   - In Cloudflare, add an `A` record for `BROADCAST_HOST` that points at the server's LAN
+     IP address. Set it to "DNS only" (grey cloud). The Cloudflare proxy cannot reach a
+     private address.
+   - Create a Cloudflare API token with only `Zone:DNS:Edit` and `Zone:Zone:Read`, limited
+     to that one zone. Put it in `CF_API_TOKEN` in `.env`.
+   - Put the hostname in `BROADCAST_HOST` and your email in `ACME_EMAIL`.
 
-8. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
-   file on the server with `mkcert -CAROOT`. Copy `rootCA.pem` to a folder on each Mac.
-   Install `mkcert` on each Mac with `brew install mkcert`. Then run this on each Mac, with
-   `CAROOT` set to the folder that holds the copied file:
-
-   ```sh
-   CAROOT=/path/to/folder mkcert -install
-   ```
-
-   Without the root, the browser blocks the Broadcast Page.
-9. Build and start the stack:
+   The first start gets the certificate. This takes up to a minute. The Listen Page stays
+   plain HTTP. See ADR 0002.
+7. Build and start the stack:
 
    ```sh
    docker compose up -d
@@ -156,13 +154,13 @@ deployment", and "Tune the stream".
 
    `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
    restarts `caddy` and `mediamtx` after a reboot.
-10. Start Docker at boot. Without this, the stack does not return after a reboot:
+8. Start Docker at boot. Without this, the stack does not return after a reboot:
 
     ```sh
     sudo systemctl enable --now docker
     ```
 
-11. Restrict the network so the congregation subnet reaches `8080` only. `8443` and
+9. Restrict the network so the congregation subnet reaches `8080` only. `8443` and
     `8189/udp` belong to the Interpreter Macs. **`ufw` and `firewalld` rules do not filter
     ports that Docker publishes.** Docker adds its own `iptables` rules first. Restrict at
     the router or the switch. Or use the `DOCKER-USER` chain, as in
@@ -176,7 +174,7 @@ RHEL, add `:z` to the mount in `docker-compose.yml`. For example, use
 
 The server is a Mac. It runs Docker Desktop.
 
-1. Install Docker Desktop, and `mkcert` (`brew install mkcert`). Check the Compose version.
+1. Install Docker Desktop. Check the Compose version.
    It must be v2.24.4 or newer:
 
    ```sh
@@ -197,34 +195,32 @@ The server is a Mac. It runs Docker Desktop.
    cd media-streaming
    ```
 
-4. Save the LAN IP address in a `.env` file. Docker Compose reads this file by itself, so
-   you do not type `LAN_IP` again. `.env` is git-ignored:
+4. Copy the example settings file to `.env`. Restrict it to your user, because it holds the
+   Cloudflare token. `.env` is git-ignored:
 
    ```sh
-   echo "LAN_IP=192.168.1.50" > .env
+   cp .env.example .env
+   chmod 600 .env
    ```
 
-   Use your own IP address. A wrong value causes a silent five-second DTLS timeout. See
-   "Gotchas that cost real time".
-5. Make the Broadcast Page certificate. The repository has only a placeholder in `certs/`,
-   which browsers do not trust. Replace it:
+   Edit `.env`. Every key has a comment in `.env.example`. Set `LAN_IP` to the address from
+   the previous step. A wrong value causes a silent five-second DTLS timeout. See "Gotchas
+   that cost real time". Docker Compose stops and names the key when a required key is empty.
+   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains.
+5. Prepare the Broadcast Page hostname and certificate. Caddy gets a Let's Encrypt
+   certificate by itself over the DNS-01 challenge through Cloudflare, and renews it. No
+   `mkcert` root is needed on the Interpreter Macs. Do these steps once:
 
-   ```sh
-   mkcert -install
-   mkcert -cert-file certs/broadcast.crt -key-file certs/broadcast.key \
-     192.168.1.50 localhost 127.0.0.1
-   ```
+   - In Cloudflare, add an `A` record for `BROADCAST_HOST` that points at the server's LAN
+     IP address. Set it to "DNS only" (grey cloud). The Cloudflare proxy cannot reach a
+     private address.
+   - Create a Cloudflare API token with only `Zone:DNS:Edit` and `Zone:Zone:Read`, limited
+     to that one zone. Put it in `CF_API_TOKEN` in `.env`.
+   - Put the hostname in `BROADCAST_HOST` and your email in `ACME_EMAIL`.
 
-6. Install the `mkcert` root certificate on each of the three Interpreter Macs. Find the
-   file with `mkcert -CAROOT`. Copy `rootCA.pem` to each Mac. Then run this on each Mac:
-
-   ```sh
-   mkcert -install
-   ```
-
-   Run it with `CAROOT` set to the folder that holds the copied file. Without the root, the
-   browser blocks the Broadcast Page.
-7. Build and start the stack:
+   The first start gets the certificate. This takes up to a minute. The Listen Page stays
+   plain HTTP. See ADR 0002.
+6. Build and start the stack:
 
    ```sh
    docker compose up -d
@@ -232,9 +228,9 @@ The server is a Mac. It runs Docker Desktop.
 
    `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
    restarts `caddy` and `mediamtx` after a reboot.
-8. Set Docker Desktop to start at login. Without this, the stack does not return after a
+7. Set Docker Desktop to start at login. Without this, the stack does not return after a
    reboot until somebody logs in.
-9. Open the macOS firewall for Docker, if the firewall is on. Restrict the network so the
+8. Open the macOS firewall for Docker, if the firewall is on. Restrict the network so the
    congregation subnet reaches `8080` only. `8443` and `8189/udp` belong to the Interpreter
    Macs.
 
@@ -268,8 +264,9 @@ The server is a Mac. It runs Docker Desktop.
 
 5. Push the test tone from "Verify the stack". Then open `http://192.168.1.50:8080/` on a
    phone, tap the language, and listen. Test on an iPhone as well as an Android phone.
-6. On an Interpreter Mac, open `https://192.168.1.50:8443/`. The browser must show no
-   certificate warning. Go Live on a Channel, and check that a phone hears it.
+6. On an Interpreter Mac, open `https://<BROADCAST_HOST>:8443/`, with your own hostname and
+   `BROADCAST_PORT`. The browser must show no certificate warning, and the Mac needs no
+   `mkcert` root. Go Live on a Channel, and check that a phone hears it.
 
 ### Operate the deployment
 
@@ -331,8 +328,9 @@ Budget about 53 kilobits per second for each Listener.
 
 1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
    macOS run `ipconfig getifaddr en0`.
-2. Create the certificate for the Broadcast Page. `getUserMedia` needs a secure context,
-   so this step is mandatory:
+2. Create a placeholder certificate for the Broadcast Page. The development stack does not
+   use Let's Encrypt. It uses the test overlay, which has a self-signed certificate and no
+   hostname. `getUserMedia` needs a secure context, so this step is mandatory:
 
    ```sh
    mkcert -install
@@ -342,21 +340,24 @@ Budget about 53 kilobits per second for each Listener.
 
    Use your own IP address in place of `192.168.1.50`. `certs/` is git-ignored, so every
    machine makes its own.
-3. Start the stack. Pass your LAN IP address in `LAN_IP`:
+3. Start the stack with the test overlay. It reads `test/test.env`, not your `.env`:
 
    ```sh
-   LAN_IP=192.168.1.50 docker compose up -d
+   docker compose --env-file test/test.env \
+     -f docker-compose.yml -f test/docker-compose.test.yml up -d
    ```
 
-   The first start pulls the images and builds the pages. This takes a few minutes.
-4. Open the Listen Page at `http://localhost:8080/` and the Broadcast Page at
-   `https://localhost:8443/`.
+   The first start pulls the images, builds Caddy and builds the pages. This takes a few
+   minutes.
+4. Open the Listen Page at `http://localhost:18080/` and the Broadcast Page at
+   `https://localhost:18443/`.
 
 `web/` is not a bind mount. The `web-build` service compiles it into the `web_dist` volume,
 and Caddy serves only that. To see a page edit, rebuild:
 
 ```sh
-docker compose up -d --force-recreate web-build caddy
+docker compose --env-file test/test.env \
+  -f docker-compose.yml -f test/docker-compose.test.yml up -d --force-recreate web-build caddy
 ```
 
 `Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run

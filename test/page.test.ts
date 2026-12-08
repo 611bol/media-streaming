@@ -28,8 +28,13 @@
 // test/browser/probes.ts's own `launchOptions`-shaped batching rule.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack } from "./helpers";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+
+// Certs and images are made before any hook timer starts (see helpers.ts).
+await prepareStack();
 
 // The exact image ADR 0006 needed hardware confirmation to trust: Chromium
 // built WITH proprietary codecs, so canPlayType('audio/mp4; codecs="mp4a.40.2"')
@@ -62,12 +67,41 @@ const HEARD_CHANNEL = "english";
 const HEARD_OTHER_CHANNEL = "tagalog";
 const STARTS_AND_STOPS_CHANNEL = "cantonese";
 const STALE_TAP_CHANNEL = "indonesian";
+const MUTE_CHANNEL = "japanese";
 
 const PLAYLIST_APPEARS = 60000;
 const PLAYLIST_GOES = 120000;
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A loud 440 Hz tone as a WAV file, for Chrome's fake microphone. Without it
+// the fake device is silent in a headless browser, so the level meter reads
+// zero forever and the muted-speech warning (issue #33) can never be seen.
+// 48 kHz, mono, 16-bit PCM, which is what Chrome's file capture reads.
+const FAKE_MICROPHONE = "/tmp/fake-microphone.wav";
+
+function toneWav(seconds: number): Buffer {
+	const rate = 48000;
+	const samples = rate * seconds;
+	const wav = Buffer.alloc(44 + samples * 2);
+	wav.write("RIFF", 0);
+	wav.writeUInt32LE(36 + samples * 2, 4);
+	wav.write("WAVEfmt ", 8);
+	wav.writeUInt32LE(16, 16);
+	wav.writeUInt16LE(1, 20);
+	wav.writeUInt16LE(1, 22);
+	wav.writeUInt32LE(rate, 24);
+	wav.writeUInt32LE(rate * 2, 28);
+	wav.writeUInt16LE(2, 32);
+	wav.writeUInt16LE(16, 34);
+	wav.write("data", 36);
+	wav.writeUInt32LE(samples * 2, 40);
+	for (let i = 0; i < samples; i++) {
+		wav.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 0.5 * 32767), 44 + i * 2);
+	}
+	return wav;
 }
 
 async function startChromeContainer(name: string, hostPort: number, autoplayPolicy: string): Promise<void> {
@@ -95,10 +129,20 @@ async function startChromeContainer(name: string, hostPort: number, autoplayPoli
 		// A headless browser has no microphone and nobody to grant it.
 		"--use-fake-device-for-media-stream",
 		"--use-fake-ui-for-media-stream",
+		`--use-file-for-fake-audio-capture=${FAKE_MICROPHONE}`,
 		`--autoplay-policy=${autoplayPolicy}`,
 		"about:blank",
 	]);
 	if (status !== 0) throw new Error(`could not start the ${name} browser container`);
+
+	// Chrome opens the file when a page first asks for the microphone, which is
+	// after this copy.
+	const dir = mkdtempSync(join(tmpdir(), "fake-microphone-"));
+	// Chrome loops this file for as long as the microphone is open (it stops only
+	// when the path ends in `%noloop`), so two seconds serve any test length.
+	writeFileSync(join(dir, "fake-microphone.wav"), toneWav(2));
+	const copied = await docker(["cp", join(dir, "fake-microphone.wav"), `${name}:${FAKE_MICROPHONE}`]);
+	if (copied.status !== 0) throw new Error(`could not give the ${name} browser a fake microphone: ${copied.output}`);
 }
 
 async function webSocketDebuggerUrl(hostPort: number): Promise<string> {
@@ -388,6 +432,100 @@ test(
 		}
 	},
 	180000,
+);
+
+// Measures the audio a page's <audio> element plays: the highest sample seen
+// since the last call to peak(). It taps captureStream(), so playback itself
+// is untouched.
+const LEVEL_PROBE = `(() => {
+	const audio = document.querySelector('#player');
+	const context = new AudioContext();
+	const analyser = context.createAnalyser();
+	analyser.fftSize = 2048;
+	context.createMediaStreamSource(audio.captureStream()).connect(analyser);
+	context.resume();
+	let highest = 0;
+	const samples = new Float32Array(analyser.fftSize);
+	setInterval(() => {
+		analyser.getFloatTimeDomainData(samples);
+		for (const sample of samples) highest = Math.max(highest, Math.abs(sample));
+	}, 50);
+	window.__level = { peak: () => { const seen = highest; highest = 0; return seen; } };
+	return true;
+})()`;
+
+// --- an Interpreter mutes and unmutes, over one WHIP session (issue #33) ----
+//
+// Mute is client-side only: the page disables the outgoing track, so the
+// session stays up, the Channel stays Live, and the media server never learns
+// of it. That needs a real WebRTC session, and a real (fake-device) microphone
+// whose signal the level meter can read.
+test(
+	"an Interpreter goes Live muted, unmutes, and mutes again, on one session",
+	async () => {
+		const view = newView(defaultWsUrl);
+		const listener = newView(defaultWsUrl);
+		const mute = (state: string) =>
+			`(() => { const b = document.querySelector('#mute'); return b.hidden === false && b.dataset.state === '${state}' && b.getAttribute('aria-pressed') === '${state === "muted"}'; })()`;
+		const MUTE_LABEL = "document.querySelector('#mute').textContent";
+		const whipPosts = `performance.getEntriesByType('resource').filter(e => e.name.endsWith('/${MUTE_CHANNEL}/whip')).length`;
+		try {
+			await openBroadcastPage(view);
+			await choose(view, "#channel", MUTE_CHANNEL);
+			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled on a free Channel");
+			expect(await view.evaluate<boolean>("document.querySelector('#mute').hidden")).toBe(true);
+
+			await untrustedClick(view, "#golive");
+			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+
+			// Going Live starts Muted, and says so in words as well as colour.
+			await waitFor(view, mute("muted"), 5000, "the button to show Muted");
+			expect(await view.evaluate<string>(MUTE_LABEL)).toContain("Muted");
+			expect(await view.evaluate<string>(BROADCAST_MESSAGE)).toContain("muted");
+
+			// A Muted Channel is still Live, and its AAC encoding keeps answering.
+			await waitFor(view, playlistAnswers(`/hls/${MUTE_CHANNEL}/index.m3u8`), PLAYLIST_APPEARS, "the Muted Channel to be Live");
+			await waitFor(view, playlistAnswers(`/hls/${MUTE_CHANNEL}-aac/index.m3u8`), PLAYLIST_APPEARS, "the Muted Channel's AAC encoding to appear");
+
+			// The fake microphone has signal, so speaking while Muted is warned about.
+			await waitFor(view, "document.querySelector('#muted-warning').hidden === false", 20000, "the muted-speech warning");
+			expect(await view.evaluate<string>("document.querySelector('#muted-warning').textContent")).toContain("muted");
+
+			// Story 11: a Listener on the Muted Channel hears silence, then the
+			// translation once the Interpreter unmutes, with no action of theirs.
+			// The level is read off the decoded audio the <audio> element plays.
+			await openListenPage(listener);
+			await tapChannel(listener, MUTE_CHANNEL);
+			expect(await audioIsPlaying(listener, PLAYLIST_APPEARS)).toBe(true);
+			await listener.evaluate(LEVEL_PROBE);
+			await sleep(4000);
+			expect(await listener.evaluate<number>("window.__level.peak()")).toBeLessThan(0.01);
+
+			// Unmute: red, heard, no warning, and no new session.
+			await untrustedClick(view, "#mute");
+			await waitFor(listener, "window.__level.peak() > 0.1", 45000, "the Listener to hear the unmuted Interpreter");
+			await waitFor(view, mute("heard"), 5000, "the button to show that the Interpreter is heard");
+			expect(await view.evaluate<string>(MUTE_LABEL)).toContain("heard");
+			expect(await view.evaluate<string>(BROADCAST_MESSAGE)).not.toContain("muted");
+			expect(await view.evaluate<boolean>("document.querySelector('#muted-warning').hidden")).toBe(true);
+
+			// Mute again, instantly, and the Channel is still Live.
+			await untrustedClick(view, "#mute");
+			await waitFor(view, mute("muted"), 5000, "the button to show Muted again");
+			await waitFor(view, playlistAnswers(`/hls/${MUTE_CHANNEL}/index.m3u8`), 5000, "the Channel to stay Live while Muted");
+			expect(await view.evaluate<number>(whipPosts)).toBe(1);
+
+			// Stopping removes the button, and the next Go Live starts Muted again.
+			await untrustedClick(view, "#stop");
+			await waitFor(view, "document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
+			expect(await view.evaluate<boolean>("document.querySelector('#mute').hidden")).toBe(true);
+			await waitFor(view, playlistAnswers(`/hls/${MUTE_CHANNEL}/index.m3u8`, false), PLAYLIST_GOES, "the Channel's playlist to stop answering");
+		} finally {
+			listener.close();
+			view.close();
+		}
+	},
+	240000,
 );
 
 // --- a Listener taps a language and hears it --------------------------------
