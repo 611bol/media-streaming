@@ -1,0 +1,8 @@
+# Production certificate: Let's Encrypt over DNS-01 through Cloudflare.
+# DNS-01 needs no open port 80 or 443. The `resolvers` line makes Caddy check
+# the challenge record on public DNS, which works when the hostname has a
+# private A record.
+tls {
+	dns cloudflare {env.CF_API_TOKEN}
+	resolvers 1.1.1.1 1.0.0.1
+}

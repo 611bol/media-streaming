@@ -15,5 +15,5 @@ dist/
 
 # Claude Workspaces
 .claude/worktrees/*
-# Per-machine Docker Compose settings (LAN_IP)
+# Per-deployment settings and secrets; .env.example is committed
 .env
