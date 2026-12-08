@@ -33,6 +33,19 @@ Because on this network there is no cheap way to be trusted by ~50 unmanaged pho
 Plain HTTP has none of those failure modes. Access is controlled at the network layer
 instead, which is where it was always going to be controlled.
 
+## Amendment: the Broadcast Page uses a DNS-01 certificate
+
+The Broadcast Page no longer uses a local CA. It has a real hostname (`BROADCAST_HOST`) and
+a Let's Encrypt certificate that Caddy gets and renews over the DNS-01 challenge through
+Cloudflare. DNS-01 needs no open port 80 or 443, and works when the hostname's A record
+points at a private LAN address. The Interpreter sign-in also needs a hostname that the
+browser trusts, because the identity provider redirects back to a fixed address.
+
+The renewal risk that this ADR gives for rejecting DNS-01 is now accepted **for the
+Broadcast Page only**. A failed renewal stops three Interpreter machines, not fifty phones.
+**The Listen Page is unchanged: plain HTTP, no certificate.** Do not move Listeners to
+this certificate.
+
 ## Consequences
 
 - Do not "fix" the missing HTTPS on the Listen Page. It is load-bearing.
