@@ -259,7 +259,14 @@ const LISTEN_BODY = `
 <button id="chooseDifferent" type="button" data-message="chooseDifferentLanguage" hidden></button>
 <div id="channelListSection">
 	<h2 data-message="chooseChannel"></h2>
-	<ul id="channels"></ul>
+	<div id="channels">
+		<p id="noneLive" data-message="listenNoneLive" hidden></p>
+		<ul id="liveChannels"></ul>
+		<details id="otherChannels" hidden>
+			<summary id="otherChannelsLabel"></summary>
+			<ul id="notLiveChannels"></ul>
+		</details>
+	</div>
 </div>
 <p id="status" data-state="idle" aria-live="polite"></p>
 <p id="countdown" aria-live="polite" hidden></p>
@@ -700,6 +707,184 @@ describe("the Listen Page and the Broadcast Page", () => {
 });
 
 
+// --- Listen Page: Live Channels first (issue #32) ---------------------------
+//
+// A Listener who opens the page sees the Channels that are Live at the top and
+// the rest in a collapsed section. Every assertion below is about what is on
+// the screen: which Channel is in which section, in what order, with what
+// words. Liveness is made real with the ffmpeg test tone where it can be, and
+// answered by a stand-in for the one case a tone cannot make (a 5xx, and a
+// phone that cannot reach the server at all).
+
+const LIVE_FIRST_TONE = "mediastreaming-page-ui-live-first-tone";
+
+function idsIn(selector: string): string[] {
+	return Array.from(document.querySelectorAll<HTMLButtonElement>(`${selector} button`)).map((b) => b.dataset.channel!);
+}
+
+const liveSection = (): string[] => idsIn("#liveChannels");
+const collapsedSection = (): string[] => idsIn("#notLiveChannels");
+const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
+const sectionIsOpen = (): boolean => document.querySelector<HTMLDetailsElement>("#otherChannels")!.open;
+
+// Answer the playlist of the named Channels as Live (200), another with a
+// status, and the rest as the real server would. `answer` is read on every
+// request, so a scenario changes what a Listener's phone hears mid-test.
+function standInFor(answer: (channel: string) => number | "unreachable" | "real"): () => void {
+	const real = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const match = new URL(raw, location.href).pathname.match(/^\/hls\/([a-z]+)\/index\.m3u8$/);
+		if (match) {
+			const said = answer(match[1]);
+			if (said === "unreachable") throw new TypeError("network request failed (simulated)");
+			if (said !== "real") return new Response(said === 200 ? "#EXTM3U\n" : "", { status: said });
+		}
+		return real(input as any, init);
+	}) as typeof fetch;
+	return () => {
+		globalThis.fetch = real;
+	};
+}
+
+describe("the Listen Page shows Live Channels first", () => {
+	beforeAll(async () => {
+		await bringUpTestStack();
+	}, 120000);
+
+	afterAll(async () => {
+		await docker(["rm", "-f", LIVE_FIRST_TONE]);
+		await tearDownStack();
+	}, 60000);
+
+	afterEach(async () => {
+		await window.happyDOM.abort().catch(() => {});
+	});
+
+	test(
+		"with nothing Live, the page says so and keeps every Channel in the collapsed section, in Channel List order",
+		async () => {
+			await openListenPage();
+			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message");
+
+			expect(text("#noneLive")).toContain("No translation has started yet");
+			expect(liveSection()).toEqual([]);
+			expect(collapsedSection().join(",")).toBe(CHANNEL_LIST);
+			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (6)");
+			// Collapsed until a Listener opens it.
+			expect(sectionIsOpen()).toBe(false);
+
+			// The same words in the Listener's own language.
+			choose("#language", "ja");
+			expect(text("#noneLive")).not.toContain("No translation has started yet");
+			expect(text("#noneLive")).not.toBe("");
+			expect(text("#otherChannelsLabel")).not.toContain("Not broadcasting yet");
+			expect(text("#otherChannelsLabel")).toContain("6");
+		},
+		60000,
+	);
+
+	test(
+		"a Channel moves to the top when it goes Live, with no reload, and a Listener who tapped it keeps their place when it stops",
+		async () => {
+			await openListenPage();
+			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+
+			await docker(["rm", "-f", LIVE_FIRST_TONE]);
+			await startTone(LIVE_FIRST_TONE, "english", 90);
+			await waitFor(() => liveSection().join(",") === "english", 60000, "english to appear at the top");
+
+			expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+			expect(collapsedSection().join(",")).toBe("mandarin,cantonese,tagalog,indonesian,japanese");
+			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (5)");
+
+			// A Channel in the collapsed section can still be tapped. The
+			// Listener then waits for it exactly as before.
+			tapChannel("japanese");
+			await waitFor(
+				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+				30000,
+				"the existing not-broadcasting wait for a collapsed Channel",
+			);
+			expect(collapsedSection()).toContain("japanese");
+
+			// Choosing the Live Channel pins it. Its Interpreter dropping must
+			// not move it away from under the Listener's thumb.
+			tapChannel("english");
+			await waitFor(() => ["playing", "blocked"].includes(document.querySelector<HTMLElement>("#status")!.dataset.state!), 30000, "english to connect");
+			await docker(["rm", "-f", LIVE_FIRST_TONE]);
+			await waitFor(
+				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+				60000,
+				"the existing not-broadcasting message once the Interpreter dropped",
+			);
+			// Wait past one more poll of the list, then check nothing moved.
+			await new Promise((resolve) => setTimeout(resolve, 7000));
+			expect(liveSection()).toEqual(["english"]);
+		},
+		240000,
+	);
+
+	test(
+		"a 5xx counts as not Live, and a phone that cannot reach the server leaves the list as it was",
+		async () => {
+			let say: Record<string, number | "unreachable"> = { mandarin: 200, tagalog: 200 };
+			const restore = standInFor((channel) => say[channel] ?? 404);
+			try {
+				await openListenPage();
+				await waitFor(() => liveSection().join(",") === "mandarin,tagalog", 15000, "two Live Channels at the top");
+				// Order follows the Channel List, not the order they answered.
+				expect(collapsedSection().join(",")).toBe("cantonese,english,indonesian,japanese");
+
+				// The phone loses the network: nothing moves.
+				say = { mandarin: "unreachable", tagalog: "unreachable" };
+				await new Promise((resolve) => setTimeout(resolve, 7000));
+				expect(liveSection().join(",")).toBe("mandarin,tagalog");
+				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+
+				// MediaMTX is down behind Caddy: Listeners see "not Live", not
+				// "the server is down".
+				say = { mandarin: 502, tagalog: 200 };
+				await waitFor(() => liveSection().join(",") === "tagalog", 15000, "a 502 to count as not Live");
+				expect(collapsedSection()).toContain("mandarin");
+				expect(document.body.textContent?.toLowerCase()).not.toContain("server");
+			} finally {
+				restore();
+			}
+		},
+		90000,
+	);
+
+	test(
+		"the page polls the list only while the list is on screen",
+		async () => {
+			const tracked = trackFetches();
+			try {
+				await openListenPage("?channel=mandarin");
+				expect(document.querySelector<HTMLDivElement>("#channelListSection")!.hidden).toBe(true);
+				// Long enough for several list polls, were any being made.
+				await new Promise((resolve) => setTimeout(resolve, 8000));
+				const polled = new Set(
+					tracked.requests.filter((url) => url.includes("/index.m3u8")).map((url) => new URL(url).pathname),
+				);
+				expect(Array.from(polled)).toEqual(["/hls/mandarin/index.m3u8"]);
+
+				// Revealing the list starts polling every Channel again.
+				document.querySelector<HTMLButtonElement>("#chooseDifferent")!.click();
+				await waitFor(
+					() => CHANNEL_LIST.split(",").every((id) => tracked.requests.some((url) => url.includes(`/hls/${id}/index.m3u8`))),
+					15000,
+					"every Channel to be polled once the list is visible",
+				);
+			} finally {
+				tracked.restore();
+			}
+		},
+		60000,
+	);
+});
+
+
 // --- mute, the media server banner, and the all-Channels panel (issue #33) ---
 //
 // Its own describe and its own stack, so that a test here may stop the media
@@ -805,3 +990,4 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 		200000,
 	);
 });
+

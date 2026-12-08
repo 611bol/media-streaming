@@ -328,7 +328,7 @@ proves that both failure states are distinguishable and that the retry schedule 
 this file says — see ADR 0007 for why audio playback and everything else split across two
 files.
 
-Five things about it are worth knowing before changing it:
+Six things about it are worth knowing before changing it:
 
 - **It plays `<channel>-aac`, and reads liveness from `<channel>`.** Every Listener plays
   the AAC encoding on every device (ADR 0006); a Channel is Live when an Interpreter is
@@ -350,6 +350,16 @@ Five things about it are worth knowing before changing it:
   open.** A manual retry resets it to 2s, because a tap means somebody is watching and
   expects the next attempt to be prompt. `test/page-ui.test.ts` asserts those numbers, so
   the spec and the code cannot drift apart.
+
+- **Live Channels are listed first; the rest sit in a collapsed `<details>` labelled with
+  their count.** While the Channel List is visible the page asks `/hls/<channel>/index.m3u8`
+  for all six Channels every `LIST_POLL` (3) seconds. A `200` is Live and any other status,
+  a `5xx` included, is not Live: Listeners have no "server down" state. A request that gets
+  no answer leaves that Channel where it was. When the list is hidden (a link that named a
+  Channel) only that Channel is polled. The chosen Channel is **pinned** to the section it
+  was in when chosen, so the screen does not move under a Listener; its "Not broadcasting"
+  message and retry schedule are unchanged. Each section keeps Channel List order. Liveness
+  still comes from the Channel's own path, never from `-aac`.
 
 Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
 language. The tag comes from `channels.json`, which keeps the Channel List the only list.

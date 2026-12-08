@@ -62,7 +62,7 @@
 
 	/* The Channel List. One tap per language, and the taps are large: a
 	   Listener uses this one-handed, in a dim room, during a service. */
-	#channels {
+	#channels ul {
 		display: grid;
 		gap: 0.6rem;
 		margin: 0 0 1.5rem;
@@ -80,6 +80,13 @@
 		background: Field;
 		color: FieldText;
 	}
+
+	/* Live Channels first; the rest in a collapsed section below them. */
+	#noneLive { margin: 0 0 1rem; opacity: 0.8; }
+
+	#liveChannels:empty { display: none; }
+
+	#otherChannels summary { margin: 0 0 0.6rem; cursor: pointer; font-weight: 600; }
 
 	#channels button[aria-pressed="true"] {
 		background: Highlight;
@@ -155,7 +162,17 @@
 	<!-- Filled from the hand-authored Channel List, per ADR 0004. The page asks
 	     the server nothing about which Channels exist, and an encoding is not a
 	     Channel and never appears here. -->
-	<ul id="channels"></ul>
+	<div id="channels">
+		<!-- Said only once the page has asked, and only while no Channel is Live. -->
+		<p id="noneLive" data-message="listenNoneLive" hidden></p>
+		<ul id="liveChannels"></ul>
+		<!-- Every Channel that is not Live yet. Still tappable: the Listener waits
+		     for it and the audio starts by itself. -->
+		<details id="otherChannels" hidden>
+			<summary id="otherChannelsLabel"></summary>
+			<ul id="notLiveChannels"></ul>
+		</details>
+	</div>
 </div>
 
 <!-- Both of these change without the Listener touching anything, which is what

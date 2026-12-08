@@ -39,7 +39,9 @@
     "notBroadcasting": "The translation has not started yet. This page keeps trying.",
     "phoneOffline": "This phone is not connected to the church WiFi. Join the WiFi again to hear the translation.",
     "retryIn": "Trying again in {seconds} seconds.",
-    "retryNow": "Try now"
+    "retryNow": "Try now",
+    "listenNoneLive": "No translation has started yet. A language appears here when its interpreter connects.",
+    "listenNotLiveSection": "Not broadcasting yet ({count})"
   },
   "zh-Hans": {
     "languageName": "普通话",
@@ -81,7 +83,9 @@
     "notBroadcasting": "翻译还没有开始。本页面会继续尝试。",
     "phoneOffline": "这部手机没有连接教会的 WiFi。请重新连接 WiFi，才能听到翻译。",
     "retryIn": "{seconds} 秒后再试一次。",
-    "retryNow": "立即重试"
+    "retryNow": "立即重试",
+    "listenNoneLive": "翻译尚未开始。译员接入后，该语言会显示在这里。",
+    "listenNotLiveSection": "尚未开始（{count}）"
   },
   "zh-Hant": {
     "languageName": "廣東話",
@@ -123,7 +127,9 @@
     "notBroadcasting": "翻譯仲未開始。本頁面會繼續嘗試。",
     "phoneOffline": "呢部手機未連接教會嘅 WiFi。請重新連接 WiFi，先可以聽到翻譯。",
     "retryIn": "{seconds} 秒後再試。",
-    "retryNow": "立即重試"
+    "retryNow": "立即重試",
+    "listenNoneLive": "翻譯尚未開始。譯員接入後，該語言會顯示在這裡。",
+    "listenNotLiveSection": "尚未開始（{count}）"
   },
   "tl": {
     "languageName": "Tagalog",
@@ -165,7 +171,9 @@
     "notBroadcasting": "Hindi pa nagsisimula ang pagsasalin. Patuloy na susubok ang pahinang ito.",
     "phoneOffline": "Hindi nakakonekta ang teleponong ito sa WiFi ng simbahan. Kumonekta muli sa WiFi upang marinig ang pagsasalin.",
     "retryIn": "Susubok muli sa loob ng {seconds} segundo.",
-    "retryNow": "Subukan ngayon"
+    "retryNow": "Subukan ngayon",
+    "listenNoneLive": "Wala pang nagsisimulang salin. Lilitaw dito ang wika kapag nakakonekta na ang interpreter nito.",
+    "listenNotLiveSection": "Hindi pa nagbo-broadcast ({count})"
   },
   "id": {
     "languageName": "Bahasa Indonesia",
@@ -207,7 +215,9 @@
     "notBroadcasting": "Terjemahan belum dimulai. Halaman ini terus mencoba.",
     "phoneOffline": "Ponsel ini tidak terhubung ke WiFi gereja. Sambungkan kembali ke WiFi untuk mendengar terjemahan.",
     "retryIn": "Mencoba lagi dalam {seconds} detik.",
-    "retryNow": "Coba sekarang"
+    "retryNow": "Coba sekarang",
+    "listenNoneLive": "Belum ada terjemahan yang dimulai. Bahasa akan muncul di sini saat penerjemahnya terhubung.",
+    "listenNotLiveSection": "Belum disiarkan ({count})"
   },
   "ja": {
     "languageName": "日本語",
@@ -249,6 +259,8 @@
     "notBroadcasting": "通訳はまだ始まっていません。このページは試み続けます。",
     "phoneOffline": "この端末は教会の WiFi に接続していません。WiFi に接続し直すと、通訳が聞こえます。",
     "retryIn": "{seconds} 秒後にもう一度試します。",
-    "retryNow": "今すぐ試す"
+    "retryNow": "今すぐ試す",
+    "listenNoneLive": "翻訳はまだ始まっていません。通訳者が接続すると、その言語がここに表示されます。",
+    "listenNotLiveSection": "まだ配信されていません（{count}）"
   }
 }
