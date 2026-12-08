@@ -21,7 +21,19 @@ export const ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/,
 // against `bun test --shard`/`--parallel` for this suite.
 export const COMPOSE_PROJECT = "mediastreaming-test";
 export const COMPOSE_NETWORK = `${COMPOSE_PROJECT}_default`;
-export const COMPOSE_ARGS = ["compose", "-p", COMPOSE_PROJECT, "-f", "docker-compose.yml", "-f", "test/docker-compose.test.yml"];
+// `--env-file` replaces the checkout's own .env, so no production value can
+// reach the test stack. docker-compose.yml's required keys read test/test.env.
+export const COMPOSE_ARGS = [
+	"compose",
+	"-p",
+	COMPOSE_PROJECT,
+	"--env-file",
+	"test/test.env",
+	"-f",
+	"docker-compose.yml",
+	"-f",
+	"test/docker-compose.test.yml",
+];
 export const LISTEN = "http://localhost:18080";
 
 // The media server image, read from docker-compose.yml so a test can never
