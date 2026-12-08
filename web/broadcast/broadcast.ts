@@ -45,6 +45,7 @@ const el = {
 	status: required<HTMLElement>("#status"),
 	note: required<HTMLElement>("#note"),
 	panel: required<HTMLElement>("#channel-panel"),
+	banner: required<HTMLElement>("#server-banner"),
 };
 
 // What one read of a Channel's playlist can mean. `live` is a 200 and `notLive`
@@ -79,6 +80,9 @@ interface AppState {
 	// The Channel List, and what the last poll found on each of its Channels.
 	channels: Channel[];
 	statuses: Record<string, ChannelStatus>;
+	// True while any Channel's playlist answers 5xx: the media server is not
+	// responding properly, whatever the Channel is doing.
+	serverDown: boolean;
 	message: MessageKey;
 }
 
@@ -104,6 +108,7 @@ const state: AppState = {
 	occupancyKnown: false,
 	channels: [],
 	statuses: {},
+	serverDown: false,
 	message: "statusIdle",
 };
 
@@ -141,7 +146,13 @@ function render(): void {
 	// The button is disabled on an occupied Channel, before it is pressed. The
 	// server refuses a second publisher outright, so offering the button anyway
 	// would produce a confusing failure at the worst possible moment.
-	el.goLive.disabled = state.starting || (!state.live && state.occupied) || !state.stream;
+	el.goLive.disabled =
+		state.starting || (!state.live && state.occupied) || !state.stream || state.serverDown;
+
+	// A server that is not responding is not a Channel that is free. The banner
+	// says so in words, and the go-live button above is disabled with it.
+	el.banner.hidden = !state.serverDown;
+	el.banner.textContent = t("broadcastServerDown");
 
 	el.status.textContent = t(state.message);
 	el.status.dataset.state = state.live ? "live" : "idle";
@@ -415,6 +426,7 @@ async function refreshStatuses(): Promise<void> {
 	ids.forEach((id, index) => {
 		state.statuses[id] = answers[index];
 	});
+	state.serverDown = answers.includes("down");
 
 	// The panel is told about every Channel, always. But while this Interpreter
 	// is Live the playlist is answering because of them. Reading that as

@@ -759,4 +759,49 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 		},
 		240000,
 	);
+
+	test(
+		"the page says the media server is not responding, and never calls a Channel free",
+		async () => {
+			await openBroadcastPage();
+			choose("#language", "en");
+			choose("#channel", "mandarin");
+			const banner = () => document.querySelector<HTMLElement>("#server-banner")!;
+			const goLive = () => document.querySelector<HTMLButtonElement>("#golive")!;
+
+			// A healthy server: no banner, and a free Channel can be taken.
+			await waitFor(() => goLive().disabled === false, 15000, "the go-live button to be enabled on a free Channel");
+			expect(banner().hidden).toBe(true);
+
+			try {
+				// A real 5xx: Caddy answers 502 for every playlist once the media
+				// server is gone.
+				await docker(["stop", "-t", "2", MEDIA_SERVER]);
+				await waitFor(() => banner().hidden === false, 30000, "the banner to say the media server is not responding");
+				expect(banner().textContent).toContain("The media server is not responding");
+
+				// The page must not call the Channel free: go-live is disabled,
+				// no Channel claims to be not Live, and the page says it cannot tell.
+				expect(goLive().disabled).toBe(true);
+				const rows = Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.status);
+				expect(rows.length).toBeGreaterThan(0);
+				expect(rows.every((status) => status === "unknown")).toBe(true);
+				expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("cannot tell");
+
+				// In the Interpreter's own language.
+				choose("#language", "ja");
+				expect(banner().textContent).not.toContain("The media server");
+				expect(banner().textContent).not.toBe("");
+				choose("#language", "en");
+			} finally {
+				await docker(["start", MEDIA_SERVER]);
+			}
+
+			// The server returns: the banner goes, with no reload, and the
+			// Channel can be taken again.
+			await waitFor(() => banner().hidden === true, 60000, "the banner to clear once the media server is back");
+			await waitFor(() => goLive().disabled === false, 15000, "the go-live button to be enabled again");
+		},
+		200000,
+	);
 });
