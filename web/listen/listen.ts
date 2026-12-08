@@ -44,10 +44,20 @@ const BACKOFF = [2, 4, 8, 15];
 // believing the translation is still running.
 const WHILE_PLAYING = 2;
 
+// How often the page asks about every Channel while the Channel List is on
+// screen, in seconds. A Channel that goes Live reaches the top of the list
+// within about this long, and fifty Listeners add one small request per
+// Channel per interval and nothing while they are playing with the list hidden.
+const LIST_POLL = 3;
+
 const el = {
 	language: required<HTMLSelectElement>("#language"),
 	channelListSection: required<HTMLDivElement>("#channelListSection"),
-	channels: required<HTMLUListElement>("#channels"),
+	noneLive: required<HTMLElement>("#noneLive"),
+	liveChannels: required<HTMLUListElement>("#liveChannels"),
+	otherChannels: required<HTMLDetailsElement>("#otherChannels"),
+	otherChannelsLabel: required<HTMLElement>("#otherChannelsLabel"),
+	notLiveChannels: required<HTMLUListElement>("#notLiveChannels"),
 	chooseDifferent: required<HTMLButtonElement>("#chooseDifferent"),
 	status: required<HTMLElement>("#status"),
 	countdown: required<HTMLElement>("#countdown"),
@@ -85,6 +95,22 @@ const state = {
 	remaining: 0,
 	// True while an ask is in flight, so a slow answer cannot start a second.
 	asking: false,
+	// What the page last heard about each Channel's own playlist. A Channel with
+	// no entry has not been heard from, and is shown as not Live.
+	live: new Map<string, boolean>(),
+	// False until the first round of questions about the list has been answered
+	// or has failed, so the page does not claim "nothing is Live" before it has
+	// asked.
+	polled: false,
+	// Whether the chosen Channel was Live when the Listener chose it, which is
+	// the section it stays in for as long as it is chosen. null: not yet known.
+	pinned: null as boolean | null,
+	// True while a round of questions about the list is in flight.
+	listAsking: false,
+	// The sections as last drawn, so a poll that changes nothing moves nothing.
+	layout: "",
+	// One <li> per Channel, built once.
+	items: new Map<string, HTMLLIElement>(),
 	hls: null as Hls | null,
 };
 
@@ -140,10 +166,11 @@ function render(): void {
 	document.documentElement.lang = state.language;
 	applyTranslations(document, t);
 
-	for (const button of el.channels.querySelectorAll("button")) {
+	for (const button of el.channelListSection.querySelectorAll("button")) {
 		button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
 	}
 
+	renderChannelList();
 	el.channelListSection.hidden = !state.showChannelList;
 	el.chooseDifferent.hidden = state.showChannelList;
 
@@ -157,6 +184,59 @@ function render(): void {
 	el.countdown.hidden = !waiting();
 	el.retry.hidden = !waiting();
 	renderCountdown();
+}
+
+// The Channel List, split in two: Live Channels first, the rest collapsed below.
+// Each section follows the Channel List's own order, so a language is always in
+// the same place; the page derives the sections from the list and never adds or
+// removes a Channel (ADR 0004).
+//
+// The chosen Channel is pinned. It stays in the section it was in when it was
+// chosen, so the screen a Listener is reading never moves away from them, and
+// its own wait, message and retry schedule carry on as they always did.
+function isShownLive(channel: Channel): boolean {
+	if (channel.id === state.channel) return state.pinned ?? false;
+	return state.live.get(channel.id) ?? false;
+}
+
+function renderChannelList(): void {
+	const live = state.channels.filter(isShownLive);
+	const rest = state.channels.filter((channel) => !isShownLive(channel));
+
+	const layout = `${live.map((c) => c.id).join(",")}|${rest.map((c) => c.id).join(",")}`;
+	if (layout !== state.layout) {
+		state.layout = layout;
+		el.liveChannels.replaceChildren(...live.map((c) => state.items.get(c.id)!));
+		el.notLiveChannels.replaceChildren(...rest.map((c) => state.items.get(c.id)!));
+	}
+
+	el.noneLive.hidden = !state.polled || live.length > 0;
+	el.otherChannels.hidden = !state.polled || rest.length === 0;
+	el.otherChannelsLabel.textContent = fill(state.translate("listenNotLiveSection"), { count: rest.length });
+}
+
+// One round of questions about every Channel, as often as LIST_POLL says and
+// only while the list is on screen. The chosen Channel is left out: it is
+// pinned, and ask() already asks about it. A request that gets no answer at all
+// leaves that Channel as it was, so a walk past a thick wall does not empty the
+// list; any answer that is not a 200, a 5xx included, is "not Live".
+async function askAboutList(): Promise<void> {
+	if (state.listAsking || !state.showChannelList) return;
+	state.listAsking = true;
+	try {
+		await Promise.all(
+			state.channels
+				.filter((channel) => channel.id !== state.channel)
+				.map(async (channel) => {
+					const live = await channelIsLive(channel.id);
+					if (live !== null) state.live.set(channel.id, live);
+				}),
+		);
+	} finally {
+		state.listAsking = false;
+	}
+	state.polled = true;
+	render();
 }
 
 // The countdown is a whole translated sentence with a number in it, never a
@@ -225,6 +305,7 @@ async function fillChannels(): Promise<void> {
 
 	for (const channel of channels) {
 		const item = document.createElement("li");
+		state.items.set(channel.id, item);
 		const button = document.createElement("button");
 		button.type = "button";
 		button.dataset.channel = channel.id;
@@ -246,8 +327,8 @@ async function fillChannels(): Promise<void> {
 
 		button.addEventListener("click", () => chooseChannel(channel.id));
 		item.append(button);
-		el.channels.append(item);
 	}
+	renderChannelList();
 }
 
 // The address always names the current Channel, so it can be re-shared,
@@ -269,6 +350,7 @@ function chooseChannel(id: string): void {
 
 	const changed = state.channel !== id;
 	state.channel = id;
+	if (changed) state.pinned = state.live.get(id) ?? null;
 	reflectChannelInAddress(id);
 
 	if (!state.languageChosen && channel.language) useLanguage(channel.language);
@@ -439,6 +521,14 @@ async function ask(): Promise<void> {
 	// Channel's state under another Channel's name.
 	if (state.channel !== asked) return;
 
+	// Remember what was heard, so that the Channel falls into the right section
+	// if the Listener moves on. A Channel reached by a link has no section yet;
+	// its first answer fixes it.
+	if (live !== null) {
+		state.live.set(asked, live);
+		if (state.pinned === null) state.pinned = live;
+	}
+
 	if (live === true) {
 		state.attempt = 0;
 		if (!attached()) {
@@ -511,6 +601,7 @@ el.retry.addEventListener("click", () => {
 el.chooseDifferent.addEventListener("click", () => {
 	state.showChannelList = true;
 	render();
+	askAboutList();
 });
 
 // The one tap a blocked Listener needs. Unlike every play() call above, this
@@ -555,7 +646,14 @@ async function start(): Promise<void> {
 		// and the player has no source at all.
 		setPhase("idle");
 	}
-	setInterval(tick, 1000);
+	askAboutList();
+
+	let ticks = 0;
+	setInterval(() => {
+		tick();
+		ticks += 1;
+		if (ticks % LIST_POLL === 0) askAboutList();
+	}, 1000);
 }
 
 start().catch(() => {
