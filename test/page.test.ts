@@ -31,7 +31,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack } from "./helpers";
+import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+
+// Certs and images are made before any hook timer starts (see helpers.ts).
+await prepareStack();
 
 // The exact image ADR 0006 needed hardware confirmation to trust: Chromium
 // built WITH proprietary codecs, so canPlayType('audio/mp4; codecs="mp4a.40.2"')

@@ -44,10 +44,14 @@ HTTP. So `8189/udp` is the one MediaMTX port published to the host.
 |---|---|---|
 | `8080` | HTTP | Every congregation phone. Listen Page and LL-HLS. |
 | `8443` | HTTPS | The three Interpreter Macs only. Broadcast Page and WHIP. |
+| `8189/udp` | DTLS-SRTP | The three Interpreter Macs only. WebRTC media. |
 
 These are the default host ports. `LISTEN_PORT` and `BROADCAST_PORT` in `.env` change the
 host side. The container side is fixed.
-| `8189/udp` | DTLS-SRTP | The three Interpreter Macs only. WebRTC media. |
+
+The server also needs outbound access. Caddy uses the Cloudflare API over HTTPS to get the
+certificate. It also checks the DNS-01 challenge record through the public resolvers
+`1.1.1.1` and `1.0.0.1` (port 53), because a LAN resolver often cannot see that record.
 
 MediaMTX also listens on `8554` for Real Time Streaming Protocol (RTSP) over TCP. It is
 published nowhere. It is both the input and the output of the AAC transcode, which runs as

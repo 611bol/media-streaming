@@ -69,7 +69,10 @@ await GlobalRegistrator.register({
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack } from "./helpers";
+import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+
+// Certs and images are made before any hook timer starts (see helpers.ts).
+await prepareStack();
 
 // A fetch that gives up after timeoutMs, resolving null on any failure —
 // the same shape as helpers.ts's own fetchWithTimeout, but built on the

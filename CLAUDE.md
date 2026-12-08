@@ -117,7 +117,9 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **The test stack never reads `.env`.** `COMPOSE_ARGS` in `test/helpers.ts` passes
   `--env-file test/test.env`, and the overlay sets an empty `BROADCAST_HOST` (the site
   answers on any name) and the self-signed `certs/` placeholder. `certs/` is git-ignored;
-  make the placeholder with openssl or `mkcert` before the first test run. Real Let's
+  the test files make the placeholder with openssl when it is missing (`prepareStack()` in
+  `test/helpers.ts`, which also builds the images first, so the ~100 s xcaddy build never
+  runs inside a test hook's timer). Real Let's
   Encrypt issuance is not tested; check it by hand on the production server.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added

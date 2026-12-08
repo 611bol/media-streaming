@@ -8,7 +8,7 @@
 // shares — still need exactly one home. See issue #26 and ADR 0007 for why
 // this file exists and what it does not do.
 
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
@@ -90,6 +90,40 @@ export async function run(command: string, args: string[]): Promise<{ output: st
 
 export function docker(args: string[]): Promise<{ output: string; status: number }> {
 	return run("docker", args);
+}
+
+// prepareStack()
+//
+// What a fresh checkout lacks before the stack can start, done once per process
+// and outside any test hook's timer:
+//   - certs/, the git-ignored self-signed placeholder the test overlay mounts.
+//     It is made with openssl when it is missing.
+//   - the images. The first xcaddy build takes about 100 seconds, which is more
+//     than any beforeAll waits, so it is built here, with its own long wait.
+// Each test file calls this once at the top, with `await`.
+let prepared: Promise<void> | null = null;
+
+export function prepareStack(): Promise<void> {
+	prepared ??= (async () => {
+		if (!existsSync(`${ROOT}/certs/broadcast.crt`) || !existsSync(`${ROOT}/certs/broadcast.key`)) {
+			mkdirSync(`${ROOT}/certs`, { recursive: true });
+			const made = await run("openssl", [
+				"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+				"-keyout", "certs/broadcast.key", "-out", "certs/broadcast.crt",
+				"-subj", "/CN=localhost",
+				"-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+			]);
+			if (made.status !== 0) {
+				throw new Error(
+					"certs/ is missing and openssl could not make the placeholder. Run: mkcert -cert-file certs/broadcast.crt " +
+						`-key-file certs/broadcast.key localhost 127.0.0.1\n${made.output}`,
+				);
+			}
+		}
+		const built = await run("docker", [...COMPOSE_ARGS, "build"]);
+		if (built.status !== 0) throw new Error(`docker compose build failed:\n${built.output}`);
+	})();
+	return prepared;
 }
 
 // bringUpStack() / tearDownStack()
