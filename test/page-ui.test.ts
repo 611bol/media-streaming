@@ -397,6 +397,21 @@ function choose(selector: string, value: string): void {
 	el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+describe("the Broadcast Page's mute button, before anyone is Live", () => {
+	// Toggling a mute needs a WebRTC session, which HappyDOM does not have, so
+	// test/page.test.ts covers that against a real browser. What HappyDOM can
+	// check is the markup the page is served with. This reads the real
+	// index.html, not the copy in BROADCAST_BODY.
+	test("is hidden, and says Muted for assistive technology, until the Interpreter goes Live", () => {
+		const page = document.createElement("div");
+		page.innerHTML = readFileSync(`${ROOT}/web/broadcast/index.html`, "utf8");
+		const button = page.querySelector<HTMLButtonElement>("#mute")!;
+		expect(button.hidden).toBe(true);
+		expect(button.getAttribute("aria-pressed")).toBe("true");
+		expect(button.dataset.state).toBe("muted");
+	});
+});
+
 describe("the translations", () => {
 	// This scenario needs no HappyDOM and no stack at all: it is a plain read
 	// of the translation table, exactly as the old probe's

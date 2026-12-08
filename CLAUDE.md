@@ -292,7 +292,10 @@ Four things about it are worth knowing before changing it:
   is heard, each with a text label, and `aria-pressed` is true while Muted. Muting disables
   the outgoing audio track. The WebRTC session stays up, MediaMTX keeps the path, the
   playlist keeps answering `200`, and the AAC transcode keeps running — MediaMTX never
-  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). The page sends a
+  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). Toggling the mute is tested in
+  `test/page.test.ts`, because HappyDOM has no WebRTC; `test/page-ui.test.ts` checks only the
+  button's initial markup. That same test also covers a Listener hearing silence while Muted,
+  then the Interpreter once unmuted, by reading the level of the decoded audio. The page sends a
   **clone** of the microphone track and mutes the clone. The level meter reads the
   original. A disabled track reads as silence, so muting the original would blind the
   meter. A change of input while Live joins the connection in whatever state the button
