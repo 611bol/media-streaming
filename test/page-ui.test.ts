@@ -290,8 +290,15 @@ const BROADCAST_BODY = `
 </div>
 <button id="golive" type="button" data-message="goLive" disabled></button>
 <button id="stop" type="button" data-message="stop" hidden></button>
+<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden></button>
+<p id="muted-warning" role="alert" hidden></p>
 <p id="status" data-state="idle"></p>
 <p id="note"></p>
+<p id="server-banner" role="alert" hidden></p>
+<section>
+	<h2 data-message="broadcastPanelHeading"></h2>
+	<ul id="channel-panel"></ul>
+</section>
 `;
 
 // Every URL a page instance asked for, resolved to an absolute URL exactly as
@@ -689,5 +696,67 @@ describe("the Listen Page and the Broadcast Page", () => {
 			expect(document.querySelector<HTMLSelectElement>("#language")!.value).toBe("ja");
 		},
 		60000,
+	);
+});
+
+
+// --- mute, the media server banner, and the all-Channels panel (issue #33) ---
+//
+// Its own describe and its own stack, so that a test here may stop the media
+// server without any other scenario in this file noticing. Mute itself needs
+// a real WebRTC session, so test/page.test.ts covers it; this block covers
+// what a Broadcast Page tells an Interpreter about the server and the six
+// Channels.
+const PANEL_CHANNEL = "english";
+const PANEL_TONE = "mediastreaming-page-ui-panel-tone";
+const MEDIA_SERVER = "mediamtx-test";
+
+function panelStatus(channel: string): string | null {
+	return document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${channel}"]`)?.dataset.status ?? null;
+}
+
+describe("the Broadcast Page tells an Interpreter about the server and the Channels", () => {
+	beforeAll(async () => {
+		await bringUpTestStack();
+	}, 120000);
+
+	afterAll(async () => {
+		await docker(["rm", "-f", PANEL_TONE]);
+		await tearDownStack();
+	}, 60000);
+
+	afterEach(async () => {
+		await window.happyDOM.abort().catch(() => {});
+	});
+
+	test(
+		"the panel shows all six Channels as Live or not Live",
+		async () => {
+			await openBroadcastPage();
+			choose("#language", "en");
+
+			const ids = () => Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.channel);
+			await waitFor(() => ids().join(",") === CHANNEL_LIST, 15000, "the panel to list every Channel in the Channel List");
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 15000, "the idle Channel to read as not Live");
+			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Not live");
+
+			// A Channel somebody else publishes on shows as Live, though it is
+			// not the Channel this Interpreter selected.
+			await docker(["rm", "-f", PANEL_TONE]);
+			await startTone(PANEL_TONE, PANEL_CHANNEL, 40);
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "live", 60000, "the panel to show the other Channel as Live");
+			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Live");
+
+			// ...and goes back to not Live when the publisher stops.
+			await docker(["rm", "-f", PANEL_TONE]);
+			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 120000, "the panel to show the Channel as not Live again");
+
+			// In the Interpreter's own language.
+			choose("#language", "ja");
+			const heading = document.querySelector<HTMLElement>("h2[data-message='broadcastPanelHeading']")!.textContent ?? "";
+			expect(heading).not.toBe("");
+			expect(heading).not.toContain("All channels");
+		},
+		240000,
 	);
 });

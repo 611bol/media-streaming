@@ -12,13 +12,15 @@ import type { Language, MessageKey, Messages } from "../shared/i18n";
 import { required } from "../shared/dom";
 import type { Channel } from "../shared/channel";
 
-// How often the page asks whether the selected Channel is free. Two seconds is
-// short enough that an Interpreter waiting for a colleague to stop sees the
-// button enable without reloading, and long enough to be nothing on a LAN.
+// How often the page asks whether each Channel is Live. Two seconds is short
+// enough that an Interpreter waiting for a colleague to stop sees the button
+// enable without reloading, and that a Channel which dropped shows in the
+// panel promptly. It is long enough to be nothing on a LAN.
 //
-// The media server logs one line per ask, and the page stops asking while its
-// own Interpreter is Live. So an idle Broadcast Page left open all morning is
-// the loudest thing in that log. That is log volume, not load.
+// The media server logs one line per Channel per ask, and the page keeps asking
+// while its own Interpreter is Live, so the panel stays true. So a Broadcast
+// Page left open all morning is the loudest thing in that log. That is log
+// volume, not load.
 const OCCUPANCY_INTERVAL = 2000;
 
 // How often the level meter is read. A meter driven by requestAnimationFrame
@@ -42,7 +44,14 @@ const el = {
 	stop: required<HTMLButtonElement>("#stop"),
 	status: required<HTMLElement>("#status"),
 	note: required<HTMLElement>("#note"),
+	panel: required<HTMLElement>("#channel-panel"),
 };
+
+// What one read of a Channel's playlist can mean. `live` is a 200 and `notLive`
+// is a 404. `down` is a 5xx: the media server is not responding properly, which
+// says nothing about the Channel. `unknown` is everything else, including no
+// answer at all. Only `notLive` may ever be read as "free".
+type ChannelStatus = "live" | "notLive" | "down" | "unknown";
 
 interface AppState {
 	messages: Messages | null;
@@ -67,6 +76,9 @@ interface AppState {
 	starting: boolean;
 	occupied: boolean;
 	occupancyKnown: boolean;
+	// The Channel List, and what the last poll found on each of its Channels.
+	channels: Channel[];
+	statuses: Record<string, ChannelStatus>;
 	message: MessageKey;
 }
 
@@ -90,6 +102,8 @@ const state: AppState = {
 	starting: false,
 	occupied: false,
 	occupancyKnown: false,
+	channels: [],
+	statuses: {},
 	message: "statusIdle",
 };
 
@@ -135,6 +149,25 @@ function render(): void {
 	// The recovery window is stated rather than left as a surprise. An
 	// Interpreter whose browser crashed meets their own stale session here.
 	el.note.textContent = state.occupied && !state.live ? t("recoveryNote") : "";
+
+	renderPanel();
+}
+
+const PANEL_WORDS: Record<ChannelStatus, MessageKey> = {
+	live: "broadcastPanelLive",
+	notLive: "broadcastPanelNotLive",
+	down: "broadcastPanelUnknown",
+	unknown: "broadcastPanelUnknown",
+};
+
+// The panel shows what the last poll found on every Channel. A Channel the
+// poll has not reached yet reads as unknown, never as not Live.
+function renderPanel(): void {
+	for (const row of el.panel.querySelectorAll<HTMLElement>("li[data-channel]")) {
+		const status = state.statuses[row.dataset.channel as string] ?? "unknown";
+		row.dataset.status = status === "down" ? "unknown" : status;
+		row.querySelector(".panel-status")!.textContent = state.translate(PANEL_WORDS[status]);
+	}
 }
 
 function say(message: MessageKey): void {
@@ -193,6 +226,12 @@ function fillLanguages(): void {
 
 // --- the Channels -------------------------------------------------------
 
+function channelName(channel: Channel): string {
+	return channel.labelEn && channel.labelEn !== channel.label
+		? `${channel.label} (${channel.labelEn})`
+		: channel.label;
+}
+
 async function fillChannels(): Promise<void> {
 	const response = await fetch("/channels.json", { cache: "no-store" });
 	if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
@@ -204,12 +243,21 @@ async function fillChannels(): Promise<void> {
 		// The Channel List is the only source of Channel labels, per ADR 0004.
 		// The translation table must not restate them, which would be a second
 		// list to keep in sync.
-		option.textContent =
-			channel.labelEn && channel.labelEn !== channel.label
-				? `${channel.label} (${channel.labelEn})`
-				: channel.label;
+		option.textContent = channelName(channel);
 		el.channel.append(option);
+
+		const row = document.createElement("li");
+		row.dataset.channel = channel.id;
+		const name = document.createElement("span");
+		name.className = "panel-name";
+		name.textContent = channelName(channel);
+		const status = document.createElement("span");
+		status.className = "panel-status";
+		row.append(name, " ", status);
+		el.panel.append(row);
 	}
+	state.channels = channels;
+	render();
 
 	const chosen = recall(REMEMBERED_CHANNEL);
 	if (chosen && channels.some((channel) => channel.id === chosen)) {
@@ -220,7 +268,7 @@ async function fillChannels(): Promise<void> {
 		remember(REMEMBERED_CHANNEL, el.channel.value);
 		state.occupancyKnown = false;
 		say("statusIdle");
-		checkOccupancy();
+		refreshStatuses();
 	});
 }
 
@@ -333,29 +381,51 @@ function meter(stream: MediaStream): void {
 	}, LEVEL_INTERVAL);
 }
 
-// --- whether the Channel is free ----------------------------------------
+// --- whether each Channel is Live ---------------------------------------
 
-// Read from the Channel's own playlist on this page's own origin, not from the
-// control API, so ADR 0004 is untouched and no control API is exposed. A 200
-// means occupied and a 404 means free.
+async function statusOf(channel: string): Promise<ChannelStatus> {
+	try {
+		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
+		if (response.ok) return "live";
+		if (response.status === 404) return "notLive";
+		if (response.status >= 500) return "down";
+		return "unknown";
+	} catch {
+		// The page could not ask. It must not claim a Channel is free, and it
+		// must not claim it is occupied either.
+		return "unknown";
+	}
+}
+
+// Read from each Channel's own playlist on this page's own origin, not from
+// the control API, so ADR 0004 is untouched and no control API is exposed. A
+// 200 means Live and a 404 means not Live.
 //
 // This is ADVISORY. The playlist appears slightly after a publisher starts and
 // lingers briefly after one drops, so the answer can be stale. It drives the
 // UI only. The real enforcement is `overridePublisher: false` in the server
 // configuration, which refuses a second publisher outright.
-async function checkOccupancy(): Promise<void> {
-	// While this Interpreter is Live the playlist is answering because of them.
-	// Reading that as somebody else would disable the page against its own user.
-	if (state.live || state.starting) return;
+//
+// One poll reads all six Channels: the panel shows them all, and the selected
+// one is the Channel whose answer decides whether the go-live button is
+// enabled.
+async function refreshStatuses(): Promise<void> {
+	const ids = state.channels.map((channel) => channel.id);
+	const answers = await Promise.all(ids.map(statusOf));
+	ids.forEach((id, index) => {
+		state.statuses[id] = answers[index];
+	});
 
-	const channel = el.channel.value;
-	let occupied: boolean;
-	try {
-		const response = await fetch(`/hls/${channel}/index.m3u8`, { cache: "no-store" });
-		occupied = response.ok;
-	} catch {
-		// The page could not ask. It must not claim the Channel is free, and it
-		// must not claim it is occupied either.
+	// The panel is told about every Channel, always. But while this Interpreter
+	// is Live the playlist is answering because of them. Reading that as
+	// somebody else would disable the page against its own user.
+	if (state.live || state.starting) {
+		render();
+		return;
+	}
+
+	const selected = state.statuses[el.channel.value];
+	if (selected !== "live" && selected !== "notLive") {
 		state.occupancyKnown = false;
 		state.occupied = false;
 		say("occupancyUnknown");
@@ -365,6 +435,7 @@ async function checkOccupancy(): Promise<void> {
 	// A Channel that has become free again since the last look, or a first
 	// answer, is news worth showing. An unchanged answer is not, so a message
 	// the Interpreter is reading is left alone.
+	const occupied = selected === "live";
 	const changed = !state.occupancyKnown || occupied !== state.occupied;
 	state.occupancyKnown = true;
 	state.occupied = occupied;
@@ -433,7 +504,7 @@ async function goLive(): Promise<void> {
 			// the two things happened.
 			teardown();
 			state.starting = false;
-			await checkOccupancy();
+			await refreshStatuses();
 			if (!state.occupied) say("connectionFailed");
 			return;
 		}
@@ -473,7 +544,7 @@ async function stop(): Promise<void> {
 	if (sessionUrl) {
 		await fetch(sessionUrl, { method: "DELETE" }).catch(() => {});
 	}
-	checkOccupancy();
+	refreshStatuses();
 }
 
 // Closing the page ends the session too. Otherwise the Channel stays held
@@ -509,8 +580,8 @@ async function start(): Promise<void> {
 	}
 
 	say("statusIdle");
-	await checkOccupancy();
-	setInterval(checkOccupancy, OCCUPANCY_INTERVAL);
+	await refreshStatuses();
+	setInterval(refreshStatuses, OCCUPANCY_INTERVAL);
 }
 
 start().catch(() => say("channelsUnavailable"));

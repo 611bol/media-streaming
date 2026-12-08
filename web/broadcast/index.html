@@ -89,6 +89,22 @@
 	#status[data-state="live"] { border-color: #b3261e; font-weight: 600; }
 
 	#note { margin-top: 0.75rem; font-size: 0.9rem; opacity: 0.75; }
+
+	h2 { font-size: 1.1rem; margin: 2rem 0 0.5rem; }
+
+	/* The panel of all six Channels. A colour never stands alone: every row
+	   also says Live, Not live, or Unknown in words. */
+	#channel-panel { list-style: none; margin: 0; padding: 0; }
+
+	#channel-panel li {
+		display: flex;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 0.5rem 0;
+		border-bottom: 1px solid var(--edge);
+	}
+
+	#channel-panel li[data-status="live"] .panel-status { font-weight: 600; color: #b3261e; }
 </style>
 </head>
 <body>
@@ -129,6 +145,11 @@
 
 <p id="status" data-state="idle"></p>
 <p id="note"></p>
+
+<section>
+	<h2 data-message="broadcastPanelHeading"></h2>
+	<ul id="channel-panel"></ul>
+</section>
 
 <script type="module" src="./broadcast.ts"></script>
 </body>
