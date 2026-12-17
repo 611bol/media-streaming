@@ -107,7 +107,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   key. `BROADCAST_HOST`, `CF_API_TOKEN`, `ACME_EMAIL` and `LAN_IP` are required
   (`${VAR:?}`), so Compose stops and names a missing key. `LISTEN_PORT` and
   `BROADCAST_PORT` only change the *host* side of the port mappings; container ports and
-  the Caddyfile's site ports stay fixed.
+  the Caddyfile's site ports stay fixed. `CHURCH_NAME` is optional; see the logo below.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
@@ -131,6 +131,30 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   the broadcast site of the `Caddyfile`. The same is true of `web/shared/`, which holds the
   words both pages show. Copying either into `web/broadcast/` would create a second list to
   keep in sync, which is the cost ADR 0004 exists to avoid.
+- **The church's logo is `branding/`, a git-ignored folder beside `.env`, served on the
+  Listen origin only** (#39). Compose mounts it read-only at `/branding` in Caddy. The
+  Listen site serves exactly four names from it — `logo.svg`, `logo.png`,
+  `logo-dark.svg`, `logo-dark.png` — under `/branding/`. Anything else in the folder 404s.
+  The Broadcast site has no route to it, so it serves no logo. A missing folder is not a
+  fault: Docker makes it, empty, and the stack starts.
+  The Listen Page learns what exists from **`GET /branding.json`** (Listen origin only):
+
+  ```json
+  {"churchName": "…", "logo": "/branding/logo.svg", "logoDark": null}
+  ```
+
+  `logo` and `logoDark` are a URL or `null`. SVG wins over PNG. `logoDark` is `null`
+  whenever `logo` is, so **`logo === null` means no band**, the one rule the page needs.
+  `churchName` is `CHURCH_NAME` from `.env`, `""` when unset, and is the logo's `alt`
+  (`""` makes it decoration). The document is a Caddy `templates` file,
+  `caddy/branding.json`, rendered per request with `fileExists`, and the name goes
+  through `toJson`. That is why it is a template and not a file the build writes: Caddy
+  alone knows which files the deployment put in the folder, a logo swap needs no restart,
+  and `toJson` escapes any quote or backslash in a church's name, which hand-written
+  string splicing would not. A `CHURCH_NAME` change needs `docker compose up -d caddy`.
+  The test overlay mounts `test/branding/` (a sample logo, never a real church's) at the
+  same target, so it replaces the production mount; `test/stack.test.ts` sets
+  `TEST_BRANDING_DIR` to try a missing folder, a PNG-only folder and a dark-only folder.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -172,7 +196,7 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 |---|---|---|
 | `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
-| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable |
+| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json` |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: Channel List rendering, the retry schedule, the two failure states, address-bar/history behavior |
 
