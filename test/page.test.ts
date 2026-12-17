@@ -638,18 +638,32 @@ test(
 			  };
 			  delete window.MediaSource;
 			  delete window.ManagedMediaSource;
+			  // #12 detaches a failing native source right away on "error" (clearing
+			  // src and resetting networkState to 0), so record the real assignment
+			  // and networkState transition as Chromium fires them instead of racing
+			  // them with a 200 ms poll.
+			  const player = document.querySelector("#player");
+			  const seen = { srcs: [], states: [] };
+			  window.__nativeFallback = seen;
+			  const record = () => {
+			    if (player.src) seen.srcs.push(player.src);
+			    if (player.networkState !== 0) seen.states.push(player.networkState);
+			  };
+			  new MutationObserver(record).observe(player, { attributes: true, attributeFilter: ["src"] });
+			  for (const ev of ["loadstart", "error"]) player.addEventListener(ev, record);
 			})()`);
 
 			await tapChannel(view, HEARD_CHANNEL);
 
 			await waitFor(
 				view,
-				"document.querySelector('#player').networkState !== 0",
+				"window.__nativeFallback.states.length > 0 && window.__nativeFallback.srcs.some((s) => s.includes('.m3u8'))",
 				PLAYLIST_APPEARS,
 				"the element to attempt loading the native fallback source",
 			);
-			expect(await view.evaluate<boolean>("document.querySelector('#player').src.includes('.m3u8')")).toBe(true);
-			expect(await view.evaluate<boolean>("document.querySelector('#player').networkState !== 0")).toBe(true);
+			const seen = await view.evaluate<{ srcs: string[]; states: number[] }>("window.__nativeFallback");
+			expect(seen.srcs.some((s) => s.includes(".m3u8"))).toBe(true);
+			expect(seen.states.some((n) => n !== 0)).toBe(true);
 		} finally {
 			view.close();
 		}
