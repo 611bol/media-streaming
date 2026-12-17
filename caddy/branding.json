@@ -9,7 +9,7 @@
 
   CHURCH_NAME goes through toJson, so a quote, a backslash or a control
   character in it can never break the document. Go's encoder also writes <, >
-  and & as <, > and &, which is still the same JSON string.
+  and & as \u003c, \u003e and \u0026, which is still the same JSON string.
 */ -}}
 {{- $logo := "null" -}}
 {{- $dark := "null" -}}
