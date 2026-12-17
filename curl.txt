@@ -1,0 +1,60 @@
+$ curl -sk https://localhost:18443/ | grep -o "<div id=\"root\"></div>\|/assets/[^\"]*" | sort -u
+/assets/broadcast-B7OkZoZP.js
+/assets/utils-C7OY0MK_.js
+/assets/utils-CDVVL4_Q.css
+<div id="root"></div>
+
+# #39: Listen origin vs Broadcast origin
+http://localhost:18080/branding.json             200 application/json
+http://localhost:18080/branding/logo.svg         200 image/svg+xml
+http://localhost:18080/branding/logo-dark.svg    200 image/svg+xml
+http://localhost:18080/branding/README.md        404 
+https://localhost:18443/branding.json            404 
+https://localhost:18443/branding/logo.svg        404 
+http://localhost:18080/shared/messages.json      404 
+
+$ curl -s http://localhost:18080/branding.json
+{"churchName":"Test \"Church\" \u003cof\u003e \u0026 \\ 恩典堂","logo":"/branding/logo.svg","logoDark":"/branding/logo-dark.svg"}
+
+
+# #30: simulator, 30 Listeners for 10 s against the live Mandarin Channel
+$ bun scripts/simulate-listeners.ts --url http://localhost:18080 --listeners 30 --seconds 10
+simulating 30 Listeners on mandarin-aac at http://localhost:18080 for 10s each, starting over 30s
+  2026-12-17T16:16:49.746Z  active 5  requests 67  failures 0
+  2026-12-17T16:16:54.747Z  active 10  requests 210  failures 0
+  2026-12-17T16:16:59.749Z  active 10  requests 403  failures 0
+  2026-12-17T16:17:04.750Z  active 10  requests 578  failures 0
+  2026-12-17T16:17:09.752Z  active 10  requests 771  failures 0
+  2026-12-17T16:17:14.752Z  active 10  requests 933  failures 0
+  2026-12-17T16:17:19.752Z  active 5  requests 1058  failures 0
+Listeners:            30
+elapsed:              40.0 s
+requests:             1096
+failures:             0
+Listeners with no audio: 0
+traffic, all Listeners: 802 kbit/s
+traffic, per Listener:  26.7 kbit/s
+playlist reload ms:   p50 763  p95 937  max 960
+exit=0
+$ bun scripts/simulate-listeners.ts --url http://localhost:18080 --channel japanese --listeners 5 --seconds 5   # not Live
+simulating 5 Listeners on japanese-aac at http://localhost:18080 for 5s each, starting over 30s
+  2026-12-17T16:17:29.774Z  active 0  requests 1  failures 1
+  2026-12-17T16:17:34.775Z  active 0  requests 2  failures 2
+  2026-12-17T16:17:39.776Z  active 1  requests 3  failures 2
+  2026-12-17T16:17:44.778Z  active 0  requests 3  failures 3
+  2026-12-17T16:17:49.779Z  active 0  requests 4  failures 4
+  2026-12-17T16:17:54.779Z  active 1  requests 5  failures 4
+Listeners:            5
+elapsed:              30.0 s
+requests:             5
+failures:             5
+Listeners with no audio: 5
+traffic, all Listeners: 0 kbit/s
+traffic, per Listener:  0.0 kbit/s
+playlist reload ms:   p50 0  p95 0  max 0
+  failure: Listener 0 master 404 /hls/japanese-aac/index.m3u8
+  failure: Listener 1 master 404 /hls/japanese-aac/index.m3u8
+  failure: Listener 2 master 404 /hls/japanese-aac/index.m3u8
+  failure: Listener 3 master 404 /hls/japanese-aac/index.m3u8
+  failure: Listener 4 master 404 /hls/japanese-aac/index.m3u8
+exit=1
