@@ -1005,6 +1005,45 @@ function refuseAutoplay(): { allow: () => void; restore: () => void } {
 	};
 }
 
+// The sound moving, as a real media pipeline moves it: HappyDOM has none, so
+// a scenario moves the position itself. Returns the switch that stops it,
+// which is the element stalling exactly as #12 found it in a real Chromium.
+function soundMoves(player: HTMLAudioElement): () => void {
+	const timer = setInterval(() => {
+		if (!player.paused) player.currentTime += 0.25;
+	}, 250);
+	return () => clearInterval(timer);
+}
+
+// The element failing as Chrome reports a rapid stop and play, or a resume
+// after the HLS session expired (docs/issues/hls-playback-dies-on-rapid-replay.md).
+// Returns the undo: a fresh session plays.
+function mediaFails(player: HTMLAudioElement, code: number): () => void {
+	Object.defineProperty(player, "error", {
+		configurable: true,
+		get: () => ({ code, message: "PipelineStatus::DEMUXER_ERROR_COULD_NOT_PARSE" }),
+	});
+	player.dispatchEvent(new Event("error"));
+	return () => {
+		delete (player as unknown as Record<string, unknown>).error;
+	};
+}
+
+// Every source the element is given from now on, in order: null is a source
+// let go of.
+function sourcesOf(player: HTMLAudioElement): { seen: (string | null)[]; stop: () => void } {
+	const seen: (string | null)[] = [];
+	const observer = new MutationObserver(() => seen.push(player.getAttribute("src")));
+	observer.observe(player, { attributes: true, attributeFilter: ["src"] });
+	return { seen, stop: () => observer.disconnect() };
+}
+
+// A source let go of, and then the Channel's playlist attached again.
+function rebuilt(seen: (string | null)[], channel: string): boolean {
+	const dropped = seen.indexOf(null);
+	return dropped !== -1 && seen.slice(dropped + 1).some((src) => src?.includes(`/hls/${channel}-aac/index.m3u8`) ?? false);
+}
+
 // Answer the playlist of the named Channels as Live (200), another with a
 // status, and the rest as the real server would. `answer` is read on every
 // request, so a scenario changes what a Listener's phone hears mid-test.
@@ -1453,6 +1492,109 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				expect(player.currentTime).toBeGreaterThan(50);
 			} finally {
 				autoplay.restore();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	// --- playback that dies is rebuilt, with no tap (#12) --------------------
+
+	test(
+		"a player that fails with code 4 is rebuilt from the top, with no tap, and the page never blames the phone",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			let stopMoving = () => {};
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				stopMoving = soundMoves(player);
+				const sources = sourcesOf(player);
+
+				const recovered = mediaFails(player, 4);
+				await settle();
+				// Silence is never called Playing.
+				expect(stateOf("japanese")).not.toBe("playing");
+				expect(status().dataset.state).not.toBe("playing");
+
+				// The old source is let go of and the playlist attached again:
+				// a fresh session, from the top of the playlist.
+				await waitFor(() => rebuilt(sources.seen, "japanese"), 10000, "the player to be rebuilt");
+				sources.stop();
+				recovered();
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play again on its own");
+
+				// Nothing told the Listener their phone or the stream was at fault.
+				expect(document.querySelector("#offline")).toBeNull();
+				expect(document.body.textContent ?? "").not.toMatch(/codec|device|support|error|fail/i);
+			} finally {
+				stopMoving();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a player that stops moving while the Channel is Live is never shown as Playing, and is rebuilt on its own",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			let stopMoving = () => {};
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				// Long enough for the page to hear it moving, ask after ask.
+				await new Promise((resolve) => setTimeout(resolve, 5000));
+				expect(stateOf("japanese")).toBe("playing");
+				const sources = sourcesOf(player);
+
+				// The element sticks: not paused, not moving, no error at all.
+				stopMoving();
+				await waitFor(() => stateOf("japanese") !== "playing", 5000, "the page to stop saying Playing");
+				expect(player.paused).toBe(false);
+				await waitFor(() => rebuilt(sources.seen, "japanese"), 15000, "the player to be rebuilt");
+				sources.stop();
+				expect(stateOf("japanese")).not.toBe("playing");
+
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play again on its own");
+			} finally {
+				stopMoving();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a player that fails while the Listener is stopped stays stopped, and the next tap plays it",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				await tapChannel("japanese");
+				expect(status().dataset.state).toBe("stopped");
+
+				const recovered = mediaFails(player, 4);
+				// Stopped means stopped, a failure included.
+				await new Promise((resolve) => setTimeout(resolve, 5000));
+				expect(player.paused).toBe(true);
+				expect(status().dataset.state).toBe("stopped");
+				recovered();
+
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the tap to play it");
+				expect(player.paused).toBe(false);
+				expect(player.getAttribute("src")).toContain("/hls/japanese-aac/");
+			} finally {
 				restore();
 			}
 		},
