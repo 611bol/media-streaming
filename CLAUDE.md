@@ -201,7 +201,7 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 
 | File | Seam | Asserts |
 |---|---|---|
-| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
+| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
@@ -431,8 +431,11 @@ Ten things about it are worth knowing before changing it:
   "Playing" (the chosen Channel sounding); a play triangle and "Tap to play" (the chosen
   Channel is Live and silent: stopped, or refused by the browser); a clock and "Waiting"
   (tapped, not Live yet); nothing and "Not live". Never "Offline" for a Channel. Every tile has the same grey
-  background in light and dark mode; a Live tile has a green border, the playing tile a
-  thicker one, and the rest a grey one. Green and grey, never red: a Channel that is not
+  background in light and dark mode; a Live tile has a green border, the playing tile and
+  the `ready` ("Tap to play") tile a thicker one, a waiting tile a dashed grey one, and the
+  rest a grey one. A chosen tile that says "Not live" (the Interpreter stopped while the
+  Listener was stopped) keeps a thick dark outline, as the chosen tile does while the
+  phone-offline strip shows. Green and grey, never red: a Channel that is not
   Live is not a fault, and green and grey stay distinct for colour-blind Listeners. The
   word is in the tile's text, so a screen reader says it, and a polite `aria-live`
   `#status` says the chosen tile's state as it changes. The animations stop under

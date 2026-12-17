@@ -113,7 +113,7 @@ async function bringUpTestStack(): Promise<void> {
 // getUserMedia, MediaStream, and the whole Web Audio API do not exist in
 // HappyDOM at all — not a fidelity question the way the History API is
 // (ADR 0007's own flagged risk), just a total absence, the same as in any
-// other non-browser DOM engine. web/broadcast/broadcast.ts's start() awaits
+// other non-browser DOM engine. web/broadcast/broadcast-controller.ts's start() awaits
 // fillInputs() before it ever reaches checkOccupancy() — so without a
 // getUserMedia that resolves, EVERY Broadcast Page scenario in this file
 // would dead-end at "no microphone" before its own occupancy poll ever ran.
@@ -1277,6 +1277,54 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 	);
 
 	test(
+		"a Channel List that answers with an error status is the server, not the phone: no offline strip, and the page asks again",
+		async () => {
+			// The server answered, so the phone reached it. A 500 from
+			// /channels.json is the server's fault, and the strip, which tells
+			// the Listener to check their WiFi, would send them the wrong way.
+			let failuresLeft = 2;
+			let asked = 0;
+			const real = globalThis.fetch;
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (new URL(raw, location.href).pathname === "/channels.json") {
+					asked += 1;
+					if (failuresLeft > 0) {
+						failuresLeft -= 1;
+						return new Response("", { status: 500 });
+					}
+				}
+				return real(input as any, init);
+			}) as typeof fetch;
+			try {
+				window.happyDOM.setURL(`${LISTEN_ORIGIN}/`);
+				unmountPage = mountListenPage(newContainer());
+				await waitFor(() => asked >= 1, 15000, "the first ask for the Channel List");
+				// Past the first answer, and before the clock asks again.
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				expect(document.querySelector("#offline")).toBeNull();
+
+				// The clock asks again, and once the list answers the grid is drawn.
+				// The strip must not show at any moment on the way.
+				let sawStrip = false;
+				await waitFor(
+					() => {
+						if (document.querySelector("#offline") !== null) sawStrip = true;
+						return document.querySelectorAll("#channels button").length > 0;
+					},
+					20000,
+					"the grid once the list answers",
+				);
+				expect(sawStrip).toBe(false);
+				expect(asked).toBeGreaterThanOrEqual(3);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		60000,
+	);
+
+	test(
 		"the phone-offline message comes first in the language of the last Channel this phone heard, now and on the next visit",
 		async () => {
 			forgetHeardLanguage();
@@ -1595,6 +1643,34 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				expect(player.paused).toBe(false);
 				expect(player.getAttribute("src")).toContain("/hls/japanese-aac/");
 			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a refused sound that the browser later lets through, with no tap, also starts at the live moment",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			const autoplay = refuseAutoplay();
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => status().dataset.state === "blocked", 15000, "the browser to refuse the sound");
+
+				// The element sat paused on an old buffer while the room went on.
+				// The browser then allows sound, and the page's own re-ask, not a
+				// tap, starts it: it must start at the live moment too.
+				player.currentTime = 5;
+				liveWindow(player, 60);
+				autoplay.allow();
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the re-ask to start the sound");
+				expect(player.paused).toBe(false);
+				expect(player.currentTime).toBeGreaterThan(50);
+			} finally {
+				autoplay.restore();
 				restore();
 			}
 		},
