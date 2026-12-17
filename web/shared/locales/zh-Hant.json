@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "正在播出聲音。按一下靜音。",
   "broadcastStatusMuted": "你正在廣播，但已靜音。會眾暫時聽唔到你。按一下個掣取消靜音。",
   "broadcastMutedSpeech": "你已靜音，會眾聽唔到你講嘢。",
-  "listenPageTitle": "收聽",
-  "listenHeading": "收聽翻譯",
-  "chooseChannel": "請揀你嘅語言",
-  "listenIdle": "請揀你嘅語言，開始收聽。",
-  "connecting": "正在開始播放。",
-  "nowListening": "你而家收聽緊 {channel}。",
-  "tapToListen": "{channel} 已經準備好，請㩒一下收聽。",
-  "tapToListenButton": "㩒一下收聽",
-  "chooseDifferentLanguage": "揀第二種語言",
-  "notBroadcasting": "翻譯仲未開始。本頁面會繼續嘗試。",
-  "phoneOffline": "呢部手機未連接教會嘅 WiFi。請重新連接 WiFi，先可以聽到翻譯。",
-  "retryIn": "{seconds} 秒後再試。",
-  "retryNow": "立即重試",
-  "listenNoneLive": "翻譯尚未開始。譯員接入後，該語言會顯示在這裡。",
-  "listenNotLiveSection": "尚未開始（{count}）"
+  "phoneOffline": "呢部手機未連接教會嘅 WiFi。請重新連接 WiFi，先可以聽到翻譯。"
 }

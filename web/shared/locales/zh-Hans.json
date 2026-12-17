@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "正在播出声音。点按静音。",
   "broadcastStatusMuted": "您正在广播，但已静音。会众暂时听不到您。点按按钮取消静音。",
   "broadcastMutedSpeech": "您已静音，会众听不到您说话。",
-  "listenPageTitle": "收听",
-  "listenHeading": "收听翻译",
-  "chooseChannel": "请选择您的语言",
-  "listenIdle": "请选择您的语言，开始收听。",
-  "connecting": "正在开始播放。",
-  "nowListening": "您正在收听 {channel}。",
-  "tapToListen": "{channel} 已经准备好了，请点击收听。",
-  "tapToListenButton": "点击收听",
-  "chooseDifferentLanguage": "选择其他语言",
-  "notBroadcasting": "翻译还没有开始。本页面会继续尝试。",
-  "phoneOffline": "这部手机没有连接教会的 WiFi。请重新连接 WiFi，才能听到翻译。",
-  "retryIn": "{seconds} 秒后再试一次。",
-  "retryNow": "立即重试",
-  "listenNoneLive": "翻译尚未开始。译员接入后，该语言会显示在这里。",
-  "listenNotLiveSection": "尚未开始（{count}）"
+  "phoneOffline": "这部手机没有连接教会的 WiFi。请重新连接 WiFi，才能听到翻译。"
 }

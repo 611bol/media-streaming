@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "Naririnig ka. Pindutin para i-mute.",
   "broadcastStatusMuted": "Live ka pero naka-mute. Hindi ka pa naririnig ng kongregasyon. Pindutin ang button para i-unmute.",
   "broadcastMutedSpeech": "Naka-mute ka. Hindi ka naririnig ng kongregasyon.",
-  "listenPageTitle": "Makinig",
-  "listenHeading": "Makinig sa pagsasalin",
-  "chooseChannel": "Piliin ang iyong wika",
-  "listenIdle": "Piliin ang iyong wika upang magsimulang makinig.",
-  "connecting": "Sinisimulan ang audio.",
-  "nowListening": "Nakikinig ka sa {channel}.",
-  "tapToListen": "Handa na ang {channel}. Pindutin para makinig.",
-  "tapToListenButton": "Pindutin para makinig",
-  "chooseDifferentLanguage": "Pumili ng ibang wika",
-  "notBroadcasting": "Hindi pa nagsisimula ang pagsasalin. Patuloy na susubok ang pahinang ito.",
-  "phoneOffline": "Hindi nakakonekta ang teleponong ito sa WiFi ng simbahan. Kumonekta muli sa WiFi upang marinig ang pagsasalin.",
-  "retryIn": "Susubok muli sa loob ng {seconds} segundo.",
-  "retryNow": "Subukan ngayon",
-  "listenNoneLive": "Wala pang nagsisimulang salin. Lilitaw dito ang wika kapag nakakonekta na ang interpreter nito.",
-  "listenNotLiveSection": "Hindi pa nagbo-broadcast ({count})"
+  "phoneOffline": "Hindi nakakonekta ang teleponong ito sa WiFi ng simbahan. Kumonekta muli sa WiFi upang marinig ang pagsasalin."
 }
