@@ -13,6 +13,7 @@
 // the point of them is that they are not.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { simulateListeners, type LoadReport } from "../scripts/simulate-listeners";
 import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, tearDownStack, prepareStack } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
@@ -421,6 +422,40 @@ describe("the AAC encoding of that same Channel", () => {
   test("the AAC initialisation segment is fetchable, so the muxer produced real output", () => {
     expect(aacInit).not.toBe("");
     expect(aacInitStatus).toBe(200);
+  });
+});
+
+// --- many Listeners at once (issue #30) -----------------------------------
+//
+// A regression check, not a capacity number. A small crowd of simulated
+// Listeners polls the AAC encoding the way a phone's player does, through
+// Caddy, for a few seconds. The server must answer every request they make.
+// The capacity number comes from the on-site run in
+// docs/issues/load-test-listeners.md, with the same script at full scale.
+
+describe("many Listeners at once", () => {
+  const LOAD_LISTENERS = 20;
+  const LOAD_SECONDS = 10;
+  let report: LoadReport;
+
+  beforeAll(async () => {
+    report = await simulateListeners({
+      base: LISTEN,
+      channel: CHANNEL,
+      listeners: LOAD_LISTENERS,
+      seconds: LOAD_SECONDS,
+      rampSeconds: 2,
+    });
+  }, (LOAD_SECONDS + 30) * 1000);
+
+  test("the server answers every request from every Listener", () => {
+    expect(report.failures).toEqual([]);
+  });
+
+  test("every Listener receives playlists and audio, not only the first few", () => {
+    const starved = report.listeners.filter((l) => l.playlists < 2 || l.media < 2);
+    expect(report.listeners.length).toBe(LOAD_LISTENERS);
+    expect(starved).toEqual([]);
   });
 });
 
