@@ -370,7 +370,7 @@ beforeAll(async () => {
 }, 300000);
 
 afterAll(async () => {
-	await docker(["rm", "-f", `${TONE}-heard`, `${TONE}-other`, TONE, `${TONE}-startstop`, `${TONE}-staletap`]);
+	await docker(["rm", "-f", `${TONE}-heard`, `${TONE}-other`, TONE, `${TONE}-startstop`, `${TONE}-staletap`, `${TONE}-recover`]);
 	await docker(["rm", "-f", DEFAULT_CHROME, STRICT_CHROME]);
 	await tearDownStack();
 }, 60000);
@@ -638,18 +638,32 @@ test(
 			  };
 			  delete window.MediaSource;
 			  delete window.ManagedMediaSource;
+			  // #12 detaches a failing native source right away on "error" (clearing
+			  // src and resetting networkState to 0), so record the real assignment
+			  // and networkState transition as Chromium fires them instead of racing
+			  // them with a 200 ms poll.
+			  const player = document.querySelector("#player");
+			  const seen = { srcs: [], states: [] };
+			  window.__nativeFallback = seen;
+			  const record = () => {
+			    if (player.src) seen.srcs.push(player.src);
+			    if (player.networkState !== 0) seen.states.push(player.networkState);
+			  };
+			  new MutationObserver(record).observe(player, { attributes: true, attributeFilter: ["src"] });
+			  for (const ev of ["loadstart", "error"]) player.addEventListener(ev, record);
 			})()`);
 
 			await tapChannel(view, HEARD_CHANNEL);
 
 			await waitFor(
 				view,
-				"document.querySelector('#player').networkState !== 0",
+				"window.__nativeFallback.states.length > 0 && window.__nativeFallback.srcs.some((s) => s.includes('.m3u8'))",
 				PLAYLIST_APPEARS,
 				"the element to attempt loading the native fallback source",
 			);
-			expect(await view.evaluate<boolean>("document.querySelector('#player').src.includes('.m3u8')")).toBe(true);
-			expect(await view.evaluate<boolean>("document.querySelector('#player').networkState !== 0")).toBe(true);
+			const seen = await view.evaluate<{ srcs: string[]; states: number[] }>("window.__nativeFallback");
+			expect(seen.srcs.some((s) => s.includes(".m3u8"))).toBe(true);
+			expect(seen.states.some((n) => n !== 0)).toBe(true);
 		} finally {
 			view.close();
 		}
@@ -864,4 +878,77 @@ test(
 		}
 	},
 	120000,
+);
+
+// --- the Listen origin goes away mid-service, and comes back (#12) ----------
+//
+// Found by hand while proving #46: with the Listen origin gone for about 25 s,
+// hls.js gives up on the stream, the element sits at the end of its buffer, and
+// nothing ever fetches another part. The page used to say "Playing" over that
+// silence for as long as the page was open. Needs a real player library and a
+// real media pipeline, so it lives here and not in page-ui.test.ts.
+const RECOVER_CHANNEL = STARTS_AND_STOPS_CHANNEL;
+const LISTEN_SERVER = "caddy-test";
+const OUTAGE_MS = 25000;
+
+// Whether the page claims Playing while the element's position does not move.
+async function playingOverSilence(view: Bun.WebView): Promise<boolean> {
+	const first = await view.evaluate<number>("document.querySelector('#player').currentTime");
+	await sleep(1500);
+	const [second, state] = await view.evaluate<[number, string]>(
+		"[document.querySelector('#player').currentTime, document.querySelector('#status').dataset.state]",
+	);
+	return state === "playing" && !(second > first);
+}
+
+test(
+	"the Listen origin goes away for 25 s and comes back: the audio resumes on its own, at the live moment",
+	async () => {
+		await docker(["rm", "-f", `${TONE}-recover`]);
+		await startTone(`${TONE}-recover`, RECOVER_CHANNEL, 300);
+		expect(await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${RECOVER_CHANNEL}-aac/index.m3u8`))).toBe(true);
+
+		const view = newView(defaultWsUrl);
+		try {
+			await openListenPage(view);
+			await tapChannel(view, RECOVER_CHANNEL);
+			expect(await audioIsPlaying(view, PLAYLIST_APPEARS)).toBe(true);
+
+			try {
+				const stopped = await docker(["stop", "-t", "2", LISTEN_SERVER]);
+				expect(stopped.status).toBe(0);
+				await waitFor(view, "document.querySelector('#offline') !== null", 60000, "the phone-offline strip to show");
+				// The outage itself is the scenario: hls.js must have given up.
+				await sleep(OUTAGE_MS);
+			} finally {
+				await docker(["start", LISTEN_SERVER]);
+			}
+			await waitFor(view, "document.querySelector('#offline') === null", 60000, "the phone-offline strip to clear");
+
+			// From here on, the page never says Playing over silence...
+			const deadline = Date.now() + 30000;
+			let resumed = false;
+			while (Date.now() < deadline) {
+				expect(await playingOverSilence(view)).toBe(false);
+				const state = await view.evaluate<string>("document.querySelector('#status').dataset.state");
+				if (state === "playing") {
+					resumed = true;
+					break;
+				}
+			}
+			// ...and the audio comes back with nobody touching anything.
+			expect(resumed).toBe(true);
+			expect(await audioIsPlaying(view, 10000)).toBe(true);
+			expect(await view.evaluate<string>(tileState(RECOVER_CHANNEL))).toBe("playing");
+			// At the live moment, not where the buffer ran out.
+			const behind = await view.evaluate<number>(
+				"(() => { const a = document.querySelector('#player'); const s = a.seekable; return s.end(s.length - 1) - a.currentTime; })()",
+			);
+			expect(behind).toBeLessThan(10);
+		} finally {
+			await docker(["rm", "-f", `${TONE}-recover`]);
+			view.close();
+		}
+	},
+	240000,
 );
