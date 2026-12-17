@@ -27,11 +27,10 @@
 // once, in dispose(). React receives a snapshot (`ListenView`) and nothing
 // else; the element is handed over once, through setPlayer().
 
-import type { I18n } from "@lingui/core";
 import type Hls from "hls.js";
 
-import { FALLBACK, bestLanguage, createI18n, isLanguage } from "../shared/i18n";
-import type { Language, MessageKey } from "../shared/i18n";
+import { bestLanguage, isLanguage } from "../shared/i18n";
+import type { Language } from "../shared/i18n";
 import { channelStatus } from "../shared/channel";
 import type { Channel } from "../shared/channel";
 import { Store } from "../shared/store";
@@ -63,52 +62,100 @@ function sectionOf(live: boolean): Section {
 	return live ? "live" : "rest";
 }
 
-// The message for each phase. One place decides what the page shows, from what
-// the page knows, so the words and the controls can never disagree.
-export const MESSAGE: Record<Phase, MessageKey> = {
-	idle: "listenIdle",
-	connecting: "connecting",
-	playing: "nowListening",
-	// The Channel is Live and loaded, but the browser itself refused to start
-	// it sounding — every browser reserves that refusal for a play() call with
-	// no user gesture behind it, which is exactly what the retry loop's own
-	// calls are. One tap is what the button this phase shows is for.
-	blocked: "tapToListen",
-	notBroadcasting: "notBroadcasting",
-	offline: "phoneOffline",
+// What one Channel tile shows (#41). Each has its own mark and one short
+// English word, and the word is part of the tile's accessible name, so a
+// screen reader says it too.
+//   live      the Channel is Live, and this phone is not playing it
+//   playing   the chosen Channel is sounding on this phone
+//   waiting   the chosen Channel was tapped and is not Live yet
+//   notLive   the Channel is not Live. Never "Offline": that is this phone.
+//   none      this phone cannot reach the server, so nothing is known
+export type TileState = "live" | "playing" | "waiting" | "notLive" | "none";
+
+// The words. They are English only, and deliberately not in the Lingui
+// catalogues: #41 keeps one translated message on the Listen Page, the
+// phone-offline message, and the marks carry the meaning for everyone else.
+export const MARK_WORD: Record<TileState, string> = {
+	live: "Live",
+	playing: "Playing",
+	waiting: "Waiting",
+	notLive: "Not live",
+	none: "",
 };
+
+// The church's logo, as GET /branding.json describes it (#39). `logo: null`
+// means no band. `logoDark` is null whenever `logo` is. `churchName` is the
+// logo's alt text, and "" makes it decoration.
+export interface Branding {
+	churchName: string;
+	logo: string | null;
+	logoDark: string | null;
+}
+
+// Where the page remembers the language of the last Channel this phone heard,
+// so that the phone-offline message is first in that language on a later
+// visit too. A per-phone convenience: a phone that refuses storage simply
+// falls back to its own language.
+const HEARD_LANGUAGE_KEY = "listen.heardLanguage";
+
+function rememberedLanguage(): Language | null {
+	try {
+		const stored = localStorage.getItem(HEARD_LANGUAGE_KEY);
+		return isLanguage(stored) ? stored : null;
+	} catch {
+		return null;
+	}
+}
+
+function rememberLanguage(language: Language): void {
+	try {
+		localStorage.setItem(HEARD_LANGUAGE_KEY, language);
+	} catch {
+		// Storage refused. The message falls back to the phone's language.
+	}
+}
+
+function brandingFrom(value: unknown): Branding | null {
+	if (!value || typeof value !== "object") return null;
+	const { churchName, logo, logoDark } = value as Record<string, unknown>;
+	const url = (one: unknown) => (typeof one === "string" && one !== "" ? one : null);
+	const light = url(logo);
+	if (!light) return null;
+	return {
+		churchName: typeof churchName === "string" ? churchName : "",
+		logo: light,
+		logoDark: url(logoDark),
+	};
+}
 
 // Everything the page shows is drawn from this, and from nothing else.
 export interface ListenView {
-	language: Language;
 	channels: Channel[];
 	// The chosen Channel's id, or null before a tap.
 	channel: string | null;
-	// False only while landing on a Channel already named in the address, so
-	// that a Listener who followed a link meets one prompt in their own
-	// language rather than the full list first. The "choose a different
-	// language" link sets this back to true and nothing else does.
-	showChannelList: boolean;
 	phase: Phase;
-	// A fault that replaces the phase's own message: the Channel List could
-	// not be loaded at all.
-	failure: MessageKey | null;
 	// The wait now running: its full length, and what is left of it.
 	delay: number;
 	remaining: number;
 	// What the page last heard about each Channel's own playlist. A Channel with
 	// no entry has not been heard from, and is shown as not Live.
 	live: Readonly<Record<string, boolean>>;
-	// False until the server has answered one question about the list, so the
-	// page does not claim "nothing is Live" before it has heard anything. A
-	// phone that cannot reach the server leaves it false.
-	polled: boolean;
+	// Whether the last request this page made reached the server. null: no
+	// request has come back yet. false is the one state the phone-offline
+	// strip shows for, and the only one: a 404 or a 5xx is the server
+	// answering, so it is never this.
+	reachable: boolean | null;
 	// The section the chosen Channel was in when the Listener chose it, which is
 	// where it stays for as long as it is chosen. null: not yet known.
 	pinned: Section | null;
 	// Whether the platform's own player is on screen: only once something is
 	// attached to it.
 	playerShown: boolean;
+	// The logo band, or null for no band (#39).
+	branding: Branding | null;
+	// The language the phone-offline message is shown in first: that of the
+	// last Channel this phone heard, else the phone's own language.
+	offlineLanguage: Language;
 }
 
 // The two phases in which the page is waiting rather than playing. Both show a
@@ -118,7 +165,7 @@ export function waiting(phase: Phase): boolean {
 	return phase === "notBroadcasting" || phase === "offline";
 }
 
-// The Channel List, split in two: Live Channels first, the rest collapsed below.
+// The Channel List, split in two: Live Channels first, then the rest.
 // Each section follows the Channel List's own order, so a language is always in
 // the same place; the page derives the sections from the list and never adds or
 // removes a Channel (ADR 0004).
@@ -133,6 +180,27 @@ export function sections(view: ListenView): { live: Channel[]; rest: Channel[] }
 		live: view.channels.filter(inLive),
 		rest: view.channels.filter((channel) => !inLive(channel)),
 	};
+}
+
+// The grid's order: Live Channels first, then the rest, each in Channel List
+// order, with the chosen Channel pinned (see sections()).
+export function grid(view: ListenView): Channel[] {
+	const { live, rest } = sections(view);
+	return [...live, ...rest];
+}
+
+// What one tile shows. One place decides it, from what the page knows, so the
+// marks and the words can never disagree.
+export function tileState(view: ListenView, channel: Channel): TileState {
+	// The phone cannot reach the server: nothing it last heard is still known.
+	if (view.reachable === false) return "none";
+	const live = view.live[channel.id] ?? false;
+	if (channel.id !== view.channel) return live ? "live" : "notLive";
+	if (view.phase === "playing") return "playing";
+	if (view.phase === "notBroadcasting") return "waiting";
+	// Tapped, and the answer is not in yet, or the browser refused to start the
+	// sound on its own ("blocked": one more tap on the tile starts it).
+	return live ? "live" : "waiting";
 }
 
 declare global {
@@ -174,11 +242,6 @@ async function channelIsLive(channel: string): Promise<boolean | null> {
 }
 
 export class ListenController extends Store<ListenView> {
-	readonly i18n: I18n;
-
-	// An explicit choice is respected from then on. Choosing a Channel sets the
-	// language only while the Listener has not said otherwise.
-	#languageChosen = false;
 	// Which entry of BACKOFF the next wait uses.
 	#attempt = 0;
 	// True while an ask about the chosen Channel is in flight, so a slow answer
@@ -192,24 +255,21 @@ export class ListenController extends Store<ListenView> {
 	#disposed = false;
 
 	constructor() {
-		// Before any choice is made, open in the browser's preferred language
-		// where the page carries one, and in English otherwise.
-		const language = bestLanguage(navigator.languages);
 		super({
-			language,
 			channels: [],
 			channel: null,
-			showChannelList: true,
 			phase: "idle",
-			failure: null,
 			delay: 0,
 			remaining: 0,
 			live: {},
-			polled: false,
+			reachable: null,
 			pinned: null,
 			playerShown: false,
+			branding: null,
+			// The last Channel this phone heard, else the phone's own language
+			// where it is one of the six, else English.
+			offlineLanguage: rememberedLanguage() ?? bestLanguage(navigator.languages),
 		});
-		this.i18n = createI18n(language);
 	}
 
 	protected override set(patch: Partial<ListenView>): void {
@@ -230,61 +290,70 @@ export class ListenController extends Store<ListenView> {
 		return this.#player;
 	}
 
-	// --- the language -----------------------------------------------------
-
-	useLanguage(language: string): void {
-		// A Channel's own `language` field is a plain string from the
-		// hand-authored Channel List (ADR 0004). One this page has no
-		// catalogue for falls back to English rather than showing ids.
-		const chosen = isLanguage(language) ? language : FALLBACK;
-		this.i18n.activate(chosen);
-		this.set({ language: chosen });
-	}
-
-	chooseLanguage(language: string): void {
-		this.#languageChosen = true;
-		this.useLanguage(language);
-	}
-
 	// --- start and stop ---------------------------------------------------
 
 	async start(): Promise<void> {
+		// The logo band is asked for beside the Channel List, never before it:
+		// a page with no logo is still a working page.
+		void this.#loadBranding();
+
+		// One clock drives the countdown, the asks, and the list poll, so the
+		// moment of the next attempt and the number published for it cannot
+		// drift apart. It starts before the Channel List is in, so that a phone
+		// that could not load the list keeps trying to.
+		let ticks = 0;
+		this.#clock = setInterval(() => {
+			ticks += 1;
+			if (this.state.channels.length === 0) {
+				if (ticks % LIST_POLL === 0) void this.#loadChannels();
+				return;
+			}
+			this.#tick();
+			if (ticks % LIST_POLL === 0) void this.#askAboutList();
+		}, 1000);
+
+		await this.#loadChannels();
+	}
+
+	// The Channel List. A request that fails is this phone not reaching the
+	// server (the page itself came from it), so it shows the phone-offline strip
+	// and the clock asks again.
+	async #loadChannels(): Promise<void> {
+		let channels: Channel[];
 		try {
 			const response = await fetch("/channels.json", { cache: "no-store" });
 			if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
-			const { channels } = (await response.json()) as { channels: Channel[] };
-			if (this.#disposed) return;
-			this.set({ channels });
+			({ channels } = (await response.json()) as { channels: Channel[] });
 		} catch {
-			this.set({ phase: "idle", failure: "channelsUnavailable" });
+			this.set({ reachable: false });
 			return;
 		}
+		if (this.#disposed || this.state.channels.length > 0) return;
+		this.set({ channels, reachable: true });
 
 		// A Channel already named in the address is treated exactly as if it had
-		// been tapped, except the full Channel List is not shown first. An unknown
-		// or outdated id is not an error: it falls back to the plain idle list.
+		// been tapped. An unknown or outdated id is not an error: nothing is
+		// chosen, and the grid is as it always is.
 		const requested = new URLSearchParams(location.search).get("channel");
-		const named = requested ? this.state.channels.find((one) => one.id === requested) : undefined;
-		if (named) {
-			this.set({ showChannelList: false });
-			this.chooseChannel(named.id);
-		} else {
-			// The page makes no sound until a Channel is chosen. Somebody opening it
-			// during prayer must not broadcast into the room, so nothing is attached
-			// and the player has no source at all.
-			this.set({ phase: "idle" });
-		}
-		this.#askAboutList();
+		const named = requested ? channels.find((one) => one.id === requested) : undefined;
+		// The page makes no sound until a Channel is chosen. Somebody opening it
+		// during prayer must not broadcast into the room, so with no Channel
+		// named nothing is attached and the player has no source at all.
+		if (named) this.chooseChannel(named.id);
+		void this.#askAboutList();
+	}
 
-		// One clock drives the countdown, the asks, and the list poll, so the
-		// number the Listener reads and the moment of the next attempt cannot
-		// drift apart.
-		let ticks = 0;
-		this.#clock = setInterval(() => {
-			this.#tick();
-			ticks += 1;
-			if (ticks % LIST_POLL === 0) this.#askAboutList();
-		}, 1000);
+	// GET /branding.json (#39). Anything but a usable answer is no band: a
+	// missing logo is not a fault, and the page never says so.
+	async #loadBranding(): Promise<void> {
+		try {
+			const response = await fetch("/branding.json", { cache: "no-store" });
+			if (!response.ok) return;
+			const branding = brandingFrom(await response.json());
+			this.set({ branding });
+		} catch {
+			// No band.
+		}
 	}
 
 	dispose(): void {
@@ -307,24 +376,34 @@ export class ListenController extends Store<ListenView> {
 		history.replaceState(null, "", url);
 	}
 
-	// One tap. It starts the audio, and it puts the page into that Channel's
-	// language, because choosing a Channel is choosing a language — that is the
-	// whole point of this page for someone who reads nothing else.
+	// A tap on a Channel tile: the one action a Listener has. Ticket #29 owns
+	// what a tap means, so the tile only ever calls this.
+	//
+	// The chosen tile, when the browser refused to start its sound on its own,
+	// starts it. Any other tap chooses that Channel, and a tap on the chosen one
+	// again is a manual retry: chooseChannel() resets the schedule.
 	//
 	// It must run synchronously inside the tap: see primePlayback().
+	tap(id: string): void {
+		if (id === this.state.channel && this.state.phase === "blocked") {
+			void this.tapToListen();
+			return;
+		}
+		this.chooseChannel(id);
+	}
+
+	// One tap. It starts the audio. It must run synchronously inside the tap:
+	// see primePlayback().
 	chooseChannel(id: string): void {
 		const channel = this.state.channels.find((one) => one.id === id);
 		if (!channel) return;
 
 		const changed = this.state.channel !== id;
-		// Every tap is a fresh choice, the same Channel again included: the Listener
-		// may have come back from "choose a different language" long after the
-		// Channel's section changed.
+		// Every tap is a fresh choice, the same Channel again included: the
+		// Channel's section may have changed since it was last chosen.
 		const heard = this.state.live[id];
 		this.set({ channel: id, pinned: heard === undefined ? null : sectionOf(heard) });
 		this.#reflectChannelInAddress(id);
-
-		if (!this.#languageChosen && channel.language) this.useLanguage(channel.language);
 
 		// Changing Channel switches the audio, with no reload. The old encoding is
 		// let go first so that two are never attached at once.
@@ -334,14 +413,7 @@ export class ListenController extends Store<ListenView> {
 
 		this.#attempt = 0;
 		this.set({ phase: "connecting" });
-		this.#ask();
-	}
-
-	// The escape hatch from the reduced landing view. Revealing the list does not
-	// itself change the current Channel or its playback.
-	showList(): void {
-		this.set({ showChannelList: true });
-		this.#askAboutList();
+		void this.#ask();
 	}
 
 	// A tap means somebody is watching and expects the next attempt to be prompt,
@@ -352,7 +424,7 @@ export class ListenController extends Store<ListenView> {
 	retry(): void {
 		this.#primePlayback();
 		this.#attempt = 0;
-		this.#ask();
+		void this.#ask();
 	}
 
 	// The one tap a blocked Listener needs. Unlike every play() call the retry
@@ -363,21 +435,30 @@ export class ListenController extends Store<ListenView> {
 		try {
 			await this.#playerElement().play();
 			this.#attempt = 0;
-			this.set({ phase: "playing" });
+			this.#playing();
 			this.#wait(WHILE_PLAYING);
 		} catch {
-			// Still refused. Stays in "blocked"; the button stays offered.
+			// Still refused. Stays in "blocked"; another tap on the tile tries again.
 		}
 	}
 
-	// One round of questions about every Channel, as often as LIST_POLL says and
-	// only while the list is on screen. The chosen Channel is asked about too, so
-	// that what the page knows of it stays fresh; it is pinned, so it does not
-	// move. A request that gets no answer at all leaves that Channel as it was, so
-	// a walk past a thick wall does not empty the list. `polled` waits for a real
-	// answer for the same reason.
+	// The chosen Channel is sounding. Its language becomes the one the
+	// phone-offline message is shown in first, now and on a later visit.
+	#playing(): void {
+		const channel = this.state.channels.find((one) => one.id === this.state.channel);
+		const language = channel && isLanguage(channel.language) ? channel.language : null;
+		if (language && language !== this.state.offlineLanguage) rememberLanguage(language);
+		this.set({ phase: "playing", ...(language ? { offlineLanguage: language } : {}) });
+	}
+
+	// One round of questions about every Channel, as often as LIST_POLL says. The
+	// chosen Channel is asked about too, so that what the page knows of it stays
+	// fresh; it is pinned, so it does not move. A request that gets no answer at
+	// all leaves that Channel as it was, so a walk past a thick wall does not
+	// reorder the grid; a round in which nothing answered is this phone off the
+	// network.
 	async #askAboutList(): Promise<void> {
-		if (this.#listAsking || !this.state.showChannelList) return;
+		if (this.#listAsking) return;
 		this.#listAsking = true;
 		const heard: Record<string, boolean> = {};
 		try {
@@ -390,8 +471,11 @@ export class ListenController extends Store<ListenView> {
 		} finally {
 			this.#listAsking = false;
 		}
-		if (Object.keys(heard).length === 0) return;
-		this.set({ live: { ...this.state.live, ...heard }, polled: true });
+		if (Object.keys(heard).length === 0) {
+			this.set({ reachable: false });
+			return;
+		}
+		this.set({ live: { ...this.state.live, ...heard }, reachable: true });
 	}
 
 	// --- playing it -------------------------------------------------------
@@ -508,6 +592,7 @@ export class ListenController extends Store<ListenView> {
 			this.set({
 				live: { ...this.state.live, [asked]: live },
 				pinned: this.state.pinned ?? sectionOf(live),
+				reachable: true,
 			});
 		}
 
@@ -536,7 +621,8 @@ export class ListenController extends Store<ListenView> {
 			// call issued from here is never gesture-backed, and every browser is
 			// entitled to refuse exactly that. Claiming "now listening" over
 			// silence was a real bug; `paused` is what actually happened.
-			this.set({ phase: player.paused ? "blocked" : "playing" });
+			if (player.paused) this.set({ phase: "blocked" });
+			else this.#playing();
 			this.#wait(WHILE_PLAYING);
 			return;
 		}
@@ -549,7 +635,7 @@ export class ListenController extends Store<ListenView> {
 			if (this.#attached()) this.#detach();
 			this.set({ phase: "notBroadcasting" });
 		} else {
-			this.set({ phase: "offline" });
+			this.set({ phase: "offline", reachable: false });
 		}
 		this.#wait(this.#nextBackoff());
 	}
@@ -558,7 +644,7 @@ export class ListenController extends Store<ListenView> {
 		if (!this.state.channel || this.#asking) return;
 		const remaining = this.state.remaining - 1;
 		if (remaining <= 0) {
-			this.#ask();
+			void this.#ask();
 			return;
 		}
 		this.set({ remaining });

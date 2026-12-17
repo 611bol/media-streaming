@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "Anda terdengar. Ketuk untuk membisukan.",
   "broadcastStatusMuted": "Anda sedang siaran tetapi dibisukan. Jemaat belum dapat mendengar Anda. Ketuk tombol untuk menyuarakan.",
   "broadcastMutedSpeech": "Anda dibisukan. Jemaat tidak dapat mendengar Anda.",
-  "listenPageTitle": "Dengarkan",
-  "listenHeading": "Dengarkan terjemahan",
-  "chooseChannel": "Pilih bahasa Anda",
-  "listenIdle": "Pilih bahasa Anda untuk mulai mendengarkan.",
-  "connecting": "Memulai audio.",
-  "nowListening": "Anda sedang mendengarkan {channel}.",
-  "tapToListen": "{channel} sudah siap. Ketuk untuk mendengarkan.",
-  "tapToListenButton": "Ketuk untuk mendengarkan",
-  "chooseDifferentLanguage": "Pilih bahasa lain",
-  "notBroadcasting": "Terjemahan belum dimulai. Halaman ini terus mencoba.",
-  "phoneOffline": "Ponsel ini tidak terhubung ke WiFi gereja. Sambungkan kembali ke WiFi untuk mendengar terjemahan.",
-  "retryIn": "Mencoba lagi dalam {seconds} detik.",
-  "retryNow": "Coba sekarang",
-  "listenNoneLive": "Belum ada terjemahan yang dimulai. Bahasa akan muncul di sini saat penerjemahnya terhubung.",
-  "listenNotLiveSection": "Belum disiarkan ({count})"
+  "phoneOffline": "Ponsel ini tidak terhubung ke WiFi gereja. Sambungkan kembali ke WiFi untuk mendengar terjemahan."
 }
