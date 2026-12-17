@@ -69,6 +69,12 @@ A congregation member receiving a Channel on their own phone. Anonymous and neve
 identified, counted, or recorded — the system learns nothing about who is listening.
 _Avoid_: viewer, subscriber, client, audience member, user
 
+**Staff** (同工):
+A church worker who runs the church's accounts and decides who may be an Interpreter.
+Interpreting does not make someone Staff, but a Staff member may also interpret. The system
+itself has no Staff role and no accounts.
+_Avoid_: Administrator, admin, coworker, operator
+
 ### The two pages
 
 **Broadcast Page**:

@@ -1,7 +1,7 @@
 {
   "channels": [
     { "id": "mandarin",   "label": "普通话",           "labelEn": "Mandarin",            "language": "zh-Hans" },
-    { "id": "cantonese",  "label": "廣東話",           "labelEn": "Cantonese",           "language": "zh-Hant" },
+    { "id": "cantonese",  "label": "粵語",            "labelEn": "Cantonese",           "language": "zh-Hant" },
     { "id": "english",    "label": "English",          "labelEn": "English",             "language": "en" },
     { "id": "tagalog",    "label": "Tagalog",          "labelEn": "Tagalog (Filipino)",  "language": "tl" },
     { "id": "indonesian", "label": "Bahasa Indonesia", "labelEn": "Indonesian",          "language": "id" },
