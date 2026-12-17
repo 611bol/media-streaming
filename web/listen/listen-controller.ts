@@ -52,6 +52,18 @@ export const WHILE_PLAYING = 2;
 // Channel per interval and nothing while they are playing with the list hidden.
 export const LIST_POLL = 3;
 
+// How many asks in a row (WHILE_PLAYING apart) the element may sit still,
+// not paused, before the page rebuilds playback (#12). An element that played
+// and then stops moving is silent, whatever its state says: hls.js that gave
+// up on a stream during an outage leaves it exactly like that, for good. One
+// ask that finds it still already stops the page saying "Playing".
+export const STALL_ASKS = 2;
+
+// How many asks a rebuilt player may take to start moving before the page
+// rebuilds it again. Longer than STALL_ASKS: a fresh session has a playlist,
+// an initialisation segment and the first parts to fetch first.
+export const RECOVERY_ASKS = 5;
+
 // The one fact the whole page turns on.
 //   stopped   the Listener tapped the playing tile. The Channel stays chosen
 //             and attached, and nothing starts it again but another tap.
@@ -301,6 +313,20 @@ export class ListenController extends Store<ListenView> {
 	// may tell the element's listeners at once, inside the call, and the
 	// page's own call is not the lock screen's.
 	#ownMedia = false;
+	// What the page knows about whether the sound is really moving (#12). The
+	// element's position at the last ask, or null when there is nothing to
+	// compare with yet: just attached, or just moved to the live moment.
+	#lastTime: number | null = null;
+	// Whether the element has moved since it was attached. Only then can a
+	// still element be a stall: one that has not started yet is not one.
+	#moved = false;
+	// Asks in a row that found the element still.
+	#still = 0;
+	// True from a rebuild until the rebuilt player is heard moving. Until
+	// then the chosen tile never says "Playing".
+	#recovering = false;
+	// Rebuilds in a row with no sound between them, for their schedule.
+	#rebuilds = 0;
 
 	constructor() {
 		super({
@@ -334,6 +360,20 @@ export class ListenController extends Store<ListenView> {
 		this.#player = player;
 		player.addEventListener("pause", this.#pausedElsewhere);
 		player.addEventListener("play", this.#playedElsewhere);
+		player.addEventListener("error", this.#failed);
+	};
+
+	// The element failed (#12). In this project that is nearly always
+	// MediaError code 4, MEDIA_ERR_SRC_NOT_SUPPORTED, and it is not a fault
+	// of the phone or the codec: a rapid stop and play, or a resume after the
+	// server closed an idle HLS session, hands the demuxer something that is
+	// not media. The real codec fault, iOS and Opus, was code 3, and every
+	// Listener now plays AAC (ADR 0006). So the page never names a cause to
+	// the Listener. It rebuilds playback from the top of the playlist, on a
+	// fresh session — see docs/issues/hls-playback-dies-on-rapid-replay.md.
+	#failed = (): void => {
+		if (!this.#attached()) return;
+		this.#rebuild();
 	};
 
 	// The page has no player controls of its own, but the lock screen's Now
@@ -551,6 +591,8 @@ export class ListenController extends Store<ListenView> {
 		if (changed || stopped) this.#detach();
 
 		this.#attempt = 0;
+		this.#recovering = false;
+		this.#rebuilds = 0;
 		this.set({ phase: "connecting" });
 		this.#primePlayback();
 		void this.#ask();
@@ -569,14 +611,19 @@ export class ListenController extends Store<ListenView> {
 		this.#toLiveEdge();
 		try {
 			await this.#play();
-		} catch {
-			// Still refused. Another tap on the tile tries again.
-			if (!overtaken()) this.set({ phase: "blocked" });
+		} catch (error) {
+			// Still refused. Another tap on the tile tries again. Any other
+			// failure is the media failing, not the browser refusing: the
+			// element's own error rebuilds it (#failed), and the next ask reads
+			// what happened.
+			if (!overtaken() && (error as DOMException | null)?.name === "NotAllowedError") this.set({ phase: "blocked" });
 			return;
 		}
 		if (overtaken()) return;
 		this.#attempt = 0;
-		this.#playing();
+		// A rebuilt player is "Playing" only once it is heard moving (#12).
+		if (this.#recovering) this.set({ phase: "connecting" });
+		else this.#playing();
 		this.#wait(WHILE_PLAYING);
 	}
 
@@ -586,6 +633,9 @@ export class ListenController extends Store<ListenView> {
 	// native player reports it as the end of its seekable range.
 	#toLiveEdge(): void {
 		const player = this.#playerElement();
+		// The position jumps here, which is not the sound moving or sticking.
+		this.#lastTime = null;
+		this.#still = 0;
 		try {
 			if (this.#hls) {
 				const edge = this.#hls.liveSyncPosition;
@@ -668,6 +718,9 @@ export class ListenController extends Store<ListenView> {
 	async #attach(channel: string): Promise<void> {
 		const player = this.#playerElement();
 		const playlist = `/hls/${channel}-aac/index.m3u8`;
+		this.#lastTime = null;
+		this.#moved = false;
+		this.#still = 0;
 
 		// canPlayType() answers one of three ways: "", "maybe", or "probably".
 		// Only "probably" is the platform actually claiming a native HLS demuxer —
@@ -690,8 +743,18 @@ export class ListenController extends Store<ListenView> {
 			// run, native src is the only path left, so it is attempted rather
 			// than leaving the element with nothing to play.
 			if (HlsCtor.isSupported()) {
-				this.#hls = new HlsCtor({ lowLatencyMode: true });
-				this.#hls.loadSource(playlist);
+				const hls = new HlsCtor({ lowLatencyMode: true });
+				this.#hls = hls;
+				// A fatal error is hls.js giving up on the stream for good, which
+				// leaves the element silent, at the end of its buffer, forever.
+				// The page rebuilds it, after hls.js has finished telling.
+				hls.on(HlsCtor.Events.ERROR, (_event, data) => {
+					if (!data.fatal) return;
+					setTimeout(() => {
+						if (this.#hls === hls) this.#failed();
+					}, 0);
+				});
+				hls.loadSource(playlist);
 				// The same media element either way, so background playback and the
 				// lock screen controls work the same on both paths.
 				this.#hls.attachMedia(player);
@@ -705,6 +768,44 @@ export class ListenController extends Store<ListenView> {
 		// failure worth a message: ask() reads `paused`, and the tile says
 		// "Tap to play".
 		await this.#play().catch(() => {});
+	}
+
+	// Playback is rebuilt from the top: the old player and its HLS session are
+	// let go, and the next ask attaches the Channel again, on a fresh session,
+	// at the live moment (#12). Nobody has to tap anything. The first rebuild
+	// asks at once; one that follows another with no sound between them waits
+	// on the retry schedule, so a stream that keeps failing is not hammered.
+	// A Listener who stopped stays stopped: their next tap attaches afresh.
+	#rebuild(): void {
+		if (this.#disposed) return;
+		this.#detach();
+		if (this.state.phase === "stopped") return;
+		this.#recovering = true;
+		this.set({ phase: "connecting" });
+		this.#rebuilds += 1;
+		if (this.#rebuilds === 1) {
+			this.#wait(WHILE_PLAYING);
+			void this.#ask();
+		} else {
+			this.#wait(BACKOFF[Math.min(this.#rebuilds - 2, BACKOFF.length - 1)]);
+		}
+	}
+
+	// Reads whether the sound moved since the last ask, and keeps count of
+	// the asks in a row that found it still. Only an element that is not
+	// paused is asked: a paused one is not meant to move.
+	#observe(player: HTMLAudioElement): void {
+		const now = player.currentTime;
+		const moved = this.#lastTime !== null && now > this.#lastTime;
+		this.#lastTime = now;
+		if (moved) {
+			this.#moved = true;
+			this.#still = 0;
+			this.#recovering = false;
+			this.#rebuilds = 0;
+		} else if (this.#moved || this.#recovering) {
+			this.#still += 1;
+		}
 	}
 
 	#detach(): void {
@@ -761,8 +862,24 @@ export class ListenController extends Store<ListenView> {
 		}
 
 		const player = this.#playerElement();
+		// Every ask reads whether the sound is moving, the ones that cannot
+		// reach the server included: an element that stayed still all through
+		// an outage is found still the moment the server answers again.
+		if (this.#attached() && !player.paused) this.#observe(player);
+
 		if (live === true) {
 			this.#attempt = 0;
+			if (this.#attached() && !player.paused && (this.#recovering || this.#still > 0)) {
+				// Attached, not paused, and silent: it played and then stuck, or
+				// a rebuild has not started moving yet. Never "Playing" over that.
+				if (this.#still >= (this.#recovering ? RECOVERY_ASKS : STALL_ASKS)) {
+					this.#rebuild();
+					return;
+				}
+				this.set({ phase: "connecting" });
+				this.#wait(WHILE_PLAYING);
+				return;
+			}
 			if (!this.#attached()) {
 				try {
 					await this.#attach(asked);
@@ -785,7 +902,9 @@ export class ListenController extends Store<ListenView> {
 			// call issued from here is never gesture-backed, and every browser is
 			// entitled to refuse exactly that. Claiming "now listening" over
 			// silence was a real bug; `paused` is what actually happened.
+			// A rebuilt player is "Playing" only once it is heard moving.
 			if (player.paused) this.set({ phase: "blocked" });
+			else if (this.#recovering) this.set({ phase: "connecting" });
 			else this.#playing();
 			this.#wait(WHILE_PLAYING);
 			return;
