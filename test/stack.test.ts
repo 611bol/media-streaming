@@ -13,7 +13,9 @@
 // the point of them is that they are not.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, tearDownStack, prepareStack } from "./helpers";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, prepareStack, ROOT, tearDownStack } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -763,4 +765,162 @@ describe("after every Interpreter stops", () => {
   test("every transcode stops with its Interpreter", async () => {
     expect(await transcodesRunning()).toBe(0);
   });
+});
+
+// --- the church's logo (#39) -----------------------------------------------
+//
+// The deployment supplies `branding/`, a git-ignored folder beside `.env`.
+// Caddy serves its logo files on the Listen origin only, with a small JSON
+// document, `/branding.json`, that tells the Listen Page which files exist and
+// what CHURCH_NAME is. The test overlay mounts `test/branding/` in place of the
+// deployment's folder, and test/test.env sets a CHURCH_NAME that needs JSON
+// escaping. These tests read only what a phone or an Interpreter's browser can
+// read, except one: which folder the test stack mounts, which no client can see.
+
+const BROADCAST = "https://localhost:18443";
+// The CHURCH_NAME test/test.env sets. It has every character that a JSON
+// string must escape or that a careless template would break on.
+const TEST_CHURCH_NAME = 'Test "Church" <of> & \\ 恩典堂';
+const SAMPLE_BRANDING = `${ROOT}/test/branding`;
+
+type Branding = { churchName: string; logo: string | null; logoDark: string | null };
+
+async function brandingDocument(): Promise<Branding | null> {
+  const res = await fetchWithTimeout(`${LISTEN}/branding.json`, 5000);
+  if (!res || !res.ok) return null;
+  return (await res.json()) as Branding;
+}
+
+// The Broadcast origin has a self-signed certificate in the test stack.
+async function broadcastStatus(path: string): Promise<number> {
+  try {
+    const res = await fetch(`${BROADCAST}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
+    await res.arrayBuffer();
+    return res.status;
+  } catch {
+    return 0;
+  }
+}
+
+// Recreates Caddy alone with another folder mounted as `branding/`. With no
+// argument it mounts the sample folder again, as the overlay does by default.
+// MediaMTX is not touched, so nothing else in the stack changes.
+async function recreateCaddyWithBranding(dir?: string): Promise<void> {
+  const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+  if (dir) env.TEST_BRANDING_DIR = dir;
+  else delete env.TEST_BRANDING_DIR;
+  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "up", "-d", "--no-deps", "--force-recreate", "caddy"], {
+    cwd: ROOT,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  if ((await proc.exited) !== 0) throw new Error(`could not recreate caddy:\n${out}${err}`);
+  const up = await pollUntil(30, async () => (await fetchWithTimeout(`${LISTEN}/channels.json`, 2000))?.ok ?? false);
+  if (!up) throw new Error("caddy came back but never answered channels.json");
+}
+
+describe("the church's logo, with the sample branding folder", () => {
+  test("the test stack mounts its own sample folder, never the deployment's branding/", async () => {
+    const { output, status } = await docker([...COMPOSE_ARGS, "config", "--format", "json"]);
+    expect(status).toBe(0);
+    const config = JSON.parse(output);
+    const mount = (config.services.caddy.volumes as { source: string; target: string }[]).find((v) => v.target === "/branding");
+    expect(mount?.source).toBe(SAMPLE_BRANDING);
+  });
+
+  test("/branding.json names both logo files and carries CHURCH_NAME, escaped", async () => {
+    const res = await fetchWithTimeout(`${LISTEN}/branding.json`, 5000);
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get("content-type")).toContain("application/json");
+    // res.json() throws on a document a template broke, so this also proves
+    // the escaping.
+    const doc = (await res!.json()) as Branding;
+    expect(doc).toEqual({
+      churchName: TEST_CHURCH_NAME,
+      logo: "/branding/logo.svg",
+      logoDark: "/branding/logo-dark.svg",
+    });
+  });
+
+  test("the light logo is served as an SVG, byte for byte the sample file", async () => {
+    const res = await fetchWithTimeout(`${LISTEN}/branding/logo.svg`, 5000);
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await res!.text()).toBe(readFileSync(`${SAMPLE_BRANDING}/logo.svg`, "utf8"));
+  });
+
+  test("the dark logo is served too, and it is a different file", async () => {
+    const res = await fetchWithTimeout(`${LISTEN}/branding/logo-dark.svg`, 5000);
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get("content-type")).toContain("image/svg+xml");
+    const body = await res!.text();
+    expect(body).toBe(readFileSync(`${SAMPLE_BRANDING}/logo-dark.svg`, "utf8"));
+    expect(body).not.toBe(readFileSync(`${SAMPLE_BRANDING}/logo.svg`, "utf8"));
+  });
+
+  test("a file in the folder that is not a logo is not served", async () => {
+    expect(existsSync(`${SAMPLE_BRANDING}/README.md`)).toBe(true);
+    const res = await fetchWithTimeout(`${LISTEN}/branding/README.md`, 5000);
+    expect(res?.status).toBe(404);
+  });
+
+  test("the Broadcast origin serves no logo and no branding document", async () => {
+    // The origin itself answers, so a 404 below is a 404 and not a dead port.
+    expect(await broadcastStatus("/channels.json")).toBe(200);
+    expect(await broadcastStatus("/branding.json")).toBe(404);
+    expect(await broadcastStatus("/branding/logo.svg")).toBe(404);
+    expect(await broadcastStatus("/branding/logo-dark.svg")).toBe(404);
+  });
+});
+
+describe("the church's logo, with other branding folders", () => {
+  let scratch: string;
+
+  beforeAll(() => {
+    scratch = mkdtempSync(`${tmpdir()}/mediastreaming-branding-`);
+  });
+
+  afterAll(async () => {
+    // Put the sample folder back, so a later test sees the default stack.
+    await recreateCaddyWithBranding();
+    rmSync(scratch, { recursive: true, force: true });
+  }, 60000);
+
+  test("with no branding folder at all, the stack starts and the document names no logo", async () => {
+    // Docker makes the missing folder, empty, when it mounts it. That is the
+    // same as a deployment that never made branding/.
+    const absent = `${scratch}/absent`;
+    expect(existsSync(absent)).toBe(false);
+    await recreateCaddyWithBranding(absent);
+    expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: null, logoDark: null });
+    expect((await fetchWithTimeout(`${LISTEN}/branding/logo.svg`, 5000))?.status).toBe(404);
+    expect((await fetchWithTimeout(`${LISTEN}/branding/logo.png`, 5000))?.status).toBe(404);
+  }, 60000);
+
+  test("with a PNG logo and no dark one, the document names the PNG and no dark logo", async () => {
+    const dir = `${scratch}/png-only`;
+    mkdirSync(dir);
+    // The smallest valid PNG: one transparent pixel.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    writeFileSync(`${dir}/logo.png`, png);
+    await recreateCaddyWithBranding(dir);
+    expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: "/branding/logo.png", logoDark: null });
+    const res = await fetchWithTimeout(`${LISTEN}/branding/logo.png`, 5000);
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get("content-type")).toContain("image/png");
+    expect(Buffer.from(await res!.arrayBuffer()).equals(png)).toBe(true);
+  }, 60000);
+
+  test("with only a dark logo, the document names no logo, because no light logo means no band", async () => {
+    const dir = `${scratch}/dark-only`;
+    mkdirSync(dir);
+    writeFileSync(`${dir}/logo-dark.svg`, readFileSync(`${SAMPLE_BRANDING}/logo-dark.svg`));
+    await recreateCaddyWithBranding(dir);
+    expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: null, logoDark: null });
+  }, 60000);
 });

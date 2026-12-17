@@ -268,6 +268,43 @@ The server is a Mac. It runs Docker Desktop.
    `BROADCAST_PORT`. The browser must show no certificate warning, and the Mac needs no
    `mkcert` root. Go Live on a Channel, and check that a phone hears it.
 
+### Add the church's logo
+
+The Listen Page shows the church's logo in a band at the top. The logo is optional. With no
+logo, the page shows no band, and the stack starts as usual. The Broadcast Page never shows
+a logo.
+
+1. Make a folder named `branding` beside `.env`. It is git-ignored, because each church
+   supplies its own logo:
+
+   ```sh
+   mkdir -p branding
+   ```
+
+2. Put the logo in it as `branding/logo.svg` or `branding/logo.png`. An SVG wins when both
+   are there.
+3. Optionally, add a logo for phones in dark mode, as `branding/logo-dark.svg` or
+   `branding/logo-dark.png`. Without one, the page shows the light logo on a light tile.
+   A dark logo with no light logo gives no band.
+4. Optionally, set `CHURCH_NAME` in `.env`. It is the logo's text alternative for screen
+   readers. If it is empty, the logo counts as decoration.
+5. Apply a change to `CHURCH_NAME`. A change to a logo file needs no restart:
+
+   ```sh
+   docker compose up -d caddy
+   ```
+
+6. Check what the Listen Page sees. `logo` is `null` when no logo is there:
+
+   ```sh
+   curl -s http://192.168.1.50:8080/branding.json
+   ```
+
+Caddy serves only those four file names from the folder, and only on the Listen origin.
+Anything else in `branding/` stays private. If you delete the folder and make it again,
+run `docker compose restart caddy`, because the old mount still points at the deleted
+folder.
+
 ### Operate the deployment
 
 | Task | Command |
