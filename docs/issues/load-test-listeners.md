@@ -89,7 +89,9 @@ server is idle at the start of each one.
    ```
 
 2. Let it sample for 30 seconds with no load. This is the baseline: one Live Channel, one
-   transcode, no Listeners.
+   transcode, no Listeners. If the test tone runs on the server itself, its ffmpeg is load
+   on the measured server too. So the baseline row includes the test tone's load, and so
+   does every other row.
 3. On the wired computer, start the simulator:
 
    ```sh
@@ -157,7 +159,9 @@ On a developer's Mac, against the Docker test stack, with one Channel Live:
 The playlist reload time is mostly the wait for the next part (`hlsPartDuration` is
 0.8 s), not slowness. A blocking reload answers when the next part exists.
 
-The traffic per Listener is about 80 to 90 kbit/s. That is more than the ~53 kbit/s in
+The traffic per Listener is about 80 to 90 kbit/s. These two rows divided each Listener's
+bytes by the whole run, ramp included, so they are slightly low. The simulator now divides
+by each Listener's own listening time. That is more than the ~53 kbit/s in
 `CLAUDE.md`, which was measured on the Opus encoding at 32 kbit/s. Every Listener now
 plays AAC at 64 kbit/s (ADR 0006). Use the on-site number to correct the budget.
 
