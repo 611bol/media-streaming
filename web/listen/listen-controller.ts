@@ -730,7 +730,7 @@ export class ListenController extends Store<ListenView> {
 		}
 		const wasOffline = this.state.phase === "offline";
 		this.set({ live: { ...this.state.live, ...heard }, reachable: true });
-		if (wasOffline && this.state.channel && !this.#asking) void this.#ask();
+		if (!this.#disposed && wasOffline && this.state.channel && !this.#asking) void this.#ask();
 	}
 
 	// --- playing it -------------------------------------------------------
@@ -842,9 +842,17 @@ export class ListenController extends Store<ListenView> {
 	// paused is checked: a paused one is not meant to move.
 	#observe(player: HTMLAudioElement): void {
 		const now = player.currentTime;
-		const moved = this.#lastTime !== null && now > this.#lastTime;
+		const prev = this.#lastTime;
 		this.#lastTime = now;
-		if (moved) {
+		// First check after attach() or #toLiveEdge() establishes the baseline
+		// rather than treating the missing previous sample as a stall (except
+		// while recovering, where a rebuilt player must start moving within
+		// RECOVERY_ASKS checks).
+		if (prev === null) {
+			if (this.#recovering) this.#still += 1;
+			return;
+		}
+		if (now > prev) {
 			this.#moved = true;
 			this.#still = 0;
 			this.#recovering = false;
@@ -857,6 +865,9 @@ export class ListenController extends Store<ListenView> {
 
 	#detach(): void {
 		this.#session += 1;
+		this.#lastTime = null;
+		this.#moved = false;
+		this.#still = 0;
 		const player = this.#playerElement();
 		this.#pause();
 		if (this.#hls) {

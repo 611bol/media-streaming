@@ -1654,35 +1654,47 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 		async () => {
 			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
 			const realPlay = HTMLMediaElement.prototype.play;
-			let failAttempts = 2;
+			let failAttempts = 3;
+			const playTimes: number[] = [];
+			let sawBlocked = false;
 			let stopMoving = () => {};
 			HTMLMediaElement.prototype.play = function (this: HTMLAudioElement) {
-				if (this.getAttribute("src") && failAttempts > 0) {
-					failAttempts -= 1;
-					Object.defineProperty(this, "error", {
-						configurable: true,
-						get: () => ({ code: 4, message: "PipelineStatus::DEMUXER_ERROR_COULD_NOT_PARSE" }),
-					});
-					this.dispatchEvent(new Event("error"));
-					return Promise.reject(new DOMException("the source failed", "NotSupportedError"));
+				if (this.getAttribute("src")) {
+					playTimes.push(Date.now());
+					if (failAttempts > 0) {
+						failAttempts -= 1;
+						Object.defineProperty(this, "error", {
+							configurable: true,
+							get: () => ({ code: 4, message: "PipelineStatus::DEMUXER_ERROR_COULD_NOT_PARSE" }),
+						});
+						this.dispatchEvent(new Event("error"));
+						return Promise.reject(new DOMException("the source failed", "NotSupportedError"));
+					}
 				}
 				return realPlay.call(this);
 			};
+			const watcher = setInterval(() => {
+				if (status()?.dataset.state === "blocked" || document.querySelector('#channels button[data-channel="japanese"]')?.getAttribute("data-state") === "ready") {
+					sawBlocked = true;
+				}
+			}, 50);
 			try {
 				await openListenPage();
 				const player = document.querySelector<HTMLAudioElement>("#player")!;
 				await tapChannel("japanese");
-				// Both initial failing plays trigger #failed() -> #rebuild() while #play()
-				// is pending: the tile must never say "Tap to play" (blocked) on a detached
-				// element, and the second rebuild must back off before attaching the third.
-				await waitFor(() => failAttempts === 0, 10000, "the two failing play attempts");
-				expect(status().dataset.state).not.toBe("blocked");
-				expect(stateOf("japanese")).not.toBe("ready");
-
+				// Three failing plays reach #rebuilds === 3 (BACKOFF[1] === 4 s, distinct
+				// from WHILE_PLAYING === 2 s). None of them may set "blocked" ("Tap to
+				// play") on a detached element, and the 4th attempt must wait ~4 s.
+				await waitFor(() => failAttempts === 0, 15000, "the three failing play attempts");
 				delete (player as unknown as Record<string, unknown>).error;
 				stopMoving = soundMoves(player);
-				await waitFor(() => stateOf("japanese") === "playing", 15000, "the third session to play");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the fourth session to play");
+				expect(sawBlocked).toBe(false);
+				expect(playTimes.length).toBeGreaterThanOrEqual(4);
+				// Gap between 3rd failing play (#rebuilds=3 -> 4s backoff) and 4th play.
+				expect(playTimes[3] - playTimes[2]).toBeGreaterThanOrEqual(3000);
 			} finally {
+				clearInterval(watcher);
 				stopMoving();
 				HTMLMediaElement.prototype.play = realPlay;
 				restore();
@@ -1703,7 +1715,11 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
 
 				const recovered = mediaFails(player, 4);
-				await waitFor(() => status().dataset.state === "connecting", 10000, "japanese to enter recovery");
+				await waitFor(
+					() => status().dataset.state === "connecting" && player.getAttribute("src") !== null,
+					10000,
+					"japanese to reattach in recovery",
+				);
 				recovered();
 
 				// Tap while rebuilding and still silent: it must detach cleanly and keep
