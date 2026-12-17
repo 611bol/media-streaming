@@ -40,63 +40,63 @@ export function ListenPage({ controller }: { controller: ListenController }) {
 		// The page's own background fills the whole window, also beside the
 		// column on a wide screen.
 		<div className="min-h-dvh bg-white listen-page text-[17px] leading-[1.4] text-[#111827] dark:bg-[#0f1115] dark:text-[#f3f4f6]">
-		<main className="mx-auto min-h-dvh max-w-[34rem] pb-8">
-			{view.branding ? <LogoBand branding={view.branding} /> : null}
+			<main className="mx-auto min-h-dvh max-w-[34rem] pb-8">
+				{view.branding ? <LogoBand branding={view.branding} /> : null}
 
-			{offline ? <OfflineStrip language={view.offlineLanguage} /> : null}
+				{offline ? <OfflineStrip language={view.offlineLanguage} /> : null}
 
-			{/* Filled from the hand-authored Channel List, per ADR 0004. The page
-			    asks the server nothing about which Channels exist, and an
-			    encoding is not a Channel and never appears here. */}
-			<div id="channels" data-columns="2" className="mt-5 grid grid-cols-2 gap-3 px-4">
-				{grid(view).map((channel) => (
-					<Tile
-						key={channel.id}
-						channel={channel}
-						state={tileState(view, channel)}
-						chosen={channel.id === view.channel}
-						onTap={() => controller.tap(channel.id)}
-					/>
-				))}
-			</div>
+				{/* Filled from the hand-authored Channel List, per ADR 0004. The page
+				    asks the server nothing about which Channels exist, and an
+				    encoding is not a Channel and never appears here. */}
+				<div id="channels" data-columns="2" className="mt-5 grid grid-cols-2 gap-3 px-4">
+					{grid(view).map((channel) => (
+						<Tile
+							key={channel.id}
+							channel={channel}
+							state={tileState(view, channel)}
+							chosen={channel.id === view.channel}
+							onTap={() => controller.tap(channel.id)}
+						/>
+					))}
+				</div>
 
-			{/* What the chosen tile now says, for a screen reader: its state
-			    changes without the Listener touching anything, which is what
-			    `aria-live` is for. The retry schedule's numbers are published on
-			    it too, where a test can read them; nobody reads them on screen. */}
-			<p
-				id="status"
-				aria-live="polite"
-				className="sr-only"
-				data-state={view.phase}
-				data-delay={waitingPhase(view) ? view.delay : undefined}
-				data-remaining={waitingPhase(view) ? Math.max(0, view.remaining) : undefined}
-			>
-				{chosen && chosenState && chosenState !== "none" ? (
-					<>
-						<span lang={chosen.language}>{chosen.label}</span>
-						{chosen.labelEn !== chosen.label ? <span lang="en"> {chosen.labelEn}</span> : null}
-						<span lang="en">: {MARK_WORD[chosenState]}</span>
-					</>
-				) : null}
-			</p>
+				{/* What the chosen tile now says, for a screen reader: its state
+				    changes without the Listener touching anything, which is what
+				    `aria-live` is for. The retry schedule's numbers are published on
+				    it too, where a test can read them; nobody reads them on screen. */}
+				<p
+					id="status"
+					aria-live="polite"
+					className="sr-only"
+					data-state={view.phase}
+					data-delay={waitingPhase(view) ? view.delay : undefined}
+					data-remaining={waitingPhase(view) ? Math.max(0, view.remaining) : undefined}
+				>
+					{chosen && chosenState && chosenState !== "none" ? (
+						<>
+							<span lang={chosen.language}>{chosen.label}</span>
+							{chosen.labelEn !== chosen.label ? <span lang="en"> {chosen.labelEn}</span> : null}
+							<span lang="en">: {MARK_WORD[chosenState]}</span>
+						</>
+					) : null}
+				</p>
 
-			{/* The platform's own player, and the whole of background audio.
-			    It is one element for the life of the page: it is always
-			    rendered, in the same place, and only `hidden` changes, so React
-			    never replaces it. Its source is set by the controller, never by
-			    a prop. It draws no controls: a tap on a tile is the Listener's
-			    one action (#29). The lock screen's Now Playing controls still
-			    work, because they belong to this element. */}
-			<audio
-				id="player"
-				ref={controller.setPlayer}
-				playsInline
-				preload="none"
-				hidden={!view.playerShown}
-				className="mx-4 mt-5 block w-[calc(100%-2rem)]"
-			/>
-		</main>
+				{/* The platform's own player, and the whole of background audio.
+				    It is one element for the life of the page: it is always
+				    rendered, in the same place, and only `hidden` changes, so React
+				    never replaces it. Its source is set by the controller, never by
+				    a prop. It draws no controls: a tap on a tile is the Listener's
+				    one action (#29). The lock screen's Now Playing controls still
+				    work, because they belong to this element. */}
+				<audio
+					id="player"
+					ref={controller.setPlayer}
+					playsInline
+					preload="none"
+					hidden={!view.playerShown}
+					className="mx-4 mt-5 block w-[calc(100%-2rem)]"
+				/>
+			</main>
 		</div>
 	);
 }

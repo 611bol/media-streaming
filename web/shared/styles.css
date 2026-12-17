@@ -94,6 +94,11 @@
 .listen-page {
 	font-family: system-ui, -apple-system, "PingFang HK", "Noto Sans HK", sans-serif;
 }
+@media (prefers-color-scheme: dark) {
+	body:has(.listen-page) {
+		background-color: #0f1115;
+	}
+}
 
 /* The Listen Page's two moving marks (#41): the Live dot pulses, and the
    Playing bars move. Both stop for a Listener who asks for less motion. */
