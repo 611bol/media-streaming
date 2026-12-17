@@ -21,3 +21,6 @@ dist/
 # Compiled Lingui catalogues: `bun run catalogs` makes them from the JSON beside them.
 web/shared/locales/*.ts
 .lingui-test-*/
+
+# The church's own logo (#39). Per deployment; test/branding/ holds the sample.
+/branding/

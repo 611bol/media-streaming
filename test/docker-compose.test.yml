@@ -52,6 +52,11 @@ services:
     volumes:
       - ./test/tls-selfsigned.caddy:/etc/caddy/tls-selfsigned.caddy:ro
       - ./certs:/certs:ro
+      # The sample logo, in place of the deployment's branding/. Same target,
+      # so Compose replaces the production mount instead of adding one, and a
+      # real church's folder never reaches the tests. test/stack.test.ts sets
+      # TEST_BRANDING_DIR to try a missing folder and other combinations.
+      - ${TEST_BRANDING_DIR:-./test/branding}:/branding:ro
     ports: !override
       - "18080:8080"
       - "18443:8443"
