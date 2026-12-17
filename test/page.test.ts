@@ -242,6 +242,11 @@ function tileState(channel: string): string {
 	return `document.querySelector('${tileSelector(channel)}').dataset.state`;
 }
 
+// The word on a Channel's tile.
+function markWord(channel: string): string {
+	return `document.querySelector('${tileSelector(channel)} [data-mark]').textContent.trim()`;
+}
+
 function tapChannel(view: Bun.WebView, channel: string): Promise<void> {
 	return untrustedClick(view, tileSelector(channel));
 }
@@ -249,7 +254,14 @@ function tapChannel(view: Bun.WebView, channel: string): Promise<void> {
 const LISTEN_MESSAGE = "document.querySelector('#status').textContent";
 const BROADCAST_MESSAGE = "document.querySelector('#status').textContent + ' ' + document.querySelector('#note').textContent";
 
-async function openListenPage(view: Bun.WebView): Promise<void> {
+// Every tab of one browser container shares one profile, so the Channel one
+// scenario heard is the Channel the next scenario's page would start on its
+// own (#29). A first visit, unless a scenario asks for the next visit.
+async function openListenPage(view: Bun.WebView, { remembered = false } = {}): Promise<void> {
+	if (!remembered) {
+		await view.navigate(LISTEN_ORIGIN + "/channels.json");
+		await view.evaluate("localStorage.removeItem('listen.channel')");
+	}
 	await view.navigate(LISTEN_ORIGIN + "/");
 	await waitFor(view, "document.querySelectorAll('#channels button').length > 0", 30000, "the Channel List to be rendered");
 }
@@ -350,7 +362,7 @@ beforeAll(async () => {
 	// opens the Listen Page with a Channel named in the address" all share,
 	// Live for the whole file's run so no scenario has to wait for its own
 	// AAC encoding to catch up.
-	await Promise.all([startTone(`${TONE}-heard`, HEARD_CHANNEL, 280), startTone(`${TONE}-other`, HEARD_OTHER_CHANNEL, 280)]);
+	await Promise.all([startTone(`${TONE}-heard`, HEARD_CHANNEL, 600), startTone(`${TONE}-other`, HEARD_OTHER_CHANNEL, 600)]);
 	for (const ch of [HEARD_CHANNEL, HEARD_OTHER_CHANNEL]) {
 		const ok = await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${ch}-aac/index.m3u8`));
 		if (!ok) throw new Error(`the test tone on ${ch} never reached its AAC encoding`);
@@ -714,6 +726,9 @@ test(
 
 			expect(await view.evaluate<string>("document.querySelector('#status').dataset.state")).toBe("blocked");
 			expect(await view.evaluate<boolean>("!document.querySelector('#player').paused")).toBe(false);
+			// The tile says one tap plays it.
+			expect(await view.evaluate<string>(tileState(STALE_TAP_CHANNEL))).toBe("ready");
+			expect(await view.evaluate<string>(markWord(STALE_TAP_CHANNEL))).toBe("Tap to play");
 
 			// One more real tap on the chosen tile starts it.
 			await trustedTap(view, tileSelector(STALE_TAP_CHANNEL));
@@ -756,8 +771,8 @@ test(
 				PLAYLIST_APPEARS,
 				"the page to reach the 'tap to listen' prompt",
 			);
-			// Live, and not sounding yet: the tile says Live.
-			expect(await view.evaluate<string>(tileState(HEARD_OTHER_CHANNEL))).toBe("live");
+			// Live, and not sounding yet: the tile says one tap plays it.
+			expect(await view.evaluate<string>(tileState(HEARD_OTHER_CHANNEL))).toBe("ready");
 
 			// One real tap on the tile, exactly as a Listener arriving by link
 			// would give it.
@@ -773,4 +788,80 @@ test(
 		}
 	},
 	90000,
+);
+
+// --- a tap stops, and the next tap plays from the live moment (#29) --------
+//
+// Needs real decode: a stale buffer is a position the real media pipeline
+// holds, and only a real pipeline can show the page skipping past it.
+test(
+	"a Listener stops, and plays again from the live moment, not from where they stopped",
+	async () => {
+		const view = newView(defaultWsUrl);
+		const position = "document.querySelector('#player').currentTime";
+		try {
+			await openListenPage(view);
+			await tapChannel(view, HEARD_CHANNEL);
+			expect(await audioIsPlaying(view, PLAYLIST_APPEARS)).toBe(true);
+
+			// A tap on the playing tile stops it.
+			await tapChannel(view, HEARD_CHANNEL);
+			await waitFor(view, "document.querySelector('#status').dataset.state === 'stopped'", 5000, "the page to stop");
+			expect(await view.evaluate<boolean>("document.querySelector('#player').paused")).toBe(true);
+			expect(await view.evaluate<string>(tileState(HEARD_CHANNEL))).toBe("ready");
+			const stoppedAt = await view.evaluate<number>(position);
+
+			// The room carries on. Nothing starts the sound again on its own.
+			await sleep(12000);
+			expect(await view.evaluate<boolean>("document.querySelector('#player').paused")).toBe(true);
+
+			// The next tap plays the live moment: about twelve seconds on, not
+			// where the Listener stopped.
+			await tapChannel(view, HEARD_CHANNEL);
+			expect(await audioIsPlaying(view, 10000)).toBe(true);
+			expect(await view.evaluate<string>(tileState(HEARD_CHANNEL))).toBe("playing");
+			expect((await view.evaluate<number>(position)) - stoppedAt).toBeGreaterThan(8);
+		} finally {
+			view.close();
+		}
+	},
+	120000,
+);
+
+// --- the next visit starts the last Channel this phone heard (#29) ----------
+//
+// The strict policy, as a phone's: the next visit's own attempt is refused,
+// and one tap on the tile starts it.
+test(
+	"a Listener's next visit starts the last Channel this phone heard",
+	async () => {
+		const first = newView(strictWsUrl);
+		try {
+			await openListenPage(first);
+			await trustedTap(first, tileSelector(HEARD_CHANNEL));
+			expect(await audioIsPlaying(first, PLAYLIST_APPEARS)).toBe(true);
+		} finally {
+			first.close();
+		}
+
+		const next = newView(strictWsUrl);
+		try {
+			await openListenPage(next, { remembered: true });
+			await waitFor(
+				next,
+				`document.querySelector('${tileSelector(HEARD_CHANNEL)}').getAttribute('aria-pressed') === 'true'`,
+				30000,
+				"the remembered Channel to be chosen",
+			);
+			expect(await next.evaluate<string>("location.search")).toBe(`?channel=${HEARD_CHANNEL}`);
+			await waitFor(next, "document.querySelector('#status').dataset.state === 'blocked'", PLAYLIST_APPEARS, "the browser to refuse the sound");
+			expect(await next.evaluate<string>(markWord(HEARD_CHANNEL))).toBe("Tap to play");
+
+			await trustedTap(next, tileSelector(HEARD_CHANNEL));
+			expect(await audioIsPlaying(next, 10000)).toBe(true);
+		} finally {
+			next.close();
+		}
+	},
+	120000,
 );

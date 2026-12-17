@@ -347,8 +347,12 @@ function settle(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function openListenPage(search = ""): Promise<void> {
+// A first visit unless `remembered` says this phone has been here before: the
+// page starts the last Channel this phone heard on its own (#29), so a
+// scenario that did not ask for that must not inherit another's Channel.
+async function openListenPage(search = "", { remembered = false } = {}): Promise<void> {
 	window.happyDOM.setURL(`${LISTEN_ORIGIN}/${search}`);
+	if (!remembered) forgetHeardChannel();
 	unmountPage = mountListenPage(newContainer());
 	await waitFor(
 		() => document.querySelectorAll("#channels button").length > 0,
@@ -952,6 +956,7 @@ function tile(channel: string): HTMLButtonElement {
 }
 const stateOf = (channel: string): string => tile(channel).dataset.state ?? "";
 const markOf = (channel: string): string => tile(channel).querySelector("[data-mark]")!.textContent?.trim() ?? "";
+const status = (): HTMLElement => document.querySelector<HTMLElement>("#status")!;
 const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
 
 // The languages the phone reports, for one scenario. Returns the undo.
@@ -965,6 +970,39 @@ function phoneLanguages(languages: string[]): () => void {
 // A first visit: this phone has heard no Channel yet.
 function forgetHeardLanguage(): void {
 	localStorage.removeItem("listen.heardLanguage");
+}
+
+// The Channel this phone last heard, which the next visit starts on its own.
+function forgetHeardChannel(): void {
+	localStorage.removeItem("listen.channel");
+}
+
+// The live moment as a native HLS player reports it: the end of the seekable
+// range. HappyDOM has no media pipeline, so a scenario states it.
+function liveWindow(player: HTMLAudioElement, end: number): void {
+	Object.defineProperty(player, "seekable", {
+		configurable: true,
+		get: () => ({ length: 1, start: () => 0, end: () => end }),
+	});
+}
+
+// A browser that refuses to start sound without a tap. Returns the switch
+// that lets it through, as a Listener's real tap would, and the undo.
+function refuseAutoplay(): { allow: () => void; restore: () => void } {
+	const real = HTMLMediaElement.prototype.play;
+	let refuse = true;
+	HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+		if (refuse) return Promise.reject(new DOMException("play() needs a tap", "NotAllowedError"));
+		return real.call(this);
+	};
+	return {
+		allow: () => {
+			refuse = false;
+		},
+		restore: () => {
+			HTMLMediaElement.prototype.play = real;
+		},
+	};
 }
 
 // Answer the playlist of the named Channels as Live (200), another with a
@@ -1344,6 +1382,190 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				);
 			} finally {
 				tracked.restore();
+			}
+		},
+		60000,
+	);
+
+	// --- a tap is the Listener's one action (#29) ----------------------------
+
+	test(
+		"a tap on the playing tile stops it, the next tap plays it from the live moment, and a tap on another tile changes Channel",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" || channel === "mandarin" ? 200 : 404));
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				// The tiles are the only control: the platform's own player
+				// draws no buttons of its own.
+				expect(player.hasAttribute("controls")).toBe(false);
+
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				expect(player.paused).toBe(false);
+
+				// Stop. The sound stops, and the Channel stays chosen and
+				// attached, so the next tap needs no reconnect.
+				await tapChannel("japanese");
+				expect(status().dataset.state).toBe("stopped");
+				expect(player.paused).toBe(true);
+				expect(player.getAttribute("src")).toContain("/hls/japanese-aac/");
+				expect(tile("japanese").getAttribute("aria-pressed")).toBe("true");
+				// The Channel is still Live and one tap plays it: a play mark and
+				// a short word, and the picture hidden from a screen reader.
+				expect(stateOf("japanese")).toBe("ready");
+				expect(markOf("japanese")).toBe("Tap to play");
+				expect(tile("japanese").querySelector("[data-mark] svg")!.getAttribute("aria-hidden")).toBe("true");
+				expect(status().textContent).toContain("Tap to play");
+
+				// Stopped means stopped: the page never starts it again on its own.
+				await new Promise((resolve) => setTimeout(resolve, 5000));
+				expect(player.paused).toBe(true);
+				expect(status().dataset.state).toBe("stopped");
+
+				// The Interpreter has carried on meanwhile. Play lands on the
+				// live moment, never where the Listener stopped.
+				player.currentTime = 10;
+				liveWindow(player, 120);
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play again");
+				expect(player.paused).toBe(false);
+				expect(player.currentTime).toBeGreaterThan(110);
+
+				// Another tile changes Channel, with no reload.
+				await tapChannel("mandarin");
+				await waitFor(() => stateOf("mandarin") === "playing", 15000, "mandarin to play");
+				expect(player.getAttribute("src")).toContain("/hls/mandarin-aac/");
+				expect(tile("japanese").getAttribute("aria-pressed")).toBe("false");
+				expect(stateOf("japanese")).toBe("live");
+			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"the Interpreter stops while the Listener is stopped: the tile says Not live, and a tap waits and starts on its own",
+		async () => {
+			let japanese = 200;
+			const restore = standInFor((channel) => (channel === "japanese" ? japanese : 404));
+			try {
+				await openListenPage();
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				await tapChannel("japanese");
+				expect(stateOf("japanese")).toBe("ready");
+
+				japanese = 404;
+				await waitFor(() => stateOf("japanese") === "notLive", 15000, "the tile to say the Interpreter stopped");
+				expect(markOf("japanese")).toBe("Not live");
+				expect(tile("japanese").getAttribute("aria-pressed")).toBe("true");
+				expect(status().dataset.state).toBe("stopped");
+				expect(status().textContent).toContain("Not live");
+
+				// A tap on a Channel that is not Live waits for it.
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "waiting", 15000, "japanese to wait");
+
+				// It starts on its own when the Interpreter comes back.
+				japanese = 200;
+				await waitFor(() => stateOf("japanese") === "playing", 20000, "japanese to start on its own");
+			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a browser that refuses to start the sound shows Tap to play, and one tap on the tile starts it at the live moment",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			const autoplay = refuseAutoplay();
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => status().dataset.state === "blocked", 15000, "the browser to refuse the sound");
+				expect(player.paused).toBe(true);
+				expect(stateOf("japanese")).toBe("ready");
+				expect(markOf("japanese")).toBe("Tap to play");
+
+				// The media waited, paused, while the room went on.
+				liveWindow(player, 60);
+				autoplay.allow();
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the tap to start the sound");
+				expect(player.paused).toBe(false);
+				expect(player.currentTime).toBeGreaterThan(50);
+			} finally {
+				autoplay.restore();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a refused sound that the browser later lets through, with no tap, also starts at the live moment",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			const autoplay = refuseAutoplay();
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => status().dataset.state === "blocked", 15000, "the browser to refuse the sound");
+
+				// The element sat paused on an old buffer while the room went on.
+				// The browser then allows sound, and the page's own re-ask, not a
+				// tap, starts it: it must start at the live moment too.
+				player.currentTime = 5;
+				liveWindow(player, 60);
+				autoplay.allow();
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the re-ask to start the sound");
+				expect(player.paused).toBe(false);
+				expect(player.currentTime).toBeGreaterThan(50);
+			} finally {
+				autoplay.restore();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"the page remembers the last Channel this phone heard, and starts it on the next visit",
+		async () => {
+			const restore = standInFor((channel) => (channel === "tagalog" ? 200 : 404));
+			try {
+				await openListenPage();
+				await tapChannel("tagalog");
+				await waitFor(() => stateOf("tagalog") === "playing", 15000, "tagalog to play");
+
+				// The next visit, from the plain address.
+				await openListenPage("", { remembered: true });
+				expect(tile("tagalog").getAttribute("aria-pressed")).toBe("true");
+				expect(new URLSearchParams(location.search).get("channel")).toBe("tagalog");
+				await waitFor(() => stateOf("tagalog") === "playing", 15000, "the remembered Channel to start on its own");
+
+				// A link that names a Channel wins over the remembered one.
+				await openListenPage("?channel=mandarin", { remembered: true });
+				expect(tile("mandarin").getAttribute("aria-pressed")).toBe("true");
+				expect(tile("tagalog").getAttribute("aria-pressed")).toBe("false");
+
+				// A remembered Channel that no longer exists is forgotten, and
+				// the page stays silent.
+				localStorage.setItem("listen.channel", "klingon");
+				await openListenPage("", { remembered: true });
+				expect(document.querySelectorAll('#channels button[aria-pressed="true"]').length).toBe(0);
+				expect(status().dataset.state).toBe("idle");
+				expect(document.querySelector<HTMLAudioElement>("#player")!.getAttribute("src")).toBeNull();
+			} finally {
+				restore();
+				forgetHeardChannel();
+				forgetHeardLanguage();
 			}
 		},
 		60000,

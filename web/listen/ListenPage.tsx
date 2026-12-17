@@ -82,11 +82,12 @@ export function ListenPage({ controller }: { controller: ListenController }) {
 			    It is one element for the life of the page: it is always
 			    rendered, in the same place, and only `hidden` changes, so React
 			    never replaces it. Its source is set by the controller, never by
-			    a prop. */}
+			    a prop. It draws no controls: a tap on a tile is the Listener's
+			    one action (#29). The lock screen's Now Playing controls still
+			    work, because they belong to this element. */}
 			<audio
 				id="player"
 				ref={controller.setPlayer}
-				controls
 				playsInline
 				preload="none"
 				hidden={!view.playerShown}
@@ -182,6 +183,7 @@ function OfflineStrip({ language }: { language: Language }) {
 const BORDER: Record<TileState, string> = {
 	live: "border-2 border-[#22a05a] dark:border-[#2f9e5c]",
 	playing: "border-[3px] border-[#15803d] dark:border-[#22c55e]",
+	ready: "border-[3px] border-[#22a05a] dark:border-[#2f9e5c]",
 	waiting: "border-2 border-dashed border-[#d1d5db] dark:border-[#3f444d]",
 	notLive: "border-2 border-[#d1d5db] dark:border-[#3f444d]",
 	none: "border-2 border-[#d1d5db] dark:border-[#3f444d]",
@@ -209,8 +211,9 @@ function Tile({
 				"flex min-h-32 flex-col justify-between gap-2 rounded-xl p-3.5 text-left",
 				"bg-[#f3f4f6] text-[#111827] dark:bg-[#1f2228] dark:text-[#f3f4f6]",
 				BORDER[state],
-				// The phone is offline: the last Channel keeps its outline.
-				state === "none" && chosen && "border-[3px] border-[#111827] dark:border-[#f3f4f6]",
+				// The phone is offline, or the chosen Channel stopped while the
+				// Listener had stopped it: the chosen tile keeps its outline.
+				(state === "none" || state === "notLive") && chosen && "border-[3px] border-[#111827] dark:border-[#f3f4f6]",
 			)}
 		>
 			{/* Each Channel in its own script, and in English below it, so that
@@ -237,7 +240,7 @@ function Mark({ state }: { state: TileState }) {
 			data-mark={state}
 			className={cn(
 				"inline-flex min-h-5 items-center gap-2 text-sm font-semibold",
-				state === "live" && "text-[#166534] dark:text-[#86efac]",
+				(state === "live" || state === "ready") && "text-[#166534] dark:text-[#86efac]",
 				state === "playing" && "text-[#111827] dark:text-[#f3f4f6]",
 				(state === "waiting" || state === "notLive") && "text-[#4b5563] dark:text-[#a1a1aa]",
 			)}
@@ -250,6 +253,11 @@ function Mark({ state }: { state: TileState }) {
 					<rect className="listen-bar" x="1" y="2" width="4" height="14" rx="1" fill="currentColor" />
 					<rect className="listen-bar listen-bar-2" x="7" y="2" width="4" height="14" rx="1" fill="currentColor" />
 					<rect className="listen-bar listen-bar-3" x="13" y="2" width="4" height="14" rx="1" fill="currentColor" />
+				</svg>
+			) : null}
+			{state === "ready" ? (
+				<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="currentColor" />
 				</svg>
 			) : null}
 			{state === "waiting" ? (

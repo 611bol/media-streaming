@@ -389,10 +389,31 @@ Channels in a grid of two columns (#41), and as little text as possible: no head
 language control, no welcome text. A Listener opens one plain-HTTP address, taps the tile
 of their language, and hears the translation; `test/page.test.ts` drives a real browser and
 proves audio actually plays; `test/page-ui.test.ts` proves the order, the pin, each tile's
-state, the phone-offline strip, the logo band and the retry schedule — see ADR 0007 for why
-audio playback and everything else split across two files.
+state, the tap model, the phone-offline strip, the logo band and the retry schedule — see
+ADR 0007 for why audio playback and everything else split across two files.
 
-Eight things about it are worth knowing before changing it:
+Nine things about it are worth knowing before changing it:
+
+- **A tap on a tile is the Listener's only action** (#29). Tap a tile to play it; tap the
+  playing tile to stop; tap the stopped tile to play again; tap another tile to change
+  Channel. A tile that is not Live can be tapped: it waits, and starts on its own when the
+  Channel goes Live. A tap on the waiting tile asks again at once. Every tap goes through
+  `ListenController.tap()`; keep the tile calling it. The `<audio>` element draws no
+  controls, but the lock screen's Now Playing controls still pause and play it: a pause
+  from there is a Stop, so the page never starts the sound again against it.
+  - **Stop keeps the connection.** The element pauses and keeps its source; nothing but a
+    tap starts it again. The list poll keeps running, so if the Interpreter stops while the
+    Listener is stopped, the chosen tile says "Not live", and the next tap waits.
+  - **Starting or resuming always lands on the live moment**, never on a stale buffer:
+    hls.js's `liveSyncPosition`, or 3 s before the end of a native player's seekable
+    range. Nothing corrects the position while the sound is already playing.
+  - **When the browser refuses to start the sound without a tap**, the chosen tile shows a
+    play triangle and "Tap to play" (state `ready`), and so does a stopped tile whose
+    Channel is still Live. One tap on it starts the sound.
+  - **The page remembers the last Channel this phone heard** (`localStorage`
+    `listen.channel`, written when it plays) and chooses it on the next visit, as if
+    tapped. A Channel named in the address wins over it. With neither, the page chooses
+    nothing and makes no sound. A remembered id no longer in `channels.json` is forgotten.
 
 - **It plays `<channel>-aac`, and reads liveness from `<channel>`.** Every Listener plays
   the AAC encoding on every device (ADR 0006); a Channel is Live when an Interpreter is
@@ -407,10 +428,14 @@ Eight things about it are worth knowing before changing it:
   playlist itself, so an iPhone never fetches it.
 - **Each tile is one state, with a mark and one short English word** (`tileState()` and
   `MARK_WORD` in `listen-controller.ts`): a pulsing dot and "Live"; moving bars and
-  "Playing" (the chosen Channel sounding); a clock and "Waiting" (tapped, not Live yet);
-  nothing and "Not live". Never "Offline" for a Channel. Every tile has the same grey
-  background in light and dark mode; a Live tile has a green border, the playing tile a
-  thicker one, and the rest a grey one. Green and grey, never red: a Channel that is not
+  "Playing" (the chosen Channel sounding); a play triangle and "Tap to play" (the chosen
+  Channel is Live and silent: stopped, or refused by the browser); a clock and "Waiting"
+  (tapped, not Live yet); nothing and "Not live". Never "Offline" for a Channel. Every tile has the same grey
+  background in light and dark mode; a Live tile has a green border, the playing tile and
+  the `ready` ("Tap to play") tile a thicker one, a waiting tile a dashed grey one, and the
+  rest a grey one. A chosen tile that says "Not live" (the Interpreter stopped while the
+  Listener was stopped) keeps a thick dark outline, as the chosen tile does while the
+  phone-offline strip shows. Green and grey, never red: a Channel that is not
   Live is not a fault, and green and grey stay distinct for colour-blind Listeners. The
   word is in the tile's text, so a screen reader says it, and a polite `aria-live`
   `#status` says the chosen tile's state as it changes. The animations stop under
@@ -430,8 +455,9 @@ Eight things about it are worth knowing before changing it:
   them. Note that "has not started" and "has dropped" are the same 404 and cannot be told
   apart; ADR 0004.
 - **The retry schedule is 2s → 4s → 8s → 15s, held at 15s, for as long as the page is
-  open.** A tap on the chosen tile again resets it to 2s, because a tap means somebody is
-  watching and expects the next attempt to be prompt. The numbers are published on
+  open.** A tap on the waiting tile resets it to 2s, because a tap means somebody is
+  watching and expects the next attempt to be prompt. While the Listener is stopped, the
+  chosen Channel has no schedule: only the list poll runs. The numbers are published on
   `#status` (`data-delay`, `data-remaining`), not shown. `test/page-ui.test.ts` asserts
   them, so the spec and the code cannot drift apart.
 - **Live Channels come first, then the rest, each in Channel List order.** The page asks
@@ -440,9 +466,7 @@ Eight things about it are worth knowing before changing it:
   state. A request that gets no answer leaves that Channel where it was. The chosen Channel
   is **pinned** to where it was when chosen, so the grid does not move under a Listener,
   until they choose another. A Channel named in the address (`?channel=<id>`) is chosen as
-  if tapped, in the same grid. Every tap goes through `ListenController.tap()`: a tap on
-  the chosen tile while the browser refused to start its sound starts it, and any other tap
-  chooses that Channel. Ticket #29 owns what a tap means; keep the tile calling `tap()`.
+  if tapped, in the same grid.
 
 **OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
 no audio-only output mode, so its WHIP output always carries a video track. That makes it
