@@ -1,0 +1,24 @@
+{{- /*
+  The Listen Page's branding document, served at /branding.json on the Listen
+  origin only. Caddy renders it on every request with its `templates` handler
+  (see the Caddyfile), so it always describes the folder as it is now.
+
+  fileExists reads the deployment's branding/ folder, mounted at /branding.
+  An SVG wins over a PNG of the same name. There is no dark logo without a
+  light one: no light logo means no band, so the page needs one rule only.
+
+  CHURCH_NAME goes through toJson, so a quote, a backslash or a control
+  character in it can never break the document. Go's encoder also writes <, >
+  and & as <, > and &, which is still the same JSON string.
+*/ -}}
+{{- $logo := "null" -}}
+{{- $dark := "null" -}}
+{{- if fileExists "/logo.svg" -}}{{- $logo = "\"/branding/logo.svg\"" -}}
+{{- else if fileExists "/logo.png" -}}{{- $logo = "\"/branding/logo.png\"" -}}
+{{- end -}}
+{{- if ne $logo "null" -}}
+{{- if fileExists "/logo-dark.svg" -}}{{- $dark = "\"/branding/logo-dark.svg\"" -}}
+{{- else if fileExists "/logo-dark.png" -}}{{- $dark = "\"/branding/logo-dark.png\"" -}}
+{{- end -}}
+{{- end -}}
+{"churchName":{{ env "CHURCH_NAME" | toJson }},"logo":{{ $logo }},"logoDark":{{ $dark }}}

@@ -17,3 +17,6 @@ dist/
 .claude/worktrees/*
 # Per-deployment settings and secrets; .env.example is committed
 .env
+
+# The church's own logo (#39). Per deployment; test/branding/ holds the sample.
+branding/

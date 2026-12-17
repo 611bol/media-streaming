@@ -102,6 +102,35 @@ http://:8080 {
 		file_server
 	}
 
+	# The church's logo (#39), on this origin only. The Broadcast site has no
+	# such route, so it serves no logo. The deployment's branding/ folder is
+	# mounted at /branding, read-only. Only the four logo names are served, so
+	# anything else a volunteer leaves in the folder stays private. The CSP
+	# stops an SVG from running script if somebody opens it as a page.
+	@logo path /branding/logo.svg /branding/logo.png /branding/logo-dark.svg /branding/logo-dark.png
+	handle @logo {
+		root * /
+		header Cache-Control "no-cache"
+		header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+		header X-Content-Type-Options "nosniff"
+		file_server
+	}
+
+	# Which logo files exist, and CHURCH_NAME, for the Listen Page to fetch.
+	# Shape: {"churchName": string, "logo": url|null, "logoDark": url|null}.
+	# It is a template (caddy/branding.json), rendered per request, so a logo
+	# added to or removed from branding/ shows without a restart. A missing
+	# folder or logo renders "logo": null, never an error.
+	handle /branding.json {
+		root * /etc/caddy/listen
+		templates {
+			mime application/json
+			root /branding
+		}
+		header Cache-Control "no-cache"
+		file_server
+	}
+
 	# Vite's shared build chunk. See the note on the matching route in the
 	# broadcast site above.
 	handle /assets/* {
