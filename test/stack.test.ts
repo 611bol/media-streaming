@@ -15,6 +15,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { simulateListeners, traffic, type LoadReport } from "../scripts/simulate-listeners";
 import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, prepareStack, ROOT, tearDownStack } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
@@ -423,6 +424,67 @@ describe("the AAC encoding of that same Channel", () => {
   test("the AAC initialisation segment is fetchable, so the muxer produced real output", () => {
     expect(aacInit).not.toBe("");
     expect(aacInitStatus).toBe(200);
+  });
+});
+
+// --- many Listeners at once (issue #30) -----------------------------------
+//
+// A regression check, not a capacity number. A small crowd of simulated
+// Listeners polls the AAC encoding the way a phone's player does, through
+// Caddy, for a few seconds. The server must answer every request they make.
+// The capacity number comes from the on-site run in
+// docs/issues/load-test-listeners.md, with the same script at full scale.
+
+describe("many Listeners at once", () => {
+  const LOAD_LISTENERS = 20;
+  const LOAD_SECONDS = 10;
+  let report: LoadReport;
+
+  beforeAll(async () => {
+    report = await simulateListeners({
+      base: LISTEN,
+      channel: CHANNEL,
+      listeners: LOAD_LISTENERS,
+      seconds: LOAD_SECONDS,
+      rampSeconds: 2,
+    });
+  }, (LOAD_SECONDS + 30) * 1000);
+
+  test("the server answers every request from every Listener", () => {
+    expect(report.failures).toEqual([]);
+  });
+
+  test("every Listener receives playlists and audio, not only the first few", () => {
+    const starved = report.listeners.filter((l) => l.playlists < 2 || l.media < 2);
+    expect(report.listeners.length).toBe(LOAD_LISTENERS);
+    expect(starved).toEqual([]);
+  });
+
+  test("every Listener's listening time is its own, not the whole run's", () => {
+    for (const l of report.listeners) {
+      expect(l.activeSeconds).toBeGreaterThan(0);
+      expect(l.activeSeconds).toBeLessThanOrEqual(LOAD_SECONDS + 1);
+    }
+  });
+
+  // A worked example, not this run: the per-Listener figure divides each
+  // Listener's bytes by its own listening time, so a Listener that joined
+  // late in the ramp is not counted as idle for the time before it joined.
+  // Two Listeners each receive 80 kbit/s, one for 10 s and one for 5 s, in a
+  // 12 s run. All Listeners together are 150 kB over 12 s: 100 kbit/s.
+  test("traffic per Listener uses each Listener's own listening time", () => {
+    const worked: LoadReport = {
+      listeners: [
+        { playlists: 5, media: 5, bytes: 100_000, activeSeconds: 10 },
+        { playlists: 5, media: 5, bytes: 50_000, activeSeconds: 5 },
+      ],
+      failures: [],
+      requests: 20,
+      bytes: 150_000,
+      elapsedSeconds: 12,
+      playlistMs: { p50: 0, p95: 0, max: 0 },
+    };
+    expect(traffic(worked)).toEqual({ allKbps: 100, perListenerKbps: 80 });
   });
 });
 

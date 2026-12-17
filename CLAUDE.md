@@ -195,9 +195,9 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 
 | File | Seam | Asserts |
 |---|---|---|
-| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
+| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
-| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json` |
+| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: Channel List rendering, the retry schedule, the two failure states, address-bar/history behavior |
 
@@ -313,6 +313,10 @@ Then confirm it is flowing. A 200 with `CODECS="opus"` means the whole chain wor
 ```sh
 curl -sL http://localhost:8080/hls/mandarin/index.m3u8
 ```
+
+To measure the server under many Listeners, use `scripts/simulate-listeners.ts` (no
+browser, address and count as arguments) with `scripts/server-stats.sh` on the server.
+The on-site procedure and the results table are in `docs/issues/load-test-listeners.md`.
 
 Latency is a dial, not a constant: `hlsPartDuration` sets the floor at roughly
 3 × its value (measured `PART-HOLD-BACK=2.5s` at `hlsPartDuration: 1s`). Lower it for less
