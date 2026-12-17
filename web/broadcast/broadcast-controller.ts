@@ -11,8 +11,10 @@
 // Why a plain class and not React state: the microphone, the level meter's
 // Web Audio graph, the WebRTC session and the status poll must outlive any one
 // render, and a re-render must never restart a poll (ADR 0009). They start
-// once, in start(), and stop once, in dispose(). React receives a snapshot
-// (`BroadcastView`) and nothing else.
+// once, in start(). dispose() stops only the status poll, the level meter's
+// timer and the `pagehide` listener. It does not end a Live session, close the
+// Web Audio graph or release the microphone: stop() does that. React receives a
+// snapshot (`BroadcastView`) and nothing else.
 
 import type { I18n } from "@lingui/core";
 
