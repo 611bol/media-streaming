@@ -298,9 +298,14 @@ export class ListenController extends Store<ListenView> {
 	#player: HTMLAudioElement | null = null;
 	#clock: ReturnType<typeof setInterval> | null = null;
 	#disposed = false;
-	// True while this controller itself calls play() or pause(). A browser
-	// may tell the element's listeners at once, inside the call, and the
-	// page's own call is not the lock screen's.
+	// True while this controller itself calls play() or pause(). In a real
+	// browser the element's "play" and "pause" events fire after the call
+	// returns, when this is false again, so it guards only a DOM that fires
+	// them inside the call (HappyDOM does). The real guard is the phase: the
+	// listeners act only on a pause while "playing" and a play while
+	// "stopped", and every call the page makes either happens in another phase
+	// or changes the phase in the same synchronous step, before the event
+	// arrives.
 	#ownMedia = false;
 
 	constructor() {
@@ -787,7 +792,10 @@ export class ListenController extends Store<ListenView> {
 				// refused. This asks again on every re-ask while playing or blocked
 				// (WHILE_PLAYING) instead of giving up once attached, in case the
 				// browser starts allowing it — even though the tap-to-listen
-				// button is what a Listener should actually rely on.
+				// button is what a Listener should actually rely on. The element
+				// sat paused on an old buffer, so this start lands on the live
+				// moment too, as a tap's does.
+				this.#toLiveEdge();
 				await this.#play().catch(() => {});
 			}
 			// The truth, read off the element itself rather than assumed: a play()

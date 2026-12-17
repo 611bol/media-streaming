@@ -1508,6 +1508,34 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 	);
 
 	test(
+		"a refused sound that the browser later lets through, with no tap, also starts at the live moment",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			const autoplay = refuseAutoplay();
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => status().dataset.state === "blocked", 15000, "the browser to refuse the sound");
+
+				// The element sat paused on an old buffer while the room went on.
+				// The browser then allows sound, and the page's own re-ask, not a
+				// tap, starts it: it must start at the live moment too.
+				player.currentTime = 5;
+				liveWindow(player, 60);
+				autoplay.allow();
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the re-ask to start the sound");
+				expect(player.paused).toBe(false);
+				expect(player.currentTime).toBeGreaterThan(50);
+			} finally {
+				autoplay.restore();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
 		"the page remembers the last Channel this phone heard, and starts it on the next visit",
 		async () => {
 			const restore = standInFor((channel) => (channel === "tagalog" ? 200 : 404));
