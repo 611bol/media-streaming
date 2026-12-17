@@ -37,7 +37,10 @@ export function ListenPage({ controller }: { controller: ListenController }) {
 	const chosenState = chosen ? tileState(view, chosen) : null;
 
 	return (
-		<main className="mx-auto min-h-dvh max-w-[34rem] bg-background pb-8 text-[17px] leading-normal text-foreground">
+		// The page's own background fills the whole window, also beside the
+		// column on a wide screen.
+		<div className="min-h-dvh bg-white listen-page text-[17px] leading-[1.4] text-[#111827] dark:bg-[#0f1115] dark:text-[#f3f4f6]">
+		<main className="mx-auto min-h-dvh max-w-[34rem] pb-8">
 			{view.branding ? <LogoBand branding={view.branding} /> : null}
 
 			{offline ? <OfflineStrip language={view.offlineLanguage} /> : null}
@@ -94,6 +97,7 @@ export function ListenPage({ controller }: { controller: ListenController }) {
 				className="mx-4 mt-5 block w-[calc(100%-2rem)]"
 			/>
 		</main>
+		</div>
 	);
 }
 
@@ -101,28 +105,32 @@ function waitingPhase(view: ListenView): boolean {
 	return view.phase === "notBroadcasting" || view.phase === "offline";
 }
 
-// The church's logo (#39). With a dark logo, the phone picks it in dark mode.
-// With none, the light logo sits on a light tile, so it reads on a dark band.
+// The church's logo (#39), on a white rounded tile in the middle of the band.
+// The tile is white in dark mode too, so a light logo always reads. With a dark
+// logo, the phone picks it in dark mode, on the same tile.
 function LogoBand({ branding }: { branding: Branding }) {
 	const image = (
 		<img
 			src={branding.logo!}
 			alt={branding.churchName}
-			className="block h-24 max-w-full object-contain"
+			className="block size-full object-contain"
 		/>
 	);
 	return (
 		<header id="logoBand" className="flex justify-center bg-[#eef2f7] px-4 pt-7 pb-6 dark:bg-[#1a1d23]">
-			{branding.logoDark ? (
-				<picture>
-					<source media="(prefers-color-scheme: dark)" srcSet={branding.logoDark} />
-					{image}
-				</picture>
-			) : (
-				<div data-logo-tile className="rounded-xl bg-white p-2">
-					{image}
-				</div>
-			)}
+			<div
+				data-logo-tile
+				className="flex size-24 items-center justify-center overflow-hidden rounded-xl bg-white"
+			>
+				{branding.logoDark ? (
+					<picture className="block size-full">
+						<source media="(prefers-color-scheme: dark)" srcSet={branding.logoDark} />
+						{image}
+					</picture>
+				) : (
+					image
+				)}
+			</div>
 		</header>
 	);
 }
@@ -140,7 +148,7 @@ function OfflineStrip({ language }: { language: Language }) {
 		<div
 			id="offline"
 			role="alert"
-			className="flex items-start gap-3 bg-[#b91c1c] px-4 py-3.5 text-white"
+			className="mt-3 flex items-start gap-3 bg-[#b91c1c] px-4 py-3.5 text-white"
 		>
 			<svg
 				width="28"
@@ -164,10 +172,10 @@ function OfflineStrip({ language }: { language: Language }) {
 			</svg>
 			<div className="flex flex-col gap-1.5">
 				{language === FALLBACK ? (
-					<p lang="en" className="m-0 font-bold">{english}</p>
+					<p lang="en" className="m-0 text-[17px] font-bold">{english}</p>
 				) : (
 					<>
-						<p lang={language} className="m-0 font-bold">{first}</p>
+						<p lang={language} className="m-0 text-[17px] font-bold">{first}</p>
 						<p lang="en" className="m-0 text-[15px]">{english}</p>
 					</>
 				)}
@@ -176,17 +184,35 @@ function OfflineStrip({ language }: { language: Language }) {
 	);
 }
 
-// The tile's border. Every tile has the same grey background, in light and
-// dark mode; only the border and the mark tell the states apart. Green and
-// grey, never red: a Channel that is not Live is not a fault, and green and
-// grey stay distinct for a colour-blind Listener.
-const BORDER: Record<TileState, string> = {
-	live: "border-2 border-[#22a05a] dark:border-[#2f9e5c]",
-	playing: "border-[3px] border-[#15803d] dark:border-[#22c55e]",
-	ready: "border-[3px] border-[#22a05a] dark:border-[#2f9e5c]",
-	waiting: "border-2 border-dashed border-[#d1d5db] dark:border-[#3f444d]",
-	notLive: "border-2 border-[#d1d5db] dark:border-[#3f444d]",
-	none: "border-2 border-[#d1d5db] dark:border-[#3f444d]",
+// Each state's look (the design of 2026-12-17). A Live Channel is tinted
+// green; the playing Channel is solid green; every other tile is grey, and a
+// waiting tile's border is dashed. Green and grey, never red: a Channel that
+// is not Live is not a fault, and green and grey stay distinct for a
+// colour-blind Listener.
+const GREY = "bg-[#f3f4f6] text-[#374151] dark:bg-[#1f2228] dark:text-[#e5e7eb]";
+const GREY_BORDER = "border-[#d1d5db] dark:border-[#3f444d]";
+const TINT = "bg-[#e9f8ef] text-[#111827] dark:bg-[#12291c] dark:text-[#f3f4f6]";
+const TINT_BORDER = "border-[#86d3a3] dark:border-[#2f9e5c]";
+
+const TILE: Record<TileState, string> = {
+	live: cn(TINT, "border-2", TINT_BORDER),
+	// Not on a board: the chosen Channel is Live and silent. It is a Live
+	// tile with a play triangle, and the thicker border of a chosen tile.
+	ready: cn(TINT, "border-[3px]", TINT_BORDER),
+	playing: "border-[3px] border-[#166534] bg-[#166534] text-white",
+	waiting: cn(GREY, "border-2 border-dashed", GREY_BORDER),
+	notLive: cn(GREY, "border-2", GREY_BORDER),
+	none: cn(GREY, "border-2", GREY_BORDER),
+};
+
+// The English name under the Channel's own name.
+const NAME_EN: Record<TileState, string> = {
+	live: "text-[#4b5563] dark:text-[#a1a1aa]",
+	ready: "text-[#4b5563] dark:text-[#a1a1aa]",
+	playing: "text-[#d1fae5]",
+	waiting: "text-[#4b5563] dark:text-[#a1a1aa]",
+	notLive: "text-[#4b5563] dark:text-[#a1a1aa]",
+	none: "text-[#4b5563] dark:text-[#a1a1aa]",
 };
 
 function Tile({
@@ -209,20 +235,22 @@ function Tile({
 			onClick={onTap}
 			className={cn(
 				"flex min-h-32 flex-col justify-between gap-2 rounded-xl p-3.5 text-left",
-				"bg-[#f3f4f6] text-[#111827] dark:bg-[#1f2228] dark:text-[#f3f4f6]",
-				BORDER[state],
+				TILE[state],
 				// The phone is offline, or the chosen Channel stopped while the
-				// Listener had stopped it: the chosen tile keeps its outline.
+				// Listener had stopped it: the chosen tile keeps a dark outline.
 				(state === "none" || state === "notLive") && chosen && "border-[3px] border-[#111827] dark:border-[#f3f4f6]",
 			)}
 		>
 			{/* Each Channel in its own script, and in English below it, so that
 			    a Listener recognises their language at a glance. */}
 			<span className="flex flex-col">
-				<span lang={channel.language} className="channel-name text-[22px] font-semibold leading-tight">
+				<span
+					lang={channel.language}
+					className={cn("channel-name text-[22px]", state === "playing" ? "font-bold" : "font-semibold")}
+				>
 					{channel.label}
 				</span>
-				<span lang="en" className="channel-name-en text-sm text-[#4b5563] dark:text-[#a1a1aa]">
+				<span lang="en" className={cn("channel-name-en text-sm", NAME_EN[state])}>
 					{channel.labelEn}
 				</span>
 			</span>
@@ -241,8 +269,8 @@ function Mark({ state }: { state: TileState }) {
 			className={cn(
 				"inline-flex min-h-5 items-center gap-2 text-sm font-semibold",
 				(state === "live" || state === "ready") && "text-[#166534] dark:text-[#86efac]",
-				state === "playing" && "text-[#111827] dark:text-[#f3f4f6]",
-				(state === "waiting" || state === "notLive") && "text-[#4b5563] dark:text-[#a1a1aa]",
+				state === "playing" && "text-white",
+				(state === "waiting" || state === "notLive" || state === "none") && "text-[#4b5563] dark:text-[#a1a1aa]",
 			)}
 		>
 			{state === "live" ? (
