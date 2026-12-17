@@ -662,7 +662,8 @@ describe("the Listen Page and the Broadcast Page", () => {
 				expect(tiles().map(stateOf).every((state) => state === "none")).toBe(true);
 				expect(tiles().map(markOf).every((word) => word === "")).toBe(true);
 				expect(tile(OFFLINE_CHANNEL).getAttribute("aria-pressed")).toBe("true");
-				expect(tile(OFFLINE_CHANNEL).className).toContain("border-[3px]");
+				expectClasses(tile(OFFLINE_CHANNEL), ["border-[3px]", "border-[#111827]", "bg-[#f3f4f6]"]);
+				for (const id of tiles()) expectClasses(tile(id), ["bg-[#f3f4f6]"]);
 				expect(document.body.textContent).not.toContain("Not live");
 				expect(document.body.textContent).not.toContain("Waiting");
 
@@ -957,6 +958,13 @@ function tile(channel: string): HTMLButtonElement {
 const stateOf = (channel: string): string => tile(channel).dataset.state ?? "";
 const markOf = (channel: string): string => tile(channel).querySelector("[data-mark]")!.textContent?.trim() ?? "";
 const status = (): HTMLElement => document.querySelector<HTMLElement>("#status")!;
+const markEl = (channel: string): HTMLElement => tile(channel).querySelector<HTMLElement>("[data-mark]")!;
+// The look of each state is its Tailwind classes (the design of 2026-12-17).
+// HappyDOM computes no styles, so the classes are what a test can read.
+function expectClasses(element: HTMLElement, expected: string[]): void {
+	const classes = element.className.split(/\s+/);
+	for (const name of expected) expect(classes).toContain(name);
+}
 const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
 
 // The languages the phone reports, for one scenario. Returns the undo.
@@ -1086,27 +1094,40 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				await openListenPage();
 				await waitFor(() => stateOf("mandarin") === "live", 15000, "mandarin to be Live");
 
-				// Live: a pulsing dot and "Live", and a green border.
+				// Live: a pulsing dot and "Live", on a tile tinted green.
 				expect(markOf("mandarin")).toBe("Live");
 				const dot = tile("mandarin").querySelector<HTMLElement>("[data-mark] .listen-live-dot")!;
 				expect(dot.getAttribute("aria-hidden")).toBe("true");
-				expect(tile("mandarin").className).toContain("border-[#22a05a]");
-				// Not live: "Not live", and a grey border.
+				expectClasses(tile("mandarin"), ["bg-[#e9f8ef]", "border-2", "border-[#86d3a3]", "dark:bg-[#12291c]", "dark:border-[#2f9e5c]"]);
+				expectClasses(markEl("mandarin"), ["text-[#166534]", "dark:text-[#86efac]"]);
+				// Not live: "Not live", on a grey tile with a solid grey border.
 				expect(markOf("english")).toBe("Not live");
-				expect(tile("english").className).toContain("border-[#d1d5db]");
+				expectClasses(tile("english"), ["bg-[#f3f4f6]", "border-2", "border-[#d1d5db]", "dark:bg-[#1f2228]", "dark:border-[#3f444d]"]);
+				expect(tile("english").className).not.toContain("border-dashed");
+				expectClasses(markEl("english"), ["text-[#4b5563]", "dark:text-[#a1a1aa]"]);
+				// Green and grey, never red.
+				for (const id of tiles()) expect(tile(id).className).not.toMatch(/#(b91c1c|dc2626|ef4444|fecaca)/);
 
 				// Tapped and not Live yet: a clock and "Waiting".
 				await tapChannel("cantonese");
 				await waitFor(() => stateOf("cantonese") === "waiting", 15000, "cantonese to be waiting");
 				expect(markOf("cantonese")).toBe("Waiting");
 				expect(tile("cantonese").getAttribute("aria-pressed")).toBe("true");
+				// Waiting is grey like Not live, but its border is dashed.
+				expectClasses(tile("cantonese"), ["bg-[#f3f4f6]", "border-2", "border-dashed", "border-[#d1d5db]"]);
 
 				// Playing: moving bars and "Playing", and a thicker green border.
 				await tapChannel("japanese");
 				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
 				expect(markOf("japanese")).toBe("Playing");
 				expect(tile("japanese").querySelectorAll("[data-mark] .listen-bar").length).toBe(3);
-				expect(tile("japanese").className).toContain("border-[3px]");
+				// The playing tile is solid green, the same in dark mode, with
+				// white words and its own name in bold.
+				expectClasses(tile("japanese"), ["bg-[#166534]", "border-[3px]", "border-[#166534]", "text-white"]);
+				expect(tile("japanese").className).not.toContain("dark:");
+				expectClasses(tile("japanese").querySelector<HTMLElement>(".channel-name")!, ["font-bold"]);
+				expectClasses(tile("japanese").querySelector<HTMLElement>(".channel-name-en")!, ["text-[#d1fae5]"]);
+				expectClasses(markEl("japanese"), ["text-white"]);
 				expect(tile("japanese").getAttribute("aria-pressed")).toBe("true");
 				expect(tile("cantonese").getAttribute("aria-pressed")).toBe("false");
 				expect(stateOf("cantonese")).toBe("notLive");
@@ -1417,6 +1438,10 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				expect(markOf("japanese")).toBe("Tap to play");
 				expect(tile("japanese").querySelector("[data-mark] svg")!.getAttribute("aria-hidden")).toBe("true");
 				expect(status().textContent).toContain("Tap to play");
+				// Not on a design board: it looks like a Live tile, tinted green,
+				// with the thicker border of the chosen tile.
+				expectClasses(tile("japanese"), ["bg-[#e9f8ef]", "border-[3px]", "border-[#86d3a3]"]);
+				expectClasses(markEl("japanese"), ["text-[#166534]"]);
 
 				// Stopped means stopped: the page never starts it again on its own.
 				await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -1589,6 +1614,12 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 			expect(source.getAttribute("srcset")).toBe("/branding/logo-dark.svg");
 			const img = band.querySelector("picture img")!;
 			expect(img.getAttribute("src")).toBe("/branding/logo.svg");
+			// Both logos sit on the same white 96px tile, white in dark mode too.
+			const logoTile = band.querySelector<HTMLElement>("[data-logo-tile]")!;
+			expect(logoTile.contains(img)).toBe(true);
+			expectClasses(logoTile, ["size-24", "rounded-xl", "bg-white"]);
+			expect(logoTile.className).not.toContain("dark:");
+			expectClasses(img as HTMLElement, ["object-contain"]);
 			// The church's name is the logo's alt text, exactly, quotes and all.
 			expect(img.getAttribute("alt")).toBe(served.churchName);
 			expect(img.getAttribute("alt")).toContain('"Church"');
@@ -1608,7 +1639,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				expect(band.querySelector("picture, source")).toBeNull();
 				const img = band.querySelector("[data-logo-tile] img")!;
 				expect(img.getAttribute("src")).toBe("/branding/logo.png");
-				expect(band.querySelector("[data-logo-tile]")!.className).toContain("bg-white");
+				expectClasses(band.querySelector<HTMLElement>("[data-logo-tile]")!, ["size-24", "rounded-xl", "bg-white"]);
 				// An empty church name makes the logo decoration.
 				expect(img.getAttribute("alt")).toBe("");
 			} finally {
