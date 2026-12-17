@@ -431,8 +431,11 @@ Nine things about it are worth knowing before changing it:
   "Playing" (the chosen Channel sounding); a play triangle and "Tap to play" (the chosen
   Channel is Live and silent: stopped, or refused by the browser); a clock and "Waiting"
   (tapped, not Live yet); nothing and "Not live". Never "Offline" for a Channel. Every tile has the same grey
-  background in light and dark mode; a Live tile has a green border, the playing tile a
-  thicker one, and the rest a grey one. Green and grey, never red: a Channel that is not
+  background in light and dark mode; a Live tile has a green border, the playing tile and
+  the `ready` ("Tap to play") tile a thicker one, a waiting tile a dashed grey one, and the
+  rest a grey one. A chosen tile that says "Not live" (the Interpreter stopped while the
+  Listener was stopped) keeps a thick dark outline, as the chosen tile does while the
+  phone-offline strip shows. Green and grey, never red: a Channel that is not
   Live is not a fault, and green and grey stay distinct for colour-blind Listeners. The
   word is in the tile's text, so a screen reader says it, and a polite `aria-live`
   `#status` says the chosen tile's state as it changes. The animations stop under
