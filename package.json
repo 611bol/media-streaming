@@ -3,19 +3,35 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build && bash scripts/copy-static.sh",
-    "typecheck": "tsc --noEmit",
+    "catalogs": "lingui compile --strict --typescript",
+    "build": "bun run catalogs && vite build && bash scripts/copy-static.sh",
+    "typecheck": "bun run catalogs && tsc --noEmit",
     "dev": "vite",
     "test": "bun test test/typecheck.test.ts test/config.test.ts test/stack.test.ts test/page.test.ts && bun test test/page-ui.test.ts"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^20.14.5",
+    "@lingui/cli": "5.3.3",
+    "@lingui/format-json": "5.3.3",
+    "@tailwindcss/vite": "4.1.11",
     "@types/bun": "latest",
     "@types/node": "22.10.5",
+    "@types/react": "19.1.8",
+    "@types/react-dom": "19.1.6",
+    "@vitejs/plugin-react": "4.6.0",
+    "tailwindcss": "4.1.11",
     "typescript": "5.7.3",
     "vite": "6.0.7"
   },
   "dependencies": {
-    "hls.js": "1.5.20"
+    "@lingui/core": "5.3.3",
+    "@lingui/react": "5.3.3",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "hls.js": "1.5.20",
+    "lucide-react": "0.525.0",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "tailwind-merge": "3.3.1"
   }
 }

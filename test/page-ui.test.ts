@@ -68,11 +68,15 @@ await GlobalRegistrator.register({
 });
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, run, tearDownStack, prepareStack } from "./helpers";
 
-// Certs and images are made before any hook timer starts (see helpers.ts).
+// Certs, images and the compiled catalogues are made before any hook timer
+// starts (see helpers.ts).
 await prepareStack();
+
+// Imported only once the catalogues it bundles are compiled.
+const { LANGUAGES, LANGUAGE_NAMES, bestLanguage } = await import("../web/shared/i18n");
 
 // A fetch that gives up after timeoutMs, resolving null on any failure —
 // the same shape as helpers.ts's own fetchWithTimeout, but built on the
@@ -109,7 +113,7 @@ async function bringUpTestStack(): Promise<void> {
 // getUserMedia, MediaStream, and the whole Web Audio API do not exist in
 // HappyDOM at all — not a fidelity question the way the History API is
 // (ADR 0007's own flagged risk), just a total absence, the same as in any
-// other non-browser DOM engine. web/broadcast/broadcast.ts's start() awaits
+// other non-browser DOM engine. web/broadcast/broadcast-controller.ts's start() awaits
 // fillInputs() before it ever reaches checkOccupancy() — so without a
 // getUserMedia that resolves, EVERY Broadcast Page scenario in this file
 // would dead-end at "no microphone" before its own occupancy poll ever ran.
@@ -120,11 +124,24 @@ async function bringUpTestStack(): Promise<void> {
 // report to the caller for the full reasoning.
 class FakeMediaStreamTrack {
 	kind = "audio";
-	stop(): void {}
+	enabled = true;
+	stopped = false;
+	stop(): void {
+		this.stopped = true;
+	}
+	clone(): FakeMediaStreamTrack {
+		const copy = new FakeMediaStreamTrack();
+		clones.push(copy);
+		return copy;
+	}
 	getSettings(): MediaTrackSettings {
 		return { deviceId: "fake-microphone" } as MediaTrackSettings;
 	}
 }
+
+// Every clone the page made of the fake microphone's track, newest last. The
+// page sends a clone and mutes the clone, never the original.
+const clones: FakeMediaStreamTrack[] = [];
 
 class FakeMediaStream {
 	#tracks = [new FakeMediaStreamTrack()];
@@ -171,6 +188,35 @@ Object.defineProperty(navigator, "mediaDevices", {
 	},
 });
 
+// HappyDOM has no WebRTC either. This stand-in is just enough for the
+// Broadcast Page to go Live against a stand-in WHIP endpoint (see
+// standInWhip below), so this file can check what the page does around a
+// session: that it sends a muted clone, and that closing the page deletes the
+// session. Real WHIP publishing stays covered by test/page.test.ts.
+class FakePeerConnection extends EventTarget {
+	iceGatheringState = "complete";
+	connectionState = "new";
+	localDescription: { type: string; sdp: string } | null = null;
+	senders: Array<{ track: FakeMediaStreamTrack }> = [];
+	addTrack(track: FakeMediaStreamTrack): void {
+		this.senders.push({ track });
+	}
+	getSenders(): Array<{ track: FakeMediaStreamTrack }> {
+		return this.senders;
+	}
+	async createOffer(): Promise<{ type: string; sdp: string }> {
+		return { type: "offer", sdp: "v=0 fake offer" };
+	}
+	async setLocalDescription(description: { type: string; sdp: string }): Promise<void> {
+		this.localDescription = description;
+	}
+	async setRemoteDescription(): Promise<void> {}
+	close(): void {
+		this.connectionState = "closed";
+	}
+}
+(globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = FakePeerConnection;
+
 // HappyDOM does not implement `window.isSecureContext` at all — confirmed by
 // grepping its own source, nothing partial or wrong, just absent. Unlike a
 // fidelity question (History API, module-load side effects), "secure
@@ -209,6 +255,8 @@ const IDLE_CHANNEL = "indonesian";
 const OFFLINE_CHANNEL = "japanese";
 const OCCUPIED_CHANNEL = "cantonese";
 const REMEMBERED_CHANNEL = "tagalog";
+// Never published on: the WHIP endpoint for it is a stand-in in this file.
+const WHIP_CHANNEL = "japanese";
 
 // A fragment of the Japanese "not broadcasting", "phone offline", and
 // "occupied" messages. Asserting "not in English" is not enough on its own:
@@ -248,69 +296,6 @@ async function waitFor(condition: () => boolean, timeoutMs: number, what: string
 	if (!condition()) throw new Error(`waited ${timeoutMs}ms and never saw: ${what}`);
 }
 
-// The skeleton markup each page needs already present before its module is
-// imported — the elements web/listen/listen.ts and web/broadcast/broadcast.ts
-// reach with `required(selector)`, copied from web/listen/index.html and
-// web/broadcast/index.html themselves, minus the <script> tag (the module is
-// imported directly instead — see this file's header).
-const LISTEN_BODY = `
-<h1 data-message="listenHeading"></h1>
-<div class="field">
-	<label for="language" data-message="languageLabel"></label>
-	<select id="language"></select>
-</div>
-<button id="chooseDifferent" type="button" data-message="chooseDifferentLanguage" hidden></button>
-<div id="channelListSection">
-	<h2 data-message="chooseChannel"></h2>
-	<div id="channels">
-		<p id="noneLive" data-message="listenNoneLive" hidden></p>
-		<ul id="liveChannels"></ul>
-		<details id="otherChannels" hidden>
-			<summary id="otherChannelsLabel"></summary>
-			<ul id="notLiveChannels"></ul>
-		</details>
-	</div>
-</div>
-<p id="status" data-state="idle" aria-live="polite"></p>
-<p id="countdown" aria-live="polite" hidden></p>
-<button id="retry" type="button" data-message="retryNow" hidden></button>
-<button id="tapToListen" type="button" data-message="tapToListenButton" hidden></button>
-<audio id="player" controls playsinline preload="none" hidden></audio>
-`;
-
-const BROADCAST_BODY = `
-<h1 data-message="heading"></h1>
-<div class="field">
-	<label for="language" data-message="languageLabel"></label>
-	<select id="language"></select>
-</div>
-<div class="field">
-	<label for="channel" data-message="channelLabel"></label>
-	<select id="channel"></select>
-</div>
-<div class="field">
-	<label for="input" data-message="inputLabel"></label>
-	<select id="input"></select>
-</div>
-<div class="field">
-	<label for="level" data-message="levelLabel"></label>
-	<div class="meter" id="level" data-level="0">
-		<div class="meter-fill" id="level-fill"></div>
-	</div>
-</div>
-<button id="golive" type="button" data-message="goLive" disabled></button>
-<button id="stop" type="button" data-message="stop" hidden></button>
-<button id="mute" type="button" aria-pressed="true" data-state="muted" hidden><span id="mute-label"></span></button>
-<p id="muted-warning" role="alert" hidden></p>
-<p id="status" data-state="idle"></p>
-<p id="note"></p>
-<p id="server-banner" role="alert" hidden></p>
-<section>
-	<h2 data-message="broadcastPanelHeading"></h2>
-	<ul id="channel-panel"></ul>
-</section>
-`;
-
 // Every URL a page instance asked for, resolved to an absolute URL exactly as
 // a real Network panel would show it — the page itself only ever calls fetch
 // with a path relative to its own origin. Needed for the one assertion that
@@ -331,20 +316,41 @@ function trackFetches(): { requests: string[]; restore: () => void } {
 	};
 }
 
-let counter = 0;
+// The pages themselves: the same React components and the same mount functions
+// each page's main.tsx calls. Imported only now, after HappyDOM is
+// registered, because React DOM looks for a `document` when it loads.
+const { mountListenPage } = await import("../web/listen/ListenPage");
+const { mountBroadcastPage } = await import("../web/broadcast/BroadcastPage");
 
-// A fresh, isolated run of the Listen Page module. Bun caches an ES module by
-// its resolved specifier, and web/listen/listen.ts runs its own `start()` as
-// a side effect of being imported — so a second scenario importing the same
-// specifier would not run start() again at all. Appending a unique query
-// string is what Node's and Bun's own module loaders key a distinct module
-// instance on, which is what gives each scenario its own real `start()` call
-// against a freshly-built DOM, exactly as a real reload would.
+// The page now on screen, and how to take it down. Each scenario gets a fresh
+// page, with its own controller, its own timers and its own Lingui instance,
+// exactly as a real reload would. Taking the last one down stops its timers,
+// so it cannot keep firing against a document the next scenario replaced.
+let unmountPage: (() => void) | null = null;
+
+function closePage(): void {
+	unmountPage?.();
+	unmountPage = null;
+	document.body.innerHTML = "";
+}
+
+function newContainer(): HTMLElement {
+	closePage();
+	const container = document.createElement("div");
+	container.id = "root";
+	document.body.append(container);
+	return container;
+}
+
+// Lets React draw what the last event changed. React applies an update from a
+// click in a microtask, and a timer runs after every microtask.
+function settle(): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 async function openListenPage(search = ""): Promise<void> {
-	document.body.innerHTML = LISTEN_BODY;
 	window.happyDOM.setURL(`${LISTEN_ORIGIN}/${search}`);
-	counter += 1;
-	await import(`../web/listen/listen.ts?instance=${counter}`);
+	unmountPage = mountListenPage(newContainer());
 	await waitFor(
 		() => document.querySelectorAll("#channels button").length > 0,
 		15000,
@@ -353,10 +359,8 @@ async function openListenPage(search = ""): Promise<void> {
 }
 
 async function openBroadcastPage(): Promise<void> {
-	document.body.innerHTML = BROADCAST_BODY;
 	window.happyDOM.setURL(`${BROADCAST_ORIGIN}/`);
-	counter += 1;
-	await import(`../web/broadcast/broadcast.ts?instance=${counter}`);
+	unmountPage = mountBroadcastPage(newContainer());
 	await waitFor(
 		() => (document.querySelectorAll("#channel option").length > 0),
 		15000,
@@ -384,54 +388,91 @@ async function waitsCountedDown(howMany: number, timeoutMs: number): Promise<num
 	return seen;
 }
 
-function tapChannel(channel: string): void {
-	const button = document.querySelector<HTMLButtonElement>(`#channels button[data-channel="${channel}"]`);
-	if (!button) throw new Error(`no Channel button for ${channel}`);
-	button.click();
+async function tapChannel(channel: string): Promise<void> {
+	await click(`#channels button[data-channel="${channel}"]`);
 }
 
-function choose(selector: string, value: string): void {
+async function click(selector: string): Promise<void> {
+	const button = document.querySelector<HTMLElement>(selector);
+	if (!button) throw new Error(`nothing on the page matches ${selector}`);
+	button.click();
+	await settle();
+}
+
+// Chooses an option the way test/page.test.ts does: set the value, then send
+// the `change` event a person's choice sends.
+async function choose(selector: string, value: string): Promise<void> {
 	const el = document.querySelector<HTMLSelectElement>(selector);
 	if (!el) throw new Error(`no element ${selector}`);
 	el.value = value;
 	el.dispatchEvent(new Event("change", { bubbles: true }));
+	await settle();
+	if (el.value !== value) throw new Error(`could not choose ${value} in ${selector}`);
 }
 
-describe("the Broadcast Page's mute button, before anyone is Live", () => {
-	// Toggling a mute needs a WebRTC session, which HappyDOM does not have, so
-	// test/page.test.ts covers that against a real browser. What HappyDOM can
-	// check is the markup the page is served with. This reads the real
-	// index.html, not the copy in BROADCAST_BODY.
-	test("is hidden, and says Muted for assistive technology, until the Interpreter goes Live", () => {
-		const page = document.createElement("div");
-		page.innerHTML = readFileSync(`${ROOT}/web/broadcast/index.html`, "utf8");
-		const button = page.querySelector<HTMLButtonElement>("#mute")!;
-		expect(button.hidden).toBe(true);
-		expect(button.getAttribute("aria-pressed")).toBe("true");
-		expect(button.dataset.state).toBe("muted");
-	});
-});
-
 describe("the translations", () => {
-	// This scenario needs no HappyDOM and no stack at all: it is a plain read
-	// of the translation table, exactly as the old probe's
-	// "every interface language carries every message" did from inside a
-	// browser. See the task note: use judgement, and this one does not need
-	// a rendering engine or a running server.
-	test("every interface language carries every message the pages can show", () => {
-		const table = JSON.parse(readFileSync(`${ROOT}/web/shared/messages.json`, "utf8")) as Record<string, Record<string, string>>;
-		const languages = Object.keys(table);
-		const keys = new Set(languages.flatMap((l) => Object.keys(table[l])));
-		const gaps: string[] = [];
-		for (const language of languages) {
-			for (const key of keys) {
-				const value = table[language][key];
-				if (typeof value !== "string" || value.trim() === "") gaps.push(`${language}:${key}`);
+	// These need no HappyDOM and no stack: they read the Lingui catalogues and
+	// run Lingui's own compiler, the same `lingui compile --strict` the build
+	// runs.
+	const LOCALES = `${ROOT}/web/shared/locales`;
+
+	test("the interface languages are the six the congregation reads, and each has a catalogue", () => {
+		expect(LANGUAGES.join(",")).toBe("en,zh-Hans,zh-Hant,tl,id,ja");
+		const catalogues = readdirSync(LOCALES)
+			.filter((name) => name.endsWith(".json"))
+			.map((name) => name.replace(/\.json$/, ""))
+			.sort();
+		expect(catalogues).toEqual([...LANGUAGES].sort());
+		// Each language names itself, and Cantonese is written as its readers
+		// write it.
+		expect(LANGUAGE_NAMES["zh-Hant"]).toBe("粵語");
+	});
+
+	test(
+		"a language that misses a message fails the build",
+		async () => {
+			// A copy of the catalogues in which Japanese has lost one message,
+			// compiled exactly as `bun run catalogs` compiles the real ones. The
+			// copy sits inside the repository so that its config finds
+			// node_modules, and is removed afterwards.
+			const scratch = mkdtempSync(`${ROOT}/.lingui-test-`);
+			try {
+				cpSync(LOCALES, `${scratch}/locales`, { recursive: true, filter: (from) => !from.endsWith(".ts") });
+				const japanese = JSON.parse(readFileSync(`${scratch}/locales/ja.json`, "utf8")) as Record<string, string>;
+				delete japanese.retryNow;
+				writeFileSync(`${scratch}/locales/ja.json`, JSON.stringify(japanese));
+				writeFileSync(
+					`${scratch}/lingui.config.ts`,
+					readFileSync(`${ROOT}/lingui.config.ts`, "utf8").replaceAll("<rootDir>/web/shared/locales", "<rootDir>/locales"),
+				);
+
+				const missing = await run("bunx", ["lingui", "compile", "--strict", "--typescript", "--config", `${scratch}/lingui.config.ts`]);
+				expect(missing.status).not.toBe(0);
+				expect(missing.output).toContain("ja");
+
+				// The same copy with the message put back compiles: the failure
+				// above is the missing message and nothing else.
+				japanese.retryNow = "再試行";
+				writeFileSync(`${scratch}/locales/ja.json`, JSON.stringify(japanese));
+				const complete = await run("bunx", ["lingui", "compile", "--strict", "--typescript", "--config", `${scratch}/lingui.config.ts`]);
+				expect(complete.output).toContain("Done");
+				expect(complete.status).toBe(0);
+			} finally {
+				rmSync(scratch, { recursive: true, force: true });
 			}
-		}
-		expect(gaps).toEqual([]);
-		// The interface languages are the six the congregation reads.
-		expect(languages.join(",")).toBe("en,zh-Hans,zh-Hant,tl,id,ja");
+		},
+		60000,
+	);
+
+	test("a browser's language picks the matching catalogue before anyone chooses", () => {
+		expect(bestLanguage(["zh-HK"])).toBe("zh-Hant");
+		expect(bestLanguage(["zh-TW"])).toBe("zh-Hant");
+		expect(bestLanguage(["zh-CN"])).toBe("zh-Hans");
+		expect(bestLanguage(["fil-PH"])).toBe("tl");
+		expect(bestLanguage(["ja-JP"])).toBe("ja");
+		expect(bestLanguage(["de-DE", "id-ID"])).toBe("id");
+		expect(bestLanguage(["de-DE"])).toBe("en");
+		expect(bestLanguage(undefined)).toBe("en");
 	});
 });
 
@@ -445,16 +486,16 @@ describe("the Listen Page and the Broadcast Page", () => {
 		await tearDownStack();
 	}, 60000);
 
-	afterEach(async () => {
-		// Cancels every timer and in-flight fetch the just-finished scenario's
-		// module instance started (setInterval(tick, 1000),
-		// setInterval(checkOccupancy, ...)), so it cannot keep firing against
-		// a document the next scenario has already replaced. HappyDOM raises
-		// the in-flight fetch's own AbortError back out of abort() itself
-		// (not as a rejection the page's own try/catch ever sees) — a
-		// HappyDOM wrinkle, not a page bug, so it is swallowed here rather
-		// than left to print as a false failure.
-		await window.happyDOM.abort().catch(() => {});
+	afterEach(() => {
+		// Takes the just-finished scenario's page down, which stops every timer
+		// and poll it started, so it cannot keep firing against a document the
+		// next scenario has already replaced. An answer still in flight is
+		// dropped by the page itself once it is down.
+		//
+		// Not `window.happyDOM.abort()`: that cancels every pending timer in
+		// the window, React's scheduler's own included, and React then never
+		// draws the next scenario's page.
+		closePage();
 	});
 
 	test(
@@ -506,7 +547,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// Tapping a Channel must not grow the browser's history: the address
 			// is written with replaceState, never pushState.
 			const historyBefore = history.length;
-			tapChannel(UNOCCUPIED_CHANNEL_FOR_HISTORY);
+			await tapChannel(UNOCCUPIED_CHANNEL_FOR_HISTORY);
 			await waitFor(
 				() => new URLSearchParams(location.search).get("channel") === UNOCCUPIED_CHANNEL_FOR_HISTORY,
 				5000,
@@ -537,8 +578,8 @@ describe("the Listen Page and the Broadcast Page", () => {
 		"a Listener waits for a Channel that is not Live",
 		async () => {
 			await openListenPage();
-			choose("#language", "en");
-			tapChannel(IDLE_CHANNEL);
+			await choose("#language", "en");
+			await tapChannel(IDLE_CHANNEL);
 
 			await waitFor(
 				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
@@ -557,7 +598,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// A tap means somebody is watching and expects the next attempt to
 			// be prompt, so a manual retry resets the schedule to its
 			// shortest wait.
-			document.querySelector<HTMLButtonElement>("#retry")!.click();
+			await click("#retry");
 			await waitFor(
 				() => document.querySelector<HTMLElement>("#countdown")!.getAttribute("data-delay") === "2",
 				20000,
@@ -565,7 +606,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			);
 
 			// The same message in the Listener's own language.
-			choose("#language", "ja");
+			await choose("#language", "ja");
 			const messageJa = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
 			expect(messageJa).not.toContain("The translation has not started");
 			expect(messageJa).toContain(NOT_BROADCASTING_JA);
@@ -585,7 +626,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// phone with no radio signal, which is the one fact the page's
 			// own channelIsLive() actually reacts to.
 			await openListenPage();
-			choose("#language", "en");
+			await choose("#language", "en");
 
 			let offline = false;
 			const real = globalThis.fetch;
@@ -596,7 +637,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 
 			try {
 				offline = true;
-				tapChannel(OFFLINE_CHANNEL);
+				await tapChannel(OFFLINE_CHANNEL);
 				await waitFor(
 					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "offline",
 					30000,
@@ -607,11 +648,11 @@ describe("the Listen Page and the Broadcast Page", () => {
 				// The two must never be merged into one "something went wrong".
 				expect(offlineMessage).not.toContain("The translation has not started");
 
-				choose("#language", "ja");
+				await choose("#language", "ja");
 				const offlineMessageJa = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
 				expect(offlineMessageJa).not.toContain("This phone is not connected");
 				expect(offlineMessageJa).toContain(PHONE_OFFLINE_JA);
-				choose("#language", "en");
+				await choose("#language", "en");
 
 				// Rejoining the network must recover on its own, with no tap.
 				// The Channel here is idle, so the page moves to the other
@@ -659,8 +700,8 @@ describe("the Listen Page and the Broadcast Page", () => {
 			if (!wentLive) throw new Error("the test tone never went Live");
 
 			await openBroadcastPage();
-			choose("#language", "en");
-			choose("#channel", OCCUPIED_CHANNEL);
+			await choose("#language", "en");
+			await choose("#channel", OCCUPIED_CHANNEL);
 
 			await waitFor(
 				() => document.querySelector<HTMLButtonElement>("#golive")!.disabled === true,
@@ -673,7 +714,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			);
 
 			// The same message in the Interpreter's own language.
-			choose("#language", "ja");
+			await choose("#language", "ja");
 			const messageJa = `${document.querySelector<HTMLElement>("#status")!.textContent} ${document.querySelector<HTMLElement>("#note")!.textContent}`;
 			expect(messageJa).not.toContain("Someone is already broadcasting");
 			expect(messageJa).toContain(OCCUPIED_MESSAGE_JA);
@@ -708,8 +749,8 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// origin — this is the one HappyDOM behaviour this scenario
 			// actually depends on, and it held up (see this file's report).
 			await openBroadcastPage();
-			choose("#channel", REMEMBERED_CHANNEL);
-			choose("#language", "ja");
+			await choose("#channel", REMEMBERED_CHANNEL);
+			await choose("#language", "ja");
 			await waitFor(
 				() => document.querySelector<HTMLSelectElement>("#channel")!.value === REMEMBERED_CHANNEL,
 				10000,
@@ -719,6 +760,163 @@ describe("the Listen Page and the Broadcast Page", () => {
 			await openBroadcastPage();
 			expect(document.querySelector<HTMLSelectElement>("#channel")!.value).toBe(REMEMBERED_CHANNEL);
 			expect(document.querySelector<HTMLSelectElement>("#language")!.value).toBe("ja");
+		},
+		60000,
+	);
+
+	test(
+		"the mute button is hidden, and says Muted for assistive technology, until the Interpreter goes Live",
+		async () => {
+			// Toggling a mute against a real WHIP session needs a real browser,
+			// so test/page.test.ts covers that. This checks the button the page
+			// draws before anyone is Live.
+			await openBroadcastPage();
+			const button = document.querySelector<HTMLButtonElement>("#mute")!;
+			expect(button.hidden).toBe(true);
+			expect(button.getAttribute("aria-pressed")).toBe("true");
+			expect(button.dataset.state).toBe("muted");
+		},
+		30000,
+	);
+
+	test(
+		"an Interpreter goes Live muted, unmutes only the clone, and closing the page ends the session",
+		async () => {
+			// A stand-in WHIP endpoint, so the page goes Live without a real
+			// WebRTC session (HappyDOM has none; see FakePeerConnection). What
+			// this checks is the page's own side of a session.
+			const real = globalThis.fetch;
+			const calls: Array<{ url: string; method: string; keepalive: boolean }> = [];
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				const url = new URL(raw, location.href);
+				const method = init?.method ?? "GET";
+				calls.push({ url: url.href, method, keepalive: init?.keepalive === true });
+				if (url.pathname === `/${WHIP_CHANNEL}/whip` && method === "POST") {
+					return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+				}
+				if (url.pathname.startsWith(`/${WHIP_CHANNEL}/whip/`)) return new Response(null, { status: 200 });
+				return real(input as any, init);
+			}) as typeof fetch;
+
+			try {
+				await openBroadcastPage();
+				await choose("#language", "en");
+				await choose("#channel", WHIP_CHANNEL);
+				await waitFor(() => document.querySelector<HTMLButtonElement>("#golive")!.disabled === false, 15000, "the go-live button to be enabled");
+
+				const before = clones.length;
+				await click("#golive");
+				await waitFor(() => document.querySelector<HTMLButtonElement>("#stop")!.hidden === false, 15000, "the page to be Live");
+
+				// Going Live starts Muted, and the track sent is a clone of the
+				// microphone's, disabled before it is added.
+				const sent = clones[clones.length - 1];
+				expect(clones.length).toBe(before + 1);
+				expect(sent.enabled).toBe(false);
+				const mute = document.querySelector<HTMLButtonElement>("#mute")!;
+				expect(mute.hidden).toBe(false);
+				expect(mute.dataset.state).toBe("muted");
+				expect(text("#status")).toContain("muted");
+
+				// Unmuting enables the clone only. The meter reads the original,
+				// which is never disabled.
+				await click("#mute");
+				expect(sent.enabled).toBe(true);
+				expect(mute.dataset.state).toBe("heard");
+				expect(mute.getAttribute("aria-pressed")).toBe("false");
+				expect(text("#status")).toContain("You are live");
+				await click("#mute");
+				expect(sent.enabled).toBe(false);
+
+				// Closing the page deletes the session, with a request that
+				// outlives the page.
+				window.dispatchEvent(new Event("pagehide"));
+				const deleted = calls.find((call) => call.method === "DELETE");
+				expect(deleted?.url).toBe(`${BROADCAST_ORIGIN}/${WHIP_CHANNEL}/whip/session-1`);
+				expect(deleted?.keepalive).toBe(true);
+
+				// Stop ends it as well, and ends the sending track.
+				await click("#stop");
+				await waitFor(() => document.querySelector<HTMLButtonElement>("#golive")!.hidden === false, 15000, "the page to stop");
+				expect(sent.stopped).toBe(true);
+				expect(mute.hidden).toBe(true);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a re-render never restarts the Listen Page's retry timers or polls, and never replaces its <audio> element",
+		async () => {
+			const tracked = trackFetches();
+			try {
+				await openListenPage();
+				await choose("#language", "en");
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel(IDLE_CHANNEL);
+				await waitFor(
+					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
+					30000,
+					"the page to say the translation has not started",
+				);
+
+				// Re-render the page many times while it counts down, by changing
+				// the language back and forth. The schedule carries on exactly as
+				// it would have.
+				const counted = waitsCountedDown(3, 30000);
+				const listPolls = () => tracked.requests.filter((url) => url.includes(`/hls/${UNOCCUPIED_CHANNEL_FOR_HISTORY}/index.m3u8`)).length;
+				const pollsBefore = listPolls();
+				const started = Date.now();
+				for (let round = 0; round < 40; round += 1) {
+					await choose("#language", round % 2 === 0 ? "ja" : "en");
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				const seconds = (Date.now() - started) / 1000;
+				expect((await counted).join(",")).toBe("2,4,8");
+
+				// The list poll runs once every LIST_POLL (3) seconds, however
+				// often the page draws. One round more is allowed for the edges.
+				expect(listPolls() - pollsBefore).toBeLessThanOrEqual(Math.ceil(seconds / 3) + 1);
+
+				// The same <audio> element, through the whole scenario.
+				expect(document.querySelector("#player")).toBe(player);
+				await tapChannel(OFFLINE_CHANNEL);
+				await choose("#language", "ja");
+				expect(document.querySelector("#player")).toBe(player);
+			} finally {
+				tracked.restore();
+			}
+		},
+		90000,
+	);
+
+	test(
+		"a re-render never restarts the Broadcast Page's status poll",
+		async () => {
+			const tracked = trackFetches();
+			try {
+				await openBroadcastPage();
+				await waitFor(
+					() => document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${IDLE_CHANNEL}"]`)?.dataset.status === "notLive",
+					15000,
+					"the first poll",
+				);
+				const polls = () => tracked.requests.filter((url) => url.includes(`/hls/${IDLE_CHANNEL}/index.m3u8`)).length;
+				const pollsBefore = polls();
+				const started = Date.now();
+				for (let round = 0; round < 40; round += 1) {
+					await choose("#language", round % 2 === 0 ? "ja" : "en");
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				const seconds = (Date.now() - started) / 1000;
+				// One poll every two seconds, however often the page draws.
+				expect(polls() - pollsBefore).toBeLessThanOrEqual(Math.ceil(seconds / 2) + 1);
+			} finally {
+				tracked.restore();
+			}
 		},
 		60000,
 	);
@@ -775,8 +973,8 @@ describe("the Listen Page shows Live Channels first", () => {
 		await tearDownStack();
 	}, 60000);
 
-	afterEach(async () => {
-		await window.happyDOM.abort().catch(() => {});
+	afterEach(() => {
+		closePage();
 	});
 
 	test(
@@ -793,7 +991,7 @@ describe("the Listen Page shows Live Channels first", () => {
 			expect(sectionIsOpen()).toBe(false);
 
 			// The same words in the Listener's own language.
-			choose("#language", "ja");
+			await choose("#language", "ja");
 			expect(text("#noneLive")).not.toContain("No translation has started yet");
 			expect(text("#noneLive")).not.toBe("");
 			expect(text("#otherChannelsLabel")).not.toContain("Not broadcasting yet");
@@ -818,7 +1016,7 @@ describe("the Listen Page shows Live Channels first", () => {
 
 			// A Channel in the collapsed section can still be tapped. The
 			// Listener then waits for it exactly as before.
-			tapChannel("japanese");
+			await tapChannel("japanese");
 			await waitFor(
 				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
 				30000,
@@ -828,7 +1026,7 @@ describe("the Listen Page shows Live Channels first", () => {
 
 			// Choosing the Live Channel pins it. Its Interpreter dropping must
 			// not move it away from under the Listener's thumb.
-			tapChannel("english");
+			await tapChannel("english");
 			await waitFor(() => ["playing", "blocked"].includes(document.querySelector<HTMLElement>("#status")!.dataset.state!), 30000, "english to connect");
 			await docker(["rm", "-f", LIVE_FIRST_TONE]);
 			await waitFor(
@@ -904,7 +1102,7 @@ describe("the Listen Page shows Live Channels first", () => {
 			try {
 				await openListenPage();
 				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
-				tapChannel("english");
+				await tapChannel("english");
 				await waitFor(
 					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
 					30000,
@@ -919,7 +1117,7 @@ describe("the Listen Page shows Live Channels first", () => {
 
 				// The same tap again is a fresh choice: it takes its section
 				// from what the page last heard.
-				tapChannel("english");
+				await tapChannel("english");
 				expect(liveSection()).toContain("english");
 			} finally {
 				restore();
@@ -943,7 +1141,7 @@ describe("the Listen Page shows Live Channels first", () => {
 				expect(Array.from(polled)).toEqual(["/hls/mandarin/index.m3u8"]);
 
 				// Revealing the list starts polling every Channel again.
-				document.querySelector<HTMLButtonElement>("#chooseDifferent")!.click();
+				await click("#chooseDifferent");
 				await waitFor(
 					() => CHANNEL_LIST.split(",").every((id) => tracked.requests.some((url) => url.includes(`/hls/${id}/index.m3u8`))),
 					15000,
@@ -983,15 +1181,15 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 		await tearDownStack();
 	}, 60000);
 
-	afterEach(async () => {
-		await window.happyDOM.abort().catch(() => {});
+	afterEach(() => {
+		closePage();
 	});
 
 	test(
 		"the panel shows all six Channels as Live or not Live",
 		async () => {
 			await openBroadcastPage();
-			choose("#language", "en");
+			await choose("#language", "en");
 
 			const ids = () => Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.channel);
 			await waitFor(() => ids().join(",") === CHANNEL_LIST, 15000, "the panel to list every Channel in the Channel List");
@@ -1010,8 +1208,8 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 120000, "the panel to show the Channel as not Live again");
 
 			// In the Interpreter's own language.
-			choose("#language", "ja");
-			const heading = document.querySelector<HTMLElement>("h2[data-message='broadcastPanelHeading']")!.textContent ?? "";
+			await choose("#language", "ja");
+			const heading = document.querySelector<HTMLElement>("#channel-panel-heading")!.textContent ?? "";
 			expect(heading).not.toBe("");
 			expect(heading).not.toContain("All channels");
 		},
@@ -1022,8 +1220,8 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 		"the page says the media server is not responding, and never calls a Channel free",
 		async () => {
 			await openBroadcastPage();
-			choose("#language", "en");
-			choose("#channel", "mandarin");
+			await choose("#language", "en");
+			await choose("#channel", "mandarin");
 			const banner = () => document.querySelector<HTMLElement>("#server-banner")!;
 			const goLive = () => document.querySelector<HTMLButtonElement>("#golive")!;
 
@@ -1047,10 +1245,10 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 				expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("cannot tell");
 
 				// In the Interpreter's own language.
-				choose("#language", "ja");
+				await choose("#language", "ja");
 				expect(banner().textContent).not.toContain("The media server");
 				expect(banner().textContent).not.toBe("");
-				choose("#language", "en");
+				await choose("#language", "en");
 			} finally {
 				await docker(["start", MEDIA_SERVER]);
 			}

@@ -1,44 +1,86 @@
-// The translation mechanism both pages share.
+// The translation mechanism both pages share, built on Lingui (ADR 0009).
 //
 // An Interpreter is a volunteer who speaks the language they interpret, and a
 // Listener is a congregation member who may read no English at all. So every
 // word either page shows is translated, and both pages do it the same way, so
 // that a translator learns one thing and a message is worded once.
 //
-// Translations are data. They live in messages.json, keyed by language and
-// then by message, and no user-visible text is written into either page's
-// markup. Whole sentences are translated, never assembled from fragments:
-// word order around a name or a number differs by language, and concatenation
-// produces sentences no language actually uses.
+// Translations are data. Each interface language has one catalogue,
+// `locales/<language>.json`, a flat object from a message's id to its words.
+// Both pages read the same six (ADR 0004). Whole sentences are translated,
+// never assembled from fragments: `{name}` marks where a value goes, because
+// word order around a name or a number differs by language.
 //
-// Nothing here is loaded from the internet. The building's LAN may have no
-// route out, and a page that needs the internet to work on a local network is
-// broken by design.
+// `lingui compile --strict` (package.json's "catalogs" script, run by the
+// build and by the type check) turns each catalogue into the `locales/*.ts`
+// imported below, and fails when a language misses a message. The compiled
+// files are git-ignored: the JSON is the only source.
 //
-// `messages.json`'s shape is imported for its TYPE only (`import type`, erased
-// before this ever reaches a browser). That gives every message key a real
-// type — `MessageKey` below — taken from the file itself, so a call site
-// passing a key that does not exist there fails to compile, instead of
-// silently rendering the key's own name at runtime.
-//
-// That guard reaches every call site today: `web/broadcast/broadcast.ts` and
-// `web/listen/listen.ts` are TypeScript too, so a bad key typed into
-// `translate(...)` anywhere in either page fails to compile, rather than
-// silently rendering the key's own name at runtime.
-import type messagesShape from "./messages.json";
+// Nothing here is loaded from the internet, or even fetched at runtime: the
+// catalogues are bundled into the page. The building's LAN may have no route
+// out.
+import { setupI18n } from "@lingui/core";
+import type { I18n, Messages } from "@lingui/core";
+import { useLingui } from "@lingui/react";
 
-export type Messages = typeof messagesShape;
-export type Language = keyof Messages;
-export type MessageKey = keyof Messages[typeof FALLBACK];
+// The English catalogue's shape, imported for its TYPE only (erased before
+// this reaches a browser). It gives every message id a real type, so a call
+// site that names an id English does not have fails to compile.
+import type english from "./locales/en.json";
+import { messages as en } from "./locales/en.ts";
+import { messages as zhHans } from "./locales/zh-Hans.ts";
+import { messages as zhHant } from "./locales/zh-Hant.ts";
+import { messages as tl } from "./locales/tl.ts";
+import { messages as id } from "./locales/id.ts";
+import { messages as ja } from "./locales/ja.ts";
 
-// The language every other language falls back to, message by message. A
-// missing translation shows English rather than blank text: a page an
-// Interpreter cannot read is bad, and a page with nothing on it is worse.
-export const FALLBACK = "en";
+export type MessageKey = keyof typeof english;
 
-// Tags a browser reports, and the language table entry each one means. A
-// browser says `zh-CN` or `zh-TW`; the table is keyed by script, because that
-// is the distinction the congregation actually reads. `fil` and `tl` are the
+// The interface languages, in the order the language control offers them.
+// The same list as lingui.config.ts's `locales`.
+export const LANGUAGES = ["en", "zh-Hans", "zh-Hant", "tl", "id", "ja"] as const;
+export type Language = (typeof LANGUAGES)[number];
+
+const CATALOGS: Record<Language, Messages> = {
+	en,
+	"zh-Hans": zhHans,
+	"zh-Hant": zhHant,
+	tl,
+	id,
+	ja,
+};
+
+// The language a page opens in when nothing better is known.
+export const FALLBACK: Language = "en";
+
+export function isLanguage(value: string | null | undefined): value is Language {
+	return (LANGUAGES as readonly string[]).includes(value ?? "");
+}
+
+// A Lingui instance holding every catalogue, active in one language. Each
+// page makes its own, so that two pages (or two test scenarios) never share
+// a language by accident.
+export function createI18n(language: Language): I18n {
+	return setupI18n({ locale: language, messages: CATALOGS });
+}
+
+// Each language's name for itself. A control reading "Chinese" in English
+// helps nobody who needs it.
+export const LANGUAGE_NAMES = Object.fromEntries(
+	LANGUAGES.map((language) => [language, createI18n(language)._("languageName")]),
+) as Record<Language, string>;
+
+// A message in the page's current language, with its values filled in.
+export type Translate = (key: MessageKey, values?: Record<string, unknown>) => string;
+
+export function useT(): Translate {
+	const { i18n } = useLingui();
+	return (key, values) => i18n._(key, values);
+}
+
+// Tags a browser reports, and the catalogue each one means. A browser says
+// `zh-CN` or `zh-HK`; the catalogues are keyed by script, because that is
+// the distinction the congregation actually reads. `fil` and `tl` are the
 // same language under two codes.
 const ALIASES: Record<string, string> = {
 	"zh-cn": "zh-Hans",
@@ -54,22 +96,10 @@ const ALIASES: Record<string, string> = {
 	tl: "tl",
 };
 
-// The translation table, as data, from the origin the page was served from.
-// The response is trusted to match `Messages`: nothing on the wire enforces
-// that, but `messages.json` is the same file the type above is drawn from.
-export async function loadMessages(): Promise<Messages> {
-	const response = await fetch("/shared/messages.json", { cache: "no-store" });
-	if (!response.ok) {
-		throw new Error(`the translation table answered ${response.status}`);
-	}
-	return (await response.json()) as Messages;
-}
-
 // The best of the languages a page carries, for the languages a browser asks
-// for. Used only before anyone has chosen: an explicit choice wins over this
-// and is remembered.
-export function bestLanguage(available: readonly string[], preferences: readonly string[] | undefined): string {
-	const has = (tag: string) => available.find((one) => one.toLowerCase() === tag.toLowerCase());
+// for. Used only before anyone has chosen: an explicit choice wins over this.
+export function bestLanguage(preferences: readonly string[] | undefined): Language {
+	const has = (tag: string) => LANGUAGES.find((one) => one.toLowerCase() === tag.toLowerCase());
 
 	for (const preference of preferences ?? []) {
 		const asked = preference.toLowerCase();
@@ -85,33 +115,4 @@ export function bestLanguage(available: readonly string[], preferences: readonly
 		if (base) return base;
 	}
 	return FALLBACK;
-}
-
-// A function from a message key to that message, in one language.
-export function translator(table: Messages, language: Language): (key: MessageKey) => string {
-	const chosen = table[language] ?? {};
-	const fallback = table[FALLBACK] ?? {};
-	return (key) => chosen[key] ?? fallback[key] ?? key;
-}
-
-// A translated sentence with a value in it. The sentence is translated whole,
-// with `{name}` marking where the value goes, because word order around a name
-// or a number differs by language and a sentence built from pieces is one no
-// language actually uses.
-export function fill(template: string, values: Record<string, unknown>): string {
-	return template.replace(/\{(\w+)\}/g, (whole, name) =>
-		name in values ? String(values[name]) : whole,
-	);
-}
-
-// Put the translations into the page. Every element carrying `data-message`
-// is filled from the table, which is what keeps user-visible text out of the
-// markup and inside the data a translator edits. The key comes from markup,
-// not from a literal at a call site, so it cannot be checked against
-// `MessageKey` the way a hand-written call can — this is the one trusted
-// boundary between the page's HTML and the translation table.
-export function applyTranslations(root: ParentNode, translate: (key: MessageKey) => string): void {
-	for (const element of root.querySelectorAll<HTMLElement>("[data-message]")) {
-		element.textContent = translate(element.dataset.message as MessageKey);
-	}
 }

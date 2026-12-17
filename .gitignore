@@ -17,3 +17,7 @@ dist/
 .claude/worktrees/*
 # Per-deployment settings and secrets; .env.example is committed
 .env
+
+# Compiled Lingui catalogues: `bun run catalogs` makes them from the JSON beside them.
+web/shared/locales/*.ts
+.lingui-test-*/
