@@ -463,11 +463,12 @@ Ten things about it are worth knowing before changing it:
 - **Playback that dies is rebuilt, with no tap, and never blamed on the phone** (#12).
   The element's `error` event (in practice `MediaError` code 4, from a rapid stop and
   play or an expired HLS session) and a fatal hls.js error both let go of the player;
-  the next ask attaches `<channel>-aac` again on a fresh session. Each ask also reads
-  `currentTime`: an element that has moved, is not paused, and then sits still is
-  silent, so one still ask stops the tile saying "Playing" and two (`STALL_ASKS`)
+  the next ask attaches `<channel>-aac` again on a fresh session. The clock also reads
+  `currentTime` every `WHILE_PLAYING` (2) seconds, even while `#ask()` is backed off
+  during an outage: an element that has moved, is not paused, and then sits still is
+  silent, so one still check stops the tile saying "Playing" and two (`STALL_ASKS`)
   rebuild it. hls.js that gives up during an outage leaves exactly that, with no
-  error. A rebuilt player says "Playing" only once it moves. A failure while
+  `<audio>` error. A rebuilt player says "Playing" only once it moves. A failure while
   stopped starts nothing. The page shows no message for any of it. See
   `docs/issues/hls-playback-dies-on-rapid-replay.md`.
 - **Live Channels come first, then the rest, each in Channel List order.** The page asks

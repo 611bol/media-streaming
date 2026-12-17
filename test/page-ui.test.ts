@@ -1650,6 +1650,130 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 	);
 
 	test(
+		"a code 4 error during play() does not falsely claim Tap to play, and repeated failures back off",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			const realPlay = HTMLMediaElement.prototype.play;
+			let failAttempts = 2;
+			let stopMoving = () => {};
+			HTMLMediaElement.prototype.play = function (this: HTMLAudioElement) {
+				if (this.getAttribute("src") && failAttempts > 0) {
+					failAttempts -= 1;
+					Object.defineProperty(this, "error", {
+						configurable: true,
+						get: () => ({ code: 4, message: "PipelineStatus::DEMUXER_ERROR_COULD_NOT_PARSE" }),
+					});
+					this.dispatchEvent(new Event("error"));
+					return Promise.reject(new DOMException("the source failed", "NotSupportedError"));
+				}
+				return realPlay.call(this);
+			};
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				// Both initial failing plays trigger #failed() -> #rebuild() while #play()
+				// is pending: the tile must never say "Tap to play" (blocked) on a detached
+				// element, and the second rebuild must back off before attaching the third.
+				await waitFor(() => failAttempts === 0, 10000, "the two failing play attempts");
+				expect(status().dataset.state).not.toBe("blocked");
+				expect(stateOf("japanese")).not.toBe("ready");
+
+				delete (player as unknown as Record<string, unknown>).error;
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "the third session to play");
+			} finally {
+				stopMoving();
+				HTMLMediaElement.prototype.play = realPlay;
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"tapping a tile while it is recovering detaches and never claims Playing over silence",
+		async () => {
+			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));
+			let stopMoving = () => {};
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+
+				const recovered = mediaFails(player, 4);
+				await waitFor(() => status().dataset.state === "connecting", 10000, "japanese to enter recovery");
+				recovered();
+
+				// Tap while rebuilding and still silent: it must detach cleanly and keep
+				// refusing to say "Playing" until sound actually moves.
+				const sources = sourcesOf(player);
+				await tapChannel("japanese");
+				await settle();
+				expect(stateOf("japanese")).not.toBe("playing");
+				expect(status().dataset.state).not.toBe("playing");
+				await waitFor(() => rebuilt(sources.seen, "japanese"), 10000, "the tap to detach and reattach");
+				sources.stop();
+				expect(stateOf("japanese")).not.toBe("playing");
+
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play once sound moves");
+			} finally {
+				stopMoving();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"a buffer that runs dry during an outage rebuilds on reconnect without claiming Playing over silence",
+		async () => {
+			let answer: number | "unreachable" = 200;
+			const restore = standInFor((channel) => (channel === "japanese" ? answer : answer === "unreachable" ? "unreachable" : 404));
+			let stopMoving = () => {};
+			try {
+				await openListenPage();
+				const player = document.querySelector<HTMLAudioElement>("#player")!;
+				await tapChannel("japanese");
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				await new Promise((resolve) => setTimeout(resolve, 4500));
+				expect(stateOf("japanese")).toBe("playing");
+
+				// Server goes away, then audio freezes mid-outage while #ask() is backed off.
+				answer = "unreachable";
+				await waitFor(() => document.querySelector("#offline") !== null, 10000, "the offline strip");
+				stopMoving();
+				// Wait long enough for the steady clock checks to notice silence during the outage.
+				await new Promise((resolve) => setTimeout(resolve, 6500));
+
+				const sources = sourcesOf(player);
+				let claimedPlayingWhileSilent = false;
+				const watcher = setInterval(() => {
+					if (stateOf("japanese") === "playing") claimedPlayingWhileSilent = true;
+				}, 50);
+				try {
+					answer = 200;
+					await waitFor(() => rebuilt(sources.seen, "japanese"), 15000, "reconnect to rebuild the stalled player");
+					expect(claimedPlayingWhileSilent).toBe(false);
+				} finally {
+					clearInterval(watcher);
+					sources.stop();
+				}
+
+				stopMoving = soundMoves(player);
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play again once rebuilt sound moves");
+			} finally {
+				stopMoving();
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test(
 		"a refused sound that the browser later lets through, with no tap, also starts at the live moment",
 		async () => {
 			const restore = standInFor((channel) => (channel === "japanese" ? 200 : 404));

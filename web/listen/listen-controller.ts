@@ -333,6 +333,9 @@ export class ListenController extends Store<ListenView> {
 	#recovering = false;
 	// Rebuilds in a row with no sound between them, for their schedule.
 	#rebuilds = 0;
+	// Bumped whenever playback is detached, stopped, or switched, so an
+	// in-flight attach() or play() cannot clobber a newer phase or schedule.
+	#session = 0;
 
 	constructor() {
 		super({
@@ -389,6 +392,7 @@ export class ListenController extends Store<ListenView> {
 	#pausedElsewhere = (): void => {
 		if (this.#ownMedia || this.state.phase !== "playing") return;
 		if (this.#playerElement().ended) return;
+		this.#session += 1;
 		this.set({ phase: "stopped" });
 	};
 
@@ -442,6 +446,12 @@ export class ListenController extends Store<ListenView> {
 			if (this.state.channels.length === 0) {
 				if (ticks % LIST_POLL === 0) void this.#loadChannels();
 				return;
+			}
+			// Check movement on a steady cadence, even while #ask() is backed
+			// off during an outage, so a buffer that ran dry mid-outage is
+			// never mistaken for live audio when the server answers again (#12).
+			if (ticks % WHILE_PLAYING === 0 && this.#player && this.#attached() && !this.#player.paused) {
+				this.#observe(this.#player);
 			}
 			this.#tick();
 			if (ticks % LIST_POLL === 0) void this.#askAboutList();
@@ -509,10 +519,16 @@ export class ListenController extends Store<ListenView> {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#session += 1;
 		if (this.#clock) clearInterval(this.#clock);
 		this.#clock = null;
 		this.#hls?.destroy();
 		this.#hls = null;
+		if (this.#player) {
+			this.#player.removeEventListener("pause", this.#pausedElsewhere);
+			this.#player.removeEventListener("play", this.#playedElsewhere);
+			this.#player.removeEventListener("error", this.#failed);
+		}
 	}
 
 	// --- the Channels -----------------------------------------------------
@@ -565,6 +581,7 @@ export class ListenController extends Store<ListenView> {
 	// asking about the Channel, so its tile shows it if the Interpreter stops
 	// meanwhile.
 	#stop(): void {
+		this.#session += 1;
 		this.set({ phase: "stopped" });
 		this.#pause();
 	}
@@ -594,6 +611,10 @@ export class ListenController extends Store<ListenView> {
 		const changed = this.state.channel !== id;
 		// A stopped Channel chosen again starts afresh, on the live moment.
 		const stopped = this.state.phase === "stopped";
+		// Tapping a Channel that is already recovering or stalled detaches it
+		// too, so the tap starts a fresh session rather than claiming "Playing"
+		// over silence.
+		const stalled = !changed && (this.#recovering || this.#still > 0);
 		// Every tap is a fresh choice, the same Channel again included: the
 		// Channel's section may have changed since it was last chosen.
 		const heard = this.state.live[id];
@@ -602,10 +623,11 @@ export class ListenController extends Store<ListenView> {
 
 		// Changing Channel switches the audio, with no reload. The old encoding is
 		// let go first so that two are never attached at once.
-		if (changed || stopped) this.#detach();
+		if (changed || stopped || stalled) this.#detach();
 
+		this.#session += 1;
 		this.#attempt = 0;
-		this.#recovering = false;
+		this.#recovering = stalled;
 		this.#rebuilds = 0;
 		this.set({ phase: "connecting" });
 		this.#primePlayback();
@@ -619,9 +641,14 @@ export class ListenController extends Store<ListenView> {
 	// never from what the element buffered while it was silent.
 	async tapToListen(): Promise<void> {
 		const channel = this.state.channel;
-		// Another tap changed the Channel, or stopped it, while play() was
-		// pending: that tap wins.
-		const overtaken = () => this.state.channel !== channel || this.state.phase === "stopped";
+		const session = this.#session;
+		// Another tap changed the Channel, stopped it, or a rebuild detached it
+		// while play() was pending: that newer state wins.
+		const overtaken = () =>
+			this.#disposed ||
+			this.state.channel !== channel ||
+			this.state.phase === "stopped" ||
+			this.#session !== session;
 		this.#toLiveEdge();
 		try {
 			await this.#play();
@@ -701,7 +728,9 @@ export class ListenController extends Store<ListenView> {
 			this.set({ reachable: false });
 			return;
 		}
+		const wasOffline = this.state.phase === "offline";
 		this.set({ live: { ...this.state.live, ...heard }, reachable: true });
+		if (wasOffline && this.state.channel && !this.#asking) void this.#ask();
 	}
 
 	// --- playing it -------------------------------------------------------
@@ -729,7 +758,8 @@ export class ListenController extends Store<ListenView> {
 
 	// The AAC encoding of the chosen Channel, and never any other. Every Listener
 	// plays it on every device; see ADR 0006.
-	async #attach(channel: string): Promise<void> {
+	async #attach(channel: string, session: number): Promise<void> {
+		if (this.#disposed || this.#session !== session) return;
 		const player = this.#playerElement();
 		const playlist = `/hls/${channel}-aac/index.m3u8`;
 		this.#lastTime = null;
@@ -749,6 +779,7 @@ export class ListenController extends Store<ListenView> {
 			player.src = playlist;
 		} else {
 			const HlsCtor = await playerLibrary();
+			if (this.#disposed || this.#session !== session || this.#attached()) return;
 			// hls.js needs MediaSource, which iOS Safari has never shipped —
 			// confirmed on a real iOS 16 device: no MediaSource, no
 			// ManagedMediaSource, Hls.isSupported() false. Its own canPlayType()
@@ -777,6 +808,7 @@ export class ListenController extends Store<ListenView> {
 			}
 		}
 
+		if (this.#disposed || this.#session !== session) return;
 		this.set({ playerShown: true });
 		// A browser may refuse this play(), with no tap behind it. That is not a
 		// failure worth a message: ask() reads `paused`, and the tile says
@@ -805,9 +837,9 @@ export class ListenController extends Store<ListenView> {
 		}
 	}
 
-	// Reads whether the sound moved since the last ask, and keeps count of
-	// the asks in a row that found it still. Only an element that is not
-	// paused is asked: a paused one is not meant to move.
+	// Reads whether the sound moved since the last check, and keeps count of
+	// the checks in a row that found it still. Only an element that is not
+	// paused is checked: a paused one is not meant to move.
 	#observe(player: HTMLAudioElement): void {
 		const now = player.currentTime;
 		const moved = this.#lastTime !== null && now > this.#lastTime;
@@ -819,10 +851,12 @@ export class ListenController extends Store<ListenView> {
 			this.#rebuilds = 0;
 		} else if (this.#moved || this.#recovering) {
 			this.#still += 1;
+			if (this.state.phase === "playing") this.set({ phase: "connecting" });
 		}
 	}
 
 	#detach(): void {
+		this.#session += 1;
 		const player = this.#playerElement();
 		this.#pause();
 		if (this.#hls) {
@@ -876,10 +910,6 @@ export class ListenController extends Store<ListenView> {
 		}
 
 		const player = this.#playerElement();
-		// Every ask reads whether the sound is moving, the ones that cannot
-		// reach the server included: an element that stayed still all through
-		// an outage is found still the moment the server answers again.
-		if (this.#attached() && !player.paused) this.#observe(player);
 
 		if (live === true) {
 			this.#attempt = 0;
@@ -894,15 +924,21 @@ export class ListenController extends Store<ListenView> {
 				this.#wait(WHILE_PLAYING);
 				return;
 			}
+			const session = this.#session;
 			if (!this.#attached()) {
 				try {
-					await this.#attach(asked);
+					await this.#attach(asked, session);
 				} catch {
 					// attach() failed outright. Leave nothing half-attached behind
 					// — detach() clears the library and paused goes back to true —
 					// so the next poll sees attached() as false and tries again,
-					// rather than a broken attempt permanently faking "playing".
+					// rather than a broken attempt permanently faking "playing" or
+					// claiming "Tap to play" over a sourceless element.
+					if (this.#disposed || this.state.channel !== asked || this.#session !== session) return;
 					this.#detach();
+					this.set({ phase: "connecting" });
+					this.#wait(WHILE_PLAYING);
+					return;
 				}
 			} else if (player.paused) {
 				// Attached, Live, and still not sounding: an earlier play() was
@@ -915,6 +951,10 @@ export class ListenController extends Store<ListenView> {
 				this.#toLiveEdge();
 				await this.#play().catch(() => {});
 			}
+			// A Stop, Channel switch, or #failed()->#rebuild() while attach() or
+			// play() was pending bumped #session: that newer state (and its
+			// backoff schedule) wins.
+			if (this.#disposed || this.state.channel !== asked || this.#session !== session) return;
 			// The truth, read off the element itself rather than assumed: a play()
 			// call issued from here is never gesture-backed, and every browser is
 			// entitled to refuse exactly that. Claiming "now listening" over
@@ -933,6 +973,8 @@ export class ListenController extends Store<ListenView> {
 			// own when the phone rejoins the network, and cutting it off would turn a
 			// walk past a thick wall into the end of the service.
 			if (this.#attached()) this.#detach();
+			this.#recovering = false;
+			this.#rebuilds = 0;
 			this.set({ phase: "notBroadcasting" });
 		} else {
 			this.set({ phase: "offline", reachable: false });
