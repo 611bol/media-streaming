@@ -46,10 +46,10 @@ export const BACKOFF = [2, 4, 8, 15];
 // believing the translation is still running.
 export const WHILE_PLAYING = 2;
 
-// How often the page asks about every Channel while the Channel List is on
-// screen, in seconds. A Channel that goes Live reaches the top of the list
-// within about this long, and fifty Listeners add one small request per
-// Channel per interval and nothing while they are playing with the list hidden.
+// How often the page asks about every Channel, in seconds. The grid is always
+// on screen, so this poll always runs, playing or not. A Channel that goes
+// Live reaches the top of the grid within about this long, and fifty Listeners
+// add one small request per Channel per interval.
 export const LIST_POLL = 3;
 
 // The one fact the whole page turns on.
@@ -199,9 +199,10 @@ export interface ListenView {
 	offlineLanguage: Language;
 }
 
-// The two phases in which the page is waiting rather than playing. Both show a
-// countdown and a retry button; they differ in what they say is wrong, which is
-// the whole point of telling them apart.
+// The two phases in which the page is waiting rather than playing. The page
+// shows no countdown and no retry button: the wait is published on #status
+// only. They differ in what is wrong, which is the whole point of telling them
+// apart: "Waiting" on the tile, or the phone-offline strip.
 export function waiting(phase: Phase): boolean {
 	return phase === "notBroadcasting" || phase === "offline";
 }
@@ -404,17 +405,25 @@ export class ListenController extends Store<ListenView> {
 		await this.#loadChannels();
 	}
 
-	// The Channel List. A request that fails is this phone not reaching the
-	// server (the page itself came from it), so it shows the phone-offline strip
-	// and the clock asks again.
+	// The Channel List. A request that gets no answer at all is this phone not
+	// reaching the server (the page itself came from it), so it shows the
+	// phone-offline strip. An error status, or a body that is not the list, is
+	// the server answering: the phone reached it, so the strip stays away. In
+	// both cases the list stays empty and the clock asks again.
 	async #loadChannels(): Promise<void> {
+		let response: Response;
+		try {
+			response = await fetch("/channels.json", { cache: "no-store" });
+		} catch {
+			this.set({ reachable: false });
+			return;
+		}
 		let channels: Channel[];
 		try {
-			const response = await fetch("/channels.json", { cache: "no-store" });
 			if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
 			({ channels } = (await response.json()) as { channels: Channel[] });
 		} catch {
-			this.set({ reachable: false });
+			this.set({ reachable: true });
 			return;
 		}
 		if (this.#disposed || this.state.channels.length > 0) return;

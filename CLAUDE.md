@@ -201,7 +201,7 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 
 | File | Seam | Asserts |
 |---|---|---|
-| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/` and `test/`'s TypeScript compiles |
+| `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |

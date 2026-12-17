@@ -285,6 +285,7 @@ a logo.
    are there.
 3. Optionally, add a logo for phones in dark mode, as `branding/logo-dark.svg` or
    `branding/logo-dark.png`. Without one, the page shows the light logo on a light tile.
+   A dark logo with no light logo gives no band.
 4. Optionally, set `CHURCH_NAME` in `.env`. It is the logo's text alternative for screen
    readers. If it is empty, the logo counts as decoration.
 5. Apply a change to `CHURCH_NAME`. A change to a logo file needs no restart:
