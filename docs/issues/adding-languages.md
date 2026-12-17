@@ -78,13 +78,14 @@ edit, still no code, but worth spelling out so the second spot isn't missed.
    The `-aac` path is not a Channel and does NOT get an entry here — see the note on `-aac`
    paths above.
 
-   `language` is the interface language the Listen Page switches to when somebody taps this
-   Channel, because choosing a Channel is choosing a language. It must be one of the
+   `language` is the `lang` of the Channel's own name on its Listen Page tile, and the
+   language the phone-offline message is shown in first once this Channel has played on a
+   phone (the Listen Page translates nothing else; #41). It should be one of the
    interface languages: a catalogue in `web/shared/locales/`, listed in `lingui.config.ts`
    and in `LANGUAGES` in `web/shared/i18n.ts`. It lives here rather than in the page so
    that the Channel List stays the only list, which is the cost ADR 0004 exists to avoid. A
-   Channel whose language has no catalogue still works: the page falls back to English
-   rather than rendering blank text. A new interface language needs every message
+   Channel whose language has no catalogue still works: the phone-offline message falls
+   back to the phone's own language, or English, rather than rendering blank text. A new interface language needs every message
    translated, or `bun run catalogs` fails the build.
 3. Validate the config without disturbing the running stack — it exits immediately on a
    bad config:

@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "声が届いています。タップでミュート。",
   "broadcastStatusMuted": "配信中ですが、ミュートされています。会衆にはまだ声が届いていません。ボタンをタップして解除してください。",
   "broadcastMutedSpeech": "ミュート中です。会衆には声が届いていません。",
-  "listenPageTitle": "通訳を聞く",
-  "listenHeading": "通訳を聞く",
-  "chooseChannel": "言語を選んでください",
-  "listenIdle": "言語を選ぶと、通訳が始まります。",
-  "connecting": "音声を開始しています。",
-  "nowListening": "{channel} を聞いています。",
-  "tapToListen": "{channel} の準備ができました。タップして聞いてください。",
-  "tapToListenButton": "タップして聞く",
-  "chooseDifferentLanguage": "他の言語を選ぶ",
-  "notBroadcasting": "通訳はまだ始まっていません。このページは試み続けます。",
-  "phoneOffline": "この端末は教会の WiFi に接続していません。WiFi に接続し直すと、通訳が聞こえます。",
-  "retryIn": "{seconds} 秒後にもう一度試します。",
-  "retryNow": "今すぐ試す",
-  "listenNoneLive": "翻訳はまだ始まっていません。通訳者が接続すると、その言語がここに表示されます。",
-  "listenNotLiveSection": "まだ配信されていません（{count}）"
+  "phoneOffline": "この端末は教会の WiFi に接続していません。WiFi に接続し直すと、通訳が聞こえます。"
 }

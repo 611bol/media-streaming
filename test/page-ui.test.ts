@@ -261,7 +261,6 @@ const WHIP_CHANNEL = "japanese";
 // A fragment of the Japanese "not broadcasting", "phone offline", and
 // "occupied" messages. Asserting "not in English" is not enough on its own:
 // a blank message would pass that and fail somebody who reads no English.
-const NOT_BROADCASTING_JA = "まだ始まって";
 const PHONE_OFFLINE_JA = "接続していません";
 const OCCUPIED_MESSAGE_JA = "すでに";
 
@@ -369,13 +368,13 @@ async function openBroadcastPage(): Promise<void> {
 }
 
 // The lengths of the successive waits the page counts down, read from the
-// numbers the Listener is reading. A new wait is recognised by the countdown
+// numbers the page publishes on #status. A new wait is recognised by the countdown
 // jumping upwards, so that two waits of the same length are still two waits.
 async function waitsCountedDown(howMany: number, timeoutMs: number): Promise<number[]> {
 	const seen: number[] = [];
 	const deadline = Date.now() + timeoutMs;
 	let previous: number | null = null;
-	const countdown = document.querySelector<HTMLElement>("#countdown")!;
+	const countdown = document.querySelector<HTMLElement>("#status")!;
 	while (seen.length < howMany && Date.now() < deadline) {
 		const delay = countdown.getAttribute("data-delay");
 		const remaining = Number(countdown.getAttribute("data-remaining"));
@@ -439,7 +438,7 @@ describe("the translations", () => {
 			try {
 				cpSync(LOCALES, `${scratch}/locales`, { recursive: true, filter: (from) => !from.endsWith(".ts") });
 				const japanese = JSON.parse(readFileSync(`${scratch}/locales/ja.json`, "utf8")) as Record<string, string>;
-				delete japanese.retryNow;
+				delete japanese.phoneOffline;
 				writeFileSync(`${scratch}/locales/ja.json`, JSON.stringify(japanese));
 				writeFileSync(
 					`${scratch}/lingui.config.ts`,
@@ -452,7 +451,7 @@ describe("the translations", () => {
 
 				// The same copy with the message put back compiles: the failure
 				// above is the missing message and nothing else.
-				japanese.retryNow = "再試行";
+				japanese.phoneOffline = "オフライン";
 				writeFileSync(`${scratch}/locales/ja.json`, JSON.stringify(japanese));
 				const complete = await run("bunx", ["lingui", "compile", "--strict", "--typescript", "--config", `${scratch}/lingui.config.ts`]);
 				expect(complete.output).toContain("Done");
@@ -504,24 +503,27 @@ describe("the Listen Page and the Broadcast Page", () => {
 			const tracked = trackFetches();
 			await openListenPage();
 
-			expect(document.title).toContain("Listen");
-			expect(document.body.textContent).toContain("Listen");
-
 			// The Channel List is the only source of what Channels exist, per
 			// ADR 0004. The page renders what it names, and an encoding is not
 			// a Channel.
-			const channels = Array.from(document.querySelectorAll<HTMLButtonElement>("#channels button"))
-				.map((b) => b.dataset.channel)
-				.join(",");
+			const channels = tiles().join(",");
 			expect(channels).toBe(CHANNEL_LIST);
 			expect(channels).not.toContain("-aac");
 
-			// Each Channel in its own script as well as in English.
-			const channelLabels = Array.from(document.querySelectorAll<HTMLButtonElement>("#channels button"))
-				.map((b) => b.textContent?.trim())
-				.join(" | ");
-			expect(channelLabels).toContain("普通话");
-			expect(channelLabels).toContain("Mandarin");
+			// A logo band, then a grid of two columns, and nothing else: no
+			// heading, no language control, no welcome text (#41).
+			expect(document.querySelector("#channels")!.getAttribute("data-columns")).toBe("2");
+			expect(document.querySelector("#channels")!.className).toContain("grid-cols-2");
+			expect(document.querySelectorAll("h1, h2, h3, select, input, details").length).toBe(0);
+			expect(Array.from(document.querySelectorAll("button")).every((b) => b.hasAttribute("data-channel"))).toBe(true);
+
+			// Each tile names its Channel in its own script, then in English, and
+			// each name carries its own language.
+			const mandarin = tile("mandarin");
+			expect(mandarin.querySelector(".channel-name")!.textContent).toBe("普通话");
+			expect(mandarin.querySelector(".channel-name")!.getAttribute("lang")).toBe("zh-Hans");
+			expect(mandarin.querySelector(".channel-name-en")!.textContent).toBe("Mandarin");
+			expect(mandarin.querySelector(".channel-name-en")!.getAttribute("lang")).toBe("en");
 
 			// A Listener chooses a language and nothing else.
 			const text = document.body.textContent ?? "";
@@ -562,14 +564,15 @@ describe("the Listen Page and the Broadcast Page", () => {
 		"a Listener opens the Listen Page with an unrecognised Channel named in the address",
 		async () => {
 			// A stale or mistyped link must not become a dead page: falling
-			// back to the ordinary idle list, with no error, is what makes an
+			// back to the ordinary grid, with no error, is what makes an
 			// outdated QR code harmless rather than a fault somebody has to
 			// explain.
 			await openListenPage("?channel=does-not-exist");
 
-			expect(document.querySelector<HTMLDivElement>("#channelListSection")!.hidden).toBe(false);
+			expect(tiles().join(",")).toBe(CHANNEL_LIST);
+			expect(document.querySelectorAll('#channels button[aria-pressed="true"]').length).toBe(0);
 			expect(document.querySelector<HTMLElement>("#status")!.dataset.state).toBe("idle");
-			expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("Choose your language");
+			expect(document.querySelector("#offline")).toBeNull();
 		},
 		30000,
 	);
@@ -578,7 +581,6 @@ describe("the Listen Page and the Broadcast Page", () => {
 		"a Listener waits for a Channel that is not Live",
 		async () => {
 			await openListenPage();
-			await choose("#language", "en");
 			await tapChannel(IDLE_CHANNEL);
 
 			await waitFor(
@@ -586,8 +588,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 				30000,
 				"the page to say the translation has not started",
 			);
-			expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("The translation has not started yet.");
-			expect(document.querySelector<HTMLButtonElement>("#retry")!.hidden).toBe(false);
+			// Tapped, and not Live yet: a clock and "Waiting", never "Offline".
+			expect(stateOf(IDLE_CHANNEL)).toBe("waiting");
+			expect(markOf(IDLE_CHANNEL)).toBe("Waiting");
+			expect(tile(IDLE_CHANNEL).querySelector("[data-mark] svg")).not.toBeNull();
+			expect(document.body.textContent).not.toContain("Offline");
+			expect(document.querySelector("#offline")).toBeNull();
 
 			// The numbers in the spec and the numbers in the page cannot drift
 			// apart: 2, 4, 8, 15, and then held at 15 for as long as the page
@@ -596,20 +602,14 @@ describe("the Listen Page and the Broadcast Page", () => {
 			expect(waits.join(",")).toBe("2,4,8,15,15");
 
 			// A tap means somebody is watching and expects the next attempt to
-			// be prompt, so a manual retry resets the schedule to its
-			// shortest wait.
-			await click("#retry");
+			// be prompt, so a tap on the same tile again resets the schedule to
+			// its shortest wait.
+			await tapChannel(IDLE_CHANNEL);
 			await waitFor(
-				() => document.querySelector<HTMLElement>("#countdown")!.getAttribute("data-delay") === "2",
+				() => document.querySelector<HTMLElement>("#status")!.getAttribute("data-delay") === "2",
 				20000,
-				"a manual retry to reset the countdown",
+				"a second tap to reset the countdown",
 			);
-
-			// The same message in the Listener's own language.
-			await choose("#language", "ja");
-			const messageJa = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
-			expect(messageJa).not.toContain("The translation has not started");
-			expect(messageJa).toContain(NOT_BROADCASTING_JA);
 		},
 		120000,
 	);
@@ -623,10 +623,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// toggle (unlike the real-browser seam's page.setOffline()), so
 			// this simulates it the only way available here: every fetch the
 			// page itself makes is made to fail exactly as it would on a
-			// phone with no radio signal, which is the one fact the page's
-			// own channelIsLive() actually reacts to.
+			// phone with no radio signal.
+			//
+			// A first visit from a phone set to Japanese.
+			forgetHeardLanguage();
+			const restoreLanguages = phoneLanguages(["ja-JP"]);
 			await openListenPage();
-			await choose("#language", "en");
 
 			let offline = false;
 			const real = globalThis.fetch;
@@ -638,21 +640,27 @@ describe("the Listen Page and the Broadcast Page", () => {
 			try {
 				offline = true;
 				await tapChannel(OFFLINE_CHANNEL);
-				await waitFor(
-					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "offline",
-					30000,
-					"the page to say this phone is offline",
-				);
-				const offlineMessage = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
-				expect(offlineMessage).toContain("This phone is not connected");
-				// The two must never be merged into one "something went wrong".
-				expect(offlineMessage).not.toContain("The translation has not started");
+				await waitFor(() => document.querySelector("#offline") !== null, 30000, "the phone-offline strip");
+				expect(document.querySelector<HTMLElement>("#status")!.dataset.state).toBe("offline");
 
-				await choose("#language", "ja");
-				const offlineMessageJa = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
-				expect(offlineMessageJa).not.toContain("This phone is not connected");
-				expect(offlineMessageJa).toContain(PHONE_OFFLINE_JA);
-				await choose("#language", "en");
+				// The strip says it first in the phone's language, then in
+				// English, and a screen reader hears it at once.
+				const strip = document.querySelector<HTMLElement>("#offline")!;
+				expect(strip.getAttribute("role")).toBe("alert");
+				expect(strip.querySelector("svg")).not.toBeNull();
+				const lines = Array.from(strip.querySelectorAll("p"));
+				expect(lines.map((p) => p.getAttribute("lang"))).toEqual(["ja", "en"]);
+				expect(lines[0].textContent).toContain(PHONE_OFFLINE_JA);
+				expect(lines[1].textContent).toContain("This phone is not connected to the church WiFi");
+
+				// Every tile is grey with no status, and the last Channel keeps
+				// its outline. Nothing claims a Channel is not Live.
+				expect(tiles().map(stateOf).every((state) => state === "none")).toBe(true);
+				expect(tiles().map(markOf).every((word) => word === "")).toBe(true);
+				expect(tile(OFFLINE_CHANNEL).getAttribute("aria-pressed")).toBe("true");
+				expect(tile(OFFLINE_CHANNEL).className).toContain("border-[3px]");
+				expect(document.body.textContent).not.toContain("Not live");
+				expect(document.body.textContent).not.toContain("Waiting");
 
 				// Rejoining the network must recover on its own, with no tap.
 				// The Channel here is idle, so the page moves to the other
@@ -663,10 +671,11 @@ describe("the Listen Page and the Broadcast Page", () => {
 					60000,
 					"the page to recover on its own once the network returns",
 				);
-				const recovered = document.querySelector<HTMLElement>("#status")!.textContent ?? "";
-				expect(recovered).toContain("The translation has not started yet.");
+				await waitFor(() => document.querySelector("#offline") === null, 15000, "the strip to go");
+				expect(stateOf(OFFLINE_CHANNEL)).toBe("waiting");
 			} finally {
 				globalThis.fetch = real;
+				restoreLanguages();
 			}
 		},
 		120000,
@@ -852,9 +861,13 @@ describe("the Listen Page and the Broadcast Page", () => {
 		"a re-render never restarts the Listen Page's retry timers or polls, and never replaces its <audio> element",
 		async () => {
 			const tracked = trackFetches();
+			// Mandarin flips between Live and not Live on every answer, so the
+			// grid re-orders and re-draws on every round of the list poll, on
+			// top of the clock re-drawing it every second.
+			let flip = false;
+			const restore = standInFor((channel) => (channel === "mandarin" ? ((flip = !flip), flip ? 200 : 404) : "real"));
 			try {
 				await openListenPage();
-				await choose("#language", "en");
 				const player = document.querySelector<HTMLAudioElement>("#player")!;
 				await tapChannel(IDLE_CHANNEL);
 				await waitFor(
@@ -863,19 +876,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 					"the page to say the translation has not started",
 				);
 
-				// Re-render the page many times while it counts down, by changing
-				// the language back and forth. The schedule carries on exactly as
-				// it would have.
-				const counted = waitsCountedDown(3, 30000);
-				const listPolls = () => tracked.requests.filter((url) => url.includes(`/hls/${UNOCCUPIED_CHANNEL_FOR_HISTORY}/index.m3u8`)).length;
+				// The schedule carries on exactly as it would have.
+				const listPolls = () => tracked.requests.filter((url) => url.includes("/hls/english/index.m3u8")).length;
 				const pollsBefore = listPolls();
 				const started = Date.now();
-				for (let round = 0; round < 40; round += 1) {
-					await choose("#language", round % 2 === 0 ? "ja" : "en");
-					await new Promise((resolve) => setTimeout(resolve, 100));
-				}
+				expect((await waitsCountedDown(3, 30000)).join(",")).toBe("2,4,8");
 				const seconds = (Date.now() - started) / 1000;
-				expect((await counted).join(",")).toBe("2,4,8");
 
 				// The list poll runs once every LIST_POLL (3) seconds, however
 				// often the page draws. One round more is allowed for the edges.
@@ -884,9 +890,10 @@ describe("the Listen Page and the Broadcast Page", () => {
 				// The same <audio> element, through the whole scenario.
 				expect(document.querySelector("#player")).toBe(player);
 				await tapChannel(OFFLINE_CHANNEL);
-				await choose("#language", "ja");
+				await settle();
 				expect(document.querySelector("#player")).toBe(player);
 			} finally {
+				restore();
 				tracked.restore();
 			}
 		},
@@ -923,25 +930,42 @@ describe("the Listen Page and the Broadcast Page", () => {
 });
 
 
-// --- Listen Page: Live Channels first (issue #32) ---------------------------
+// --- Listen Page: the grid of Channel tiles and the logo band (#41, #39) ----
 //
-// A Listener who opens the page sees the Channels that are Live at the top and
-// the rest in a collapsed section. Every assertion below is about what is on
-// the screen: which Channel is in which section, in what order, with what
-// words. Liveness is made real with the ffmpeg test tone where it can be, and
-// answered by a stand-in for the one case a tone cannot make (a 5xx, and a
+// A Listener who opens the page sees the church's logo, then every Channel in
+// a grid of two columns, Live Channels first. Every assertion below is about
+// what is on the screen: which tile is where, in what state, with what mark
+// and word. Liveness is made real with the ffmpeg test tone where it can be,
+// and answered by a stand-in for the cases a tone cannot make (a 5xx, and a
 // phone that cannot reach the server at all).
 
 const LIVE_FIRST_TONE = "mediastreaming-page-ui-live-first-tone";
 
-function idsIn(selector: string): string[] {
-	return Array.from(document.querySelectorAll<HTMLButtonElement>(`${selector} button`)).map((b) => b.dataset.channel!);
+// The tiles' Channel ids, in the order the grid shows them.
+function tiles(): string[] {
+	return Array.from(document.querySelectorAll<HTMLButtonElement>("#channels button")).map((b) => b.dataset.channel!);
+}
+function tile(channel: string): HTMLButtonElement {
+	const found = document.querySelector<HTMLButtonElement>(`#channels button[data-channel="${channel}"]`);
+	if (!found) throw new Error(`no tile for ${channel}`);
+	return found;
+}
+const stateOf = (channel: string): string => tile(channel).dataset.state ?? "";
+const markOf = (channel: string): string => tile(channel).querySelector("[data-mark]")!.textContent?.trim() ?? "";
+const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
+
+// The languages the phone reports, for one scenario. Returns the undo.
+function phoneLanguages(languages: string[]): () => void {
+	Object.defineProperty(window.navigator, "languages", { configurable: true, get: () => languages });
+	return () => {
+		delete (window.navigator as unknown as Record<string, unknown>).languages;
+	};
 }
 
-const liveSection = (): string[] => idsIn("#liveChannels");
-const collapsedSection = (): string[] => idsIn("#notLiveChannels");
-const text = (selector: string): string => document.querySelector<HTMLElement>(selector)!.textContent?.trim() ?? "";
-const sectionIsOpen = (): boolean => document.querySelector<HTMLDetailsElement>("#otherChannels")!.open;
+// A first visit: this phone has heard no Channel yet.
+function forgetHeardLanguage(): void {
+	localStorage.removeItem("listen.heardLanguage");
+}
 
 // Answer the playlist of the named Channels as Live (200), another with a
 // status, and the rest as the real server would. `answer` is read on every
@@ -963,7 +987,30 @@ function standInFor(answer: (channel: string) => number | "unreachable" | "real"
 	};
 }
 
-describe("the Listen Page shows Live Channels first", () => {
+// Answer GET /branding.json with `answer`: a document, a status, or no answer.
+function brandingAnswers(answer: object | number | "unreachable"): () => void {
+	const real = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		if (new URL(raw, location.href).pathname === "/branding.json") {
+			if (answer === "unreachable") throw new TypeError("network request failed (simulated)");
+			if (typeof answer === "number") return new Response("", { status: answer });
+			return new Response(JSON.stringify(answer), { status: 200, headers: { "Content-Type": "application/json" } });
+		}
+		return real(input as any, init);
+	}) as typeof fetch;
+	return () => {
+		globalThis.fetch = real;
+	};
+}
+
+// The logo band is drawn once /branding.json has answered. A scenario that
+// expects no band waits for the Channel List and a moment more first.
+async function bandSettled(): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, 500));
+}
+
+describe("the Listen Page is a grid of Channel tiles", () => {
 	beforeAll(async () => {
 		await bringUpTestStack();
 	}, 120000);
@@ -978,91 +1025,149 @@ describe("the Listen Page shows Live Channels first", () => {
 	});
 
 	test(
-		"with nothing Live, the page says so and keeps every Channel in the collapsed section, in Channel List order",
+		"with nothing Live, every tile says Not live, in Channel List order",
 		async () => {
 			await openListenPage();
-			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message");
+			await waitFor(() => tiles().every((id) => stateOf(id) === "notLive"), 15000, "every tile to be not Live");
 
-			expect(text("#noneLive")).toContain("No translation has started yet");
-			expect(liveSection()).toEqual([]);
-			expect(collapsedSection().join(",")).toBe(CHANNEL_LIST);
-			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (6)");
-			// Collapsed until a Listener opens it.
-			expect(sectionIsOpen()).toBe(false);
-
-			// The same words in the Listener's own language.
-			await choose("#language", "ja");
-			expect(text("#noneLive")).not.toContain("No translation has started yet");
-			expect(text("#noneLive")).not.toBe("");
-			expect(text("#otherChannelsLabel")).not.toContain("Not broadcasting yet");
-			expect(text("#otherChannelsLabel")).toContain("6");
+			expect(tiles().join(",")).toBe(CHANNEL_LIST);
+			// Nothing but the word: no mark, and never "Offline" for a Channel.
+			expect(markOf("english")).toBe("Not live");
+			expect(tile("english").querySelector("[data-mark] svg, [data-mark] span")).toBeNull();
+			expect(document.body.textContent).not.toContain("Offline");
+			expect(document.querySelector("#offline")).toBeNull();
 		},
 		60000,
 	);
 
 	test(
-		"a Channel moves to the top when it goes Live, with no reload, and a Listener who tapped it keeps their place when it stops",
+		"each state has its mark and its word, and the word is in the tile's accessible name",
+		async () => {
+			const restore = standInFor((channel) => (channel === "mandarin" || channel === "japanese" ? 200 : 404));
+			try {
+				await openListenPage();
+				await waitFor(() => stateOf("mandarin") === "live", 15000, "mandarin to be Live");
+
+				// Live: a pulsing dot and "Live", and a green border.
+				expect(markOf("mandarin")).toBe("Live");
+				const dot = tile("mandarin").querySelector<HTMLElement>("[data-mark] .listen-live-dot")!;
+				expect(dot.getAttribute("aria-hidden")).toBe("true");
+				expect(tile("mandarin").className).toContain("border-[#22a05a]");
+				// Not live: "Not live", and a grey border.
+				expect(markOf("english")).toBe("Not live");
+				expect(tile("english").className).toContain("border-[#d1d5db]");
+
+				// Tapped and not Live yet: a clock and "Waiting".
+				await tapChannel("cantonese");
+				await waitFor(() => stateOf("cantonese") === "waiting", 15000, "cantonese to be waiting");
+				expect(markOf("cantonese")).toBe("Waiting");
+				expect(tile("cantonese").getAttribute("aria-pressed")).toBe("true");
+
+				// Playing: moving bars and "Playing", and a thicker green border.
+				await tapChannel("japanese");
+				await waitFor(() => stateOf("japanese") === "playing", 15000, "japanese to play");
+				expect(markOf("japanese")).toBe("Playing");
+				expect(tile("japanese").querySelectorAll("[data-mark] .listen-bar").length).toBe(3);
+				expect(tile("japanese").className).toContain("border-[3px]");
+				expect(tile("japanese").getAttribute("aria-pressed")).toBe("true");
+				expect(tile("cantonese").getAttribute("aria-pressed")).toBe("false");
+				expect(stateOf("cantonese")).toBe("notLive");
+
+				// A screen reader reads the tile's text, and every mark's picture
+				// is hidden from it, so the name it hears is the two names and the
+				// word. The chosen tile's changes are also said aloud.
+				for (const id of tiles()) {
+					for (const svg of Array.from(tile(id).querySelectorAll("svg"))) {
+						expect(svg.getAttribute("aria-hidden")).toBe("true");
+					}
+				}
+				expect(tile("japanese").textContent).toContain("日本語");
+				expect(tile("japanese").textContent).toContain("Japanese");
+				expect(tile("japanese").textContent).toContain("Playing");
+				const status = document.querySelector<HTMLElement>("#status")!;
+				expect(status.getAttribute("aria-live")).toBe("polite");
+				expect(status.textContent).toContain("Playing");
+				expect(status.textContent).toContain("日本語");
+			} finally {
+				restore();
+			}
+		},
+		60000,
+	);
+
+	test("the marks stop moving for a Listener who asks for less motion, and dark mode follows the phone", () => {
+		// HappyDOM runs no CSS, so this reads the stylesheet the build bundles:
+		// both animations end under prefers-reduced-motion.
+		const css = readFileSync(`${ROOT}/web/shared/styles.css`, "utf8");
+		const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
+		expect(reduced).toContain(".listen-live-dot");
+		expect(reduced).toContain(".listen-bar");
+		expect(reduced).toContain("animation: none");
+		// Tailwind's `dark:` variant is prefers-color-scheme unless the
+		// stylesheet replaces it with a class or a control. It does not.
+		expect(css).not.toContain("@custom-variant dark");
+		expect(css).toContain("@media (prefers-color-scheme: dark)");
+	});
+
+	test(
+		"a Channel moves to the front when it goes Live, with no reload, and a Listener who tapped it keeps their place when it stops",
 		async () => {
 			await openListenPage();
-			await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+			await waitFor(() => tiles().every((id) => stateOf(id) === "notLive"), 15000, "nothing Live first");
 
 			await docker(["rm", "-f", LIVE_FIRST_TONE]);
 			await startTone(LIVE_FIRST_TONE, "english", 90);
-			await waitFor(() => liveSection().join(",") === "english", 60000, "english to appear at the top");
+			await waitFor(() => tiles()[0] === "english", 60000, "english to move to the front");
+			expect(tiles().join(",")).toBe("english,mandarin,cantonese,tagalog,indonesian,japanese");
+			expect(stateOf("english")).toBe("live");
 
-			expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
-			expect(collapsedSection().join(",")).toBe("mandarin,cantonese,tagalog,indonesian,japanese");
-			expect(text("#otherChannelsLabel")).toBe("Not broadcasting yet (5)");
-
-			// A Channel in the collapsed section can still be tapped. The
-			// Listener then waits for it exactly as before.
+			// A Channel that is not Live can still be tapped. The Listener then
+			// waits for it exactly as before, and it stays where it was.
 			await tapChannel("japanese");
-			await waitFor(
-				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
-				30000,
-				"the existing not-broadcasting wait for a collapsed Channel",
-			);
-			expect(collapsedSection()).toContain("japanese");
+			await waitFor(() => stateOf("japanese") === "waiting", 30000, "japanese to wait");
+			expect(tiles().at(-1)).toBe("japanese");
 
 			// Choosing the Live Channel pins it. Its Interpreter dropping must
 			// not move it away from under the Listener's thumb.
 			await tapChannel("english");
-			await waitFor(() => ["playing", "blocked"].includes(document.querySelector<HTMLElement>("#status")!.dataset.state!), 30000, "english to connect");
+			await waitFor(() => ["playing", "live"].includes(stateOf("english")), 30000, "english to connect");
 			await docker(["rm", "-f", LIVE_FIRST_TONE]);
 			await waitFor(
 				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
 				60000,
-				"the existing not-broadcasting message once the Interpreter dropped",
+				"the not-broadcasting wait once the Interpreter dropped",
 			);
 			// Wait past one more poll of the list, then check nothing moved.
 			await new Promise((resolve) => setTimeout(resolve, 7000));
-			expect(liveSection()).toEqual(["english"]);
+			expect(tiles()[0]).toBe("english");
+			expect(stateOf("english")).toBe("waiting");
 		},
 		240000,
 	);
 
 	test(
-		"a 5xx counts as not Live, and a phone that cannot reach the server leaves the list as it was",
+		"a 5xx counts as not Live, and a phone that cannot reach the server shows the strip and keeps the order",
 		async () => {
-			let say: Record<string, number | "unreachable"> = { mandarin: 200, tagalog: 200 };
-			const restore = standInFor((channel) => say[channel] ?? 404);
+			let say: (channel: string) => number | "unreachable" = (channel) => (channel === "mandarin" || channel === "tagalog" ? 200 : 404);
+			const restore = standInFor((channel) => say(channel));
 			try {
 				await openListenPage();
-				await waitFor(() => liveSection().join(",") === "mandarin,tagalog", 15000, "two Live Channels at the top");
+				await waitFor(() => tiles().slice(0, 2).join(",") === "mandarin,tagalog", 15000, "two Live Channels first");
 				// Order follows the Channel List, not the order they answered.
-				expect(collapsedSection().join(",")).toBe("cantonese,english,indonesian,japanese");
+				expect(tiles().join(",")).toBe("mandarin,tagalog,cantonese,english,indonesian,japanese");
 
-				// The phone loses the network: nothing moves.
-				say = { mandarin: "unreachable", tagalog: "unreachable" };
-				await new Promise((resolve) => setTimeout(resolve, 7000));
-				expect(liveSection().join(",")).toBe("mandarin,tagalog");
-				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
+				// The phone loses the network: the strip, no status on any tile,
+				// and nothing moves.
+				say = () => "unreachable";
+				await waitFor(() => document.querySelector("#offline") !== null, 15000, "the phone-offline strip");
+				expect(tiles().join(",")).toBe("mandarin,tagalog,cantonese,english,indonesian,japanese");
+				expect(tiles().every((id) => stateOf(id) === "none")).toBe(true);
 
 				// MediaMTX is down behind Caddy: Listeners see "not Live", not
-				// "the server is down".
-				say = { mandarin: 502, tagalog: 200 };
-				await waitFor(() => liveSection().join(",") === "tagalog", 15000, "a 502 to count as not Live");
-				expect(collapsedSection()).toContain("mandarin");
+				// "the server is down", and not the phone-offline strip either.
+				say = (channel) => (channel === "mandarin" ? 502 : channel === "tagalog" ? 200 : 404);
+				await waitFor(() => tiles()[0] === "tagalog" && stateOf("mandarin") === "notLive", 15000, "a 502 to count as not Live");
+				expect(document.querySelector("#offline")).toBeNull();
 				expect(document.body.textContent?.toLowerCase()).not.toContain("server");
 			} finally {
 				restore();
@@ -1072,21 +1177,21 @@ describe("the Listen Page shows Live Channels first", () => {
 	);
 
 	test(
-		"a phone that is offline when the page opens does not claim that no translation has started",
+		"a phone that is offline when the page opens shows the strip, and never claims that a Channel is not Live",
 		async () => {
+			forgetHeardLanguage();
 			let say: "unreachable" | number = "unreachable";
 			const restore = standInFor(() => say);
 			try {
 				await openListenPage();
-				// Long enough for the first ask and one more poll.
-				await new Promise((resolve) => setTimeout(resolve, 5000));
-				expect(document.querySelector<HTMLElement>("#noneLive")!.hidden).toBe(true);
-				expect(document.querySelector<HTMLElement>("#otherChannels")!.hidden).toBe(true);
+				await waitFor(() => document.querySelector("#offline") !== null, 15000, "the phone-offline strip");
+				expect(tiles().every((id) => stateOf(id) === "none")).toBe(true);
+				expect(document.body.textContent).not.toContain("Not live");
 
 				// The network returns and the server says nothing is Live.
 				say = 404;
-				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the no-translation message once the server answered");
-				expect(text("#noneLive")).toContain("No translation has started yet");
+				await waitFor(() => document.querySelector("#offline") === null, 15000, "the strip to go once the server answered");
+				expect(tiles().every((id) => stateOf(id) === "notLive")).toBe(true);
 			} finally {
 				restore();
 			}
@@ -1095,30 +1200,129 @@ describe("the Listen Page shows Live Channels first", () => {
 	);
 
 	test(
-		"tapping the same Channel again, after it went Live, puts it in the Live section",
+		"a Channel List that answers with an error status is the server, not the phone: no offline strip, and the page asks again",
+		async () => {
+			// The server answered, so the phone reached it. A 500 from
+			// /channels.json is the server's fault, and the strip, which tells
+			// the Listener to check their WiFi, would send them the wrong way.
+			let failuresLeft = 2;
+			let asked = 0;
+			const real = globalThis.fetch;
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (new URL(raw, location.href).pathname === "/channels.json") {
+					asked += 1;
+					if (failuresLeft > 0) {
+						failuresLeft -= 1;
+						return new Response("", { status: 500 });
+					}
+				}
+				return real(input as any, init);
+			}) as typeof fetch;
+			try {
+				window.happyDOM.setURL(`${LISTEN_ORIGIN}/`);
+				unmountPage = mountListenPage(newContainer());
+				await waitFor(() => asked >= 1, 15000, "the first ask for the Channel List");
+				// Past the first answer, and before the clock asks again.
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				expect(document.querySelector("#offline")).toBeNull();
+
+				// The clock asks again, and once the list answers the grid is drawn.
+				// The strip must not show at any moment on the way.
+				let sawStrip = false;
+				await waitFor(
+					() => {
+						if (document.querySelector("#offline") !== null) sawStrip = true;
+						return document.querySelectorAll("#channels button").length > 0;
+					},
+					20000,
+					"the grid once the list answers",
+				);
+				expect(sawStrip).toBe(false);
+				expect(asked).toBeGreaterThanOrEqual(3);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		60000,
+	);
+
+	test(
+		"the phone-offline message comes first in the language of the last Channel this phone heard, now and on the next visit",
+		async () => {
+			forgetHeardLanguage();
+			const restoreLanguages = phoneLanguages(["ja-JP"]);
+			let say: "unreachable" | number = 404;
+			const restore = standInFor((channel) => (say === "unreachable" ? say : channel === "tagalog" ? 200 : say));
+			try {
+				await openListenPage();
+				await tapChannel("tagalog");
+				await waitFor(() => stateOf("tagalog") === "playing", 15000, "tagalog to play");
+
+				say = "unreachable";
+				await waitFor(() => document.querySelector("#offline") !== null, 30000, "the phone-offline strip");
+				const langs = () => Array.from(document.querySelectorAll("#offline p")).map((p) => p.getAttribute("lang"));
+				expect(langs()).toEqual(["tl", "en"]);
+
+				// The next visit, still offline: Tagalog first, not the phone's
+				// Japanese.
+				await openListenPage();
+				await waitFor(() => document.querySelector("#offline") !== null, 15000, "the strip on the next visit");
+				expect(langs()).toEqual(["tl", "en"]);
+			} finally {
+				restore();
+				restoreLanguages();
+				forgetHeardLanguage();
+			}
+		},
+		90000,
+	);
+
+	test(
+		"a phone in English shows the phone-offline message once",
+		async () => {
+			forgetHeardLanguage();
+			const restoreLanguages = phoneLanguages(["de-DE"]);
+			const restore = standInFor(() => "unreachable");
+			try {
+				await openListenPage();
+				await waitFor(() => document.querySelector("#offline") !== null, 15000, "the phone-offline strip");
+				const lines = Array.from(document.querySelectorAll("#offline p"));
+				expect(lines.map((p) => p.getAttribute("lang"))).toEqual(["en"]);
+			} finally {
+				restore();
+				restoreLanguages();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"tapping the same Channel again, after it went Live, moves it to the front",
 		async () => {
 			let english = 404;
 			const restore = standInFor((channel) => (channel === "english" ? english : 404));
 			try {
 				await openListenPage();
-				await waitFor(() => !document.querySelector<HTMLElement>("#noneLive")!.hidden, 15000, "the empty state first");
+				await waitFor(() => tiles().every((id) => stateOf(id) === "notLive"), 15000, "nothing Live first");
 				await tapChannel("english");
 				await waitFor(
 					() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
 					30000,
 					"the not-broadcasting wait",
 				);
-				expect(collapsedSection()).toContain("english");
+				expect(tiles().indexOf("english")).toBe(2);
 
 				// The Channel goes Live. The chosen Channel stays where it was
 				// pinned, as before.
 				english = 200;
 				await new Promise((resolve) => setTimeout(resolve, 7000));
+				expect(tiles().indexOf("english")).toBe(2);
 
-				// The same tap again is a fresh choice: it takes its section
-				// from what the page last heard.
-				await tapChannel("english");
-				expect(liveSection()).toContain("english");
+				// Another Channel, then the same one again: a fresh choice takes
+				// its place from what the page last heard.
+				await tapChannel("mandarin");
+				expect(tiles()[0]).toBe("english");
 			} finally {
 				restore();
 			}
@@ -1127,31 +1331,110 @@ describe("the Listen Page shows Live Channels first", () => {
 	);
 
 	test(
-		"the page polls the list only while the list is on screen",
+		"a Channel named in the address is chosen, and the grid still asks about every Channel",
 		async () => {
 			const tracked = trackFetches();
 			try {
 				await openListenPage("?channel=mandarin");
-				expect(document.querySelector<HTMLDivElement>("#channelListSection")!.hidden).toBe(true);
-				// Long enough for several list polls, were any being made.
-				await new Promise((resolve) => setTimeout(resolve, 8000));
-				const polled = new Set(
-					tracked.requests.filter((url) => url.includes("/index.m3u8")).map((url) => new URL(url).pathname),
-				);
-				expect(Array.from(polled)).toEqual(["/hls/mandarin/index.m3u8"]);
-
-				// Revealing the list starts polling every Channel again.
-				await click("#chooseDifferent");
+				expect(tile("mandarin").getAttribute("aria-pressed")).toBe("true");
 				await waitFor(
 					() => CHANNEL_LIST.split(",").every((id) => tracked.requests.some((url) => url.includes(`/hls/${id}/index.m3u8`))),
 					15000,
-					"every Channel to be polled once the list is visible",
+					"every Channel to be polled",
 				);
 			} finally {
 				tracked.restore();
 			}
 		},
 		60000,
+	);
+
+	// --- the logo band (#39) -------------------------------------------------
+
+	test(
+		"the logo band shows the church's logo, with its dark logo for a phone in dark mode",
+		async () => {
+			// The test stack serves test/branding/: logo.svg and logo-dark.svg.
+			const served = (await (await rawFetchWithTimeout(`${LISTEN}/branding.json`, 5000))!.json()) as { churchName: string };
+			await openListenPage();
+			await waitFor(() => document.querySelector("#logoBand") !== null, 15000, "the logo band");
+
+			const band = document.querySelector<HTMLElement>("#logoBand")!;
+			// Above the grid.
+			expect(band.compareDocumentPosition(document.querySelector("#channels")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+			const source = band.querySelector("picture source")!;
+			expect(source.getAttribute("media")).toBe("(prefers-color-scheme: dark)");
+			expect(source.getAttribute("srcset")).toBe("/branding/logo-dark.svg");
+			const img = band.querySelector("picture img")!;
+			expect(img.getAttribute("src")).toBe("/branding/logo.svg");
+			// The church's name is the logo's alt text, exactly, quotes and all.
+			expect(img.getAttribute("alt")).toBe(served.churchName);
+			expect(img.getAttribute("alt")).toContain('"Church"');
+			expect(img.getAttribute("alt")).toContain("恩典堂");
+		},
+		30000,
+	);
+
+	test(
+		"with no dark logo, the light logo sits on a light tile, and no dark source is offered",
+		async () => {
+			const restore = brandingAnswers({ churchName: "", logo: "/branding/logo.png", logoDark: null });
+			try {
+				await openListenPage();
+				await waitFor(() => document.querySelector("#logoBand") !== null, 15000, "the logo band");
+				const band = document.querySelector<HTMLElement>("#logoBand")!;
+				expect(band.querySelector("picture, source")).toBeNull();
+				const img = band.querySelector("[data-logo-tile] img")!;
+				expect(img.getAttribute("src")).toBe("/branding/logo.png");
+				expect(band.querySelector("[data-logo-tile]")!.className).toContain("bg-white");
+				// An empty church name makes the logo decoration.
+				expect(img.getAttribute("alt")).toBe("");
+			} finally {
+				restore();
+			}
+		},
+		30000,
+	);
+
+	for (const [what, answer] of [
+		["no logo", { churchName: "Grace", logo: null, logoDark: null }],
+		["a branding document that is not there", 404],
+		["a branding request that fails", "unreachable"],
+	] as const) {
+		test(
+			`${what} means no band, and the page still works`,
+			async () => {
+				const restore = brandingAnswers(answer);
+				try {
+					await openListenPage();
+					await bandSettled();
+					expect(document.querySelector("#logoBand")).toBeNull();
+					expect(document.querySelector("img")).toBeNull();
+					expect(tiles().join(",")).toBe(CHANNEL_LIST);
+					// A missing logo is not this phone being offline.
+					expect(document.querySelector("#offline")).toBeNull();
+				} finally {
+					restore();
+				}
+			},
+			30000,
+		);
+	}
+
+	test(
+		"the Broadcast Page shows no logo",
+		async () => {
+			const tracked = trackFetches();
+			try {
+				await openBroadcastPage();
+				await bandSettled();
+				expect(document.querySelector("#logoBand, img")).toBeNull();
+				expect(tracked.requests.some((url) => url.includes("/branding"))).toBe(false);
+			} finally {
+				tracked.restore();
+			}
+		},
+		30000,
 	);
 });
 

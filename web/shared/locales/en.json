@@ -26,19 +26,5 @@
   "broadcastMuteHeard": "You are heard. Tap to mute.",
   "broadcastStatusMuted": "You are live and muted. The congregation cannot hear you yet. Tap the button to unmute.",
   "broadcastMutedSpeech": "You are muted. The congregation cannot hear you.",
-  "listenPageTitle": "Listen",
-  "listenHeading": "Listen to the translation",
-  "chooseChannel": "Choose your language",
-  "listenIdle": "Choose your language to start listening.",
-  "connecting": "Starting the audio.",
-  "nowListening": "You are listening to {channel}.",
-  "tapToListen": "{channel} is ready. Tap to listen.",
-  "tapToListenButton": "Tap to listen",
-  "chooseDifferentLanguage": "Choose a different language",
-  "notBroadcasting": "The translation has not started yet. This page keeps trying.",
-  "phoneOffline": "This phone is not connected to the church WiFi. Join the WiFi again to hear the translation.",
-  "retryIn": "Trying again in {seconds} seconds.",
-  "retryNow": "Try now",
-  "listenNoneLive": "No translation has started yet. A language appears here when its interpreter connects.",
-  "listenNotLiveSection": "Not broadcasting yet ({count})"
+  "phoneOffline": "This phone is not connected to the church WiFi. Join the WiFi again to hear the translation."
 }

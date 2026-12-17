@@ -124,7 +124,8 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
   beside it; then the Channel goes into `web/listen/channels.json`, whose `language` field
-  names the interface language the Listen Page switches to when somebody taps it. Nothing
+  is the `lang` of the Channel's own name on its tile, and the language the Listen Page's
+  phone-offline message is shown in once that Channel has played on a phone. Nothing
   enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
   steps.
 - **`channels.json` is served on both origins from its one copy**, by a `handle` route in
@@ -156,6 +157,11 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   The test overlay mounts `test/branding/` (a sample logo, never a real church's) at the
   same target, so it replaces the production mount; `test/stack.test.ts` sets
   `TEST_BRANDING_DIR` to try a missing folder, a PNG-only folder and a dark-only folder.
+  The page draws the band above the grid: a `<picture>` with a
+  `(prefers-color-scheme: dark)` source only when `logoDark` is not `null`, and otherwise
+  the light logo alone on a light tile, so it reads on the dark band too. A failed or
+  non-`200` fetch of `/branding.json` is no band, never an error. `test/page-ui.test.ts`
+  covers each case, against the real sample logos and a stand-in for the rest.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -199,7 +205,7 @@ Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script 
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
-| `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: Channel List rendering, the retry schedule, the two failure states, address-bar/history behavior |
+| `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior |
 
 See ADR 0007 for why the browser-driving seam is two files instead of one, and
 `docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md`'s "Consequences" for real
@@ -378,15 +384,15 @@ Four things about it are worth knowing before changing it:
 - **Kicking is not a feature, anywhere.** No override, no force, no management panel, no
   control that ends somebody else's session. If it is ever wanted it gets its own ADR.
 
-**The Listen Page is built.** `web/listen/` holds it, and it shares `web/shared/` with the
-Broadcast Page, so a message both pages show is worded once and a translator works once. A
-Listener opens one plain-HTTP address, taps their language, and hears the translation;
-`test/page.test.ts` drives a real browser and proves audio actually plays; `test/page-ui.test.ts`
-proves that both failure states are distinguishable and that the retry schedule is what
-this file says — see ADR 0007 for why audio playback and everything else split across two
-files.
+**The Listen Page is built.** `web/listen/` holds it. It is a logo band (#39), then all six
+Channels in a grid of two columns (#41), and as little text as possible: no heading, no
+language control, no welcome text. A Listener opens one plain-HTTP address, taps the tile
+of their language, and hears the translation; `test/page.test.ts` drives a real browser and
+proves audio actually plays; `test/page-ui.test.ts` proves the order, the pin, each tile's
+state, the phone-offline strip, the logo band and the retry schedule — see ADR 0007 for why
+audio playback and everything else split across two files.
 
-Six things about it are worth knowing before changing it:
+Eight things about it are worth knowing before changing it:
 
 - **It plays `<channel>-aac`, and reads liveness from `<channel>`.** Every Listener plays
   the AAC encoding on every device (ADR 0006); a Channel is Live when an Interpreter is
@@ -399,29 +405,44 @@ Six things about it are worth knowing before changing it:
   imported and bundled by Vite as its own chunk. It is still served only from the
   building's own Caddy, never a CDN. It is loaded only when the browser cannot play the
   playlist itself, so an iPhone never fetches it.
+- **Each tile is one state, with a mark and one short English word** (`tileState()` and
+  `MARK_WORD` in `listen-controller.ts`): a pulsing dot and "Live"; moving bars and
+  "Playing" (the chosen Channel sounding); a clock and "Waiting" (tapped, not Live yet);
+  nothing and "Not live". Never "Offline" for a Channel. Every tile has the same grey
+  background in light and dark mode; a Live tile has a green border, the playing tile a
+  thicker one, and the rest a grey one. Green and grey, never red: a Channel that is not
+  Live is not a fault, and green and grey stay distinct for colour-blind Listeners. The
+  word is in the tile's text, so a screen reader says it, and a polite `aria-live`
+  `#status` says the chosen tile's state as it changes. The animations stop under
+  `prefers-reduced-motion`. Dark mode is Tailwind's `dark:` variant, which follows the
+  phone's setting; there is no control.
+- **The page translates one message: the phone-offline message.** The marks' words are
+  English only and are not in the catalogues. The strip under the logo band — red, a
+  crossed-out Wi-Fi symbol, `role="alert"` — shows the message first in the language of
+  the last Channel this phone heard (kept in `localStorage`), or on a first visit the
+  phone's own language if it is one of the six, then in English (once, when that is
+  English). It shows only when a request got no answer at all; while it shows, every tile
+  is grey with no status and the chosen tile keeps a dark outline.
 - **The two failure states are told apart by their causes.** "Not broadcasting" is the
-  server answering that the Channel is not Live. "This phone is offline" is the request not
-  reaching the server at all. They call for opposite responses, so the page must never
-  report one when it means the other, and must never merge them. Note that "has not
-  started" and "has dropped" are the same 404 and cannot be told apart; ADR 0004.
+  server answering that the Channel is not Live: the tile says "Waiting". "This phone is
+  offline" is the request not reaching the server at all: the strip. They call for opposite
+  responses, so the page must never show one when it means the other, and must never merge
+  them. Note that "has not started" and "has dropped" are the same 404 and cannot be told
+  apart; ADR 0004.
 - **The retry schedule is 2s → 4s → 8s → 15s, held at 15s, for as long as the page is
-  open.** A manual retry resets it to 2s, because a tap means somebody is watching and
-  expects the next attempt to be prompt. `test/page-ui.test.ts` asserts those numbers, so
-  the spec and the code cannot drift apart.
-
-- **Live Channels are listed first; the rest sit in a collapsed `<details>` labelled with
-  their count.** While the Channel List is visible the page asks `/hls/<channel>/index.m3u8`
-  for all six Channels every `LIST_POLL` (3) seconds. A `200` is Live and any other status,
-  a `5xx` included, is not Live: Listeners have no "server down" state. A request that gets
-  no answer leaves that Channel where it was. When the list is hidden (a link that named a
-  Channel) only that Channel is polled. The chosen Channel is **pinned** to the section it
-  was in when chosen, so the screen does not move under a Listener; its "Not broadcasting"
-  message and retry schedule are unchanged. Each section keeps Channel List order. Liveness
-  still comes from the Channel's own path, never from `-aac`.
-
-Choosing a Channel is choosing a language, so a tap also puts the page into that Channel's
-language. The tag comes from `channels.json`, which keeps the Channel List the only list.
-An explicit choice from the language control wins from then on.
+  open.** A tap on the chosen tile again resets it to 2s, because a tap means somebody is
+  watching and expects the next attempt to be prompt. The numbers are published on
+  `#status` (`data-delay`, `data-remaining`), not shown. `test/page-ui.test.ts` asserts
+  them, so the spec and the code cannot drift apart.
+- **Live Channels come first, then the rest, each in Channel List order.** The page asks
+  `/hls/<channel>/index.m3u8` for all six Channels every `LIST_POLL` (3) seconds. A `200` is
+  Live and any other status, a `5xx` included, is not Live: Listeners have no "server down"
+  state. A request that gets no answer leaves that Channel where it was. The chosen Channel
+  is **pinned** to where it was when chosen, so the grid does not move under a Listener,
+  until they choose another. A Channel named in the address (`?channel=<id>`) is chosen as
+  if tapped, in the same grid. Every tap goes through `ListenController.tap()`: a tap on
+  the chosen tile while the browser refused to start its sound starts it, and any other tap
+  chooses that Channel. Ticket #29 owns what a tap means; keep the tile calling `tap()`.
 
 **OBS is a debugging tool here, not a production publisher** (settled; ADR 0002). It has
 no audio-only output mode, so its WHIP output always carries a video track. That makes it

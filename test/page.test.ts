@@ -233,8 +233,17 @@ async function choose(view: Bun.WebView, selector: string, value: string): Promi
 	if (!chosen) throw new Error(`could not choose ${value} in ${selector}`);
 }
 
+function tileSelector(channel: string): string {
+	return `#channels button[data-channel="${channel}"]`;
+}
+
+// What a Channel's tile shows: live, playing, waiting, notLive or none.
+function tileState(channel: string): string {
+	return `document.querySelector('${tileSelector(channel)}').dataset.state`;
+}
+
 function tapChannel(view: Bun.WebView, channel: string): Promise<void> {
-	return untrustedClick(view, `#channels button[data-channel="${channel}"]`);
+	return untrustedClick(view, tileSelector(channel));
 }
 
 const LISTEN_MESSAGE = "document.querySelector('#status').textContent";
@@ -646,7 +655,6 @@ test(
 		const view = newView(defaultWsUrl);
 		try {
 			await openListenPage(view);
-			await choose(view, "#language", "en");
 			await tapChannel(view, STARTS_AND_STOPS_CHANNEL);
 
 			await waitFor(
@@ -666,8 +674,8 @@ test(
 				PLAYLIST_GOES,
 				"the page to say the translation stopped",
 			);
-			const message = await view.evaluate<string>(LISTEN_MESSAGE);
-			expect(message).toContain("The translation has not started yet.");
+			// The tile says it is waiting for its Interpreter, with a clock.
+			expect(await view.evaluate<string>(tileState(STARTS_AND_STOPS_CHANNEL))).toBe("waiting");
 		} finally {
 			view.close();
 		}
@@ -687,7 +695,6 @@ test(
 		const view = newView(strictWsUrl);
 		try {
 			await openListenPage(view);
-			await choose(view, "#language", "en");
 			await tapChannel(view, STALE_TAP_CHANNEL);
 
 			await waitFor(
@@ -708,7 +715,8 @@ test(
 			expect(await view.evaluate<string>("document.querySelector('#status').dataset.state")).toBe("blocked");
 			expect(await view.evaluate<boolean>("!document.querySelector('#player').paused")).toBe(false);
 
-			await trustedTap(view, "#tapToListen");
+			// One more real tap on the chosen tile starts it.
+			await trustedTap(view, tileSelector(STALE_TAP_CHANNEL));
 			expect(await audioIsPlaying(view, 10000)).toBe(true);
 		} finally {
 			await docker(["rm", "-f", `${TONE}-staletap`]);
@@ -733,9 +741,14 @@ test(
 		try {
 			await view.navigate(`${LISTEN_ORIGIN}/?channel=${HEARD_OTHER_CHANNEL}`);
 
-			await waitFor(view, "document.querySelector('#channelListSection').hidden === true", 30000, "the full Channel List to be skipped");
+			// The grid, with the named Channel already chosen.
+			await waitFor(
+				view,
+				`document.querySelector('${tileSelector(HEARD_OTHER_CHANNEL)}')?.getAttribute('aria-pressed') === 'true'`,
+				30000,
+				"the named Channel to be chosen",
+			);
 			expect(await view.evaluate<string>("location.search")).toBe(`?channel=${HEARD_OTHER_CHANNEL}`);
-			expect(await view.evaluate<string>("document.documentElement.lang")).toBe("tl");
 
 			await waitFor(
 				view,
@@ -743,16 +756,14 @@ test(
 				PLAYLIST_APPEARS,
 				"the page to reach the 'tap to listen' prompt",
 			);
-			const statusText = await view.evaluate<string>(LISTEN_MESSAGE);
-			expect(statusText).toContain("Pindutin para makinig");
+			// Live, and not sounding yet: the tile says Live.
+			expect(await view.evaluate<string>(tileState(HEARD_OTHER_CHANNEL))).toBe("live");
 
-			// One real tap, exactly as a Listener arriving by link would give it.
-			await trustedTap(view, "#tapToListen");
+			// One real tap on the tile, exactly as a Listener arriving by link
+			// would give it.
+			await trustedTap(view, tileSelector(HEARD_OTHER_CHANNEL));
 			expect(await audioIsPlaying(view, 10000)).toBe(true);
-
-			// The escape hatch must not touch the Channel or its playback.
-			await untrustedClick(view, "#chooseDifferent");
-			expect(await view.evaluate<boolean>("!document.querySelector('#channelListSection').hidden")).toBe(true);
+			expect(await view.evaluate<string>(tileState(HEARD_OTHER_CHANNEL))).toBe("playing");
 			expect(
 				await view.evaluate<string>(`document.querySelector('#channels button[data-channel="${HEARD_OTHER_CHANNEL}"]').getAttribute('aria-pressed')`),
 			).toBe("true");
