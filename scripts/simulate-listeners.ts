@@ -55,6 +55,8 @@ export interface ListenerStats {
 	playlists: number;
 	media: number;
 	bytes: number;
+	/** Seconds from this Listener's own start to its own stop, ramp excluded. */
+	activeSeconds: number;
 }
 
 export interface Totals {
@@ -87,7 +89,7 @@ export async function simulateListeners(options: LoadOptions): Promise<LoadRepor
 	const timeoutMs = options.requestTimeoutMs ?? 10_000;
 	const master = new URL(`/hls/${channel}-aac/index.m3u8`, base).href;
 
-	const stats: ListenerStats[] = Array.from({ length: listeners }, () => ({ playlists: 0, media: 0, bytes: 0 }));
+	const stats: ListenerStats[] = Array.from({ length: listeners }, () => ({ playlists: 0, media: 0, bytes: 0, activeSeconds: 0 }));
 	const failures: Failure[] = [];
 	const playlistMs: number[] = [];
 	const totals: Totals = { active: 0, requests: 0, failures: 0, bytes: 0 };
@@ -99,7 +101,8 @@ export async function simulateListeners(options: LoadOptions): Promise<LoadRepor
 
 	async function runListener(index: number): Promise<void> {
 		if (rampMs > 0 && listeners > 1) await sleep((rampMs * index) / (listeners - 1));
-		const stopAt = Date.now() + seconds * 1000;
+		const startedAt = Date.now();
+		const stopAt = startedAt + seconds * 1000;
 		const me = stats[index];
 		totals.active++;
 
@@ -177,11 +180,15 @@ export async function simulateListeners(options: LoadOptions): Promise<LoadRepor
 			if (!(error instanceof Stopped)) throw error;
 		} finally {
 			totals.active--;
+			me.activeSeconds = (Date.now() - startedAt) / 1000;
 		}
 	}
 
-	await Promise.all(Array.from({ length: listeners }, (_, i) => runListener(i)));
-	if (progress) clearInterval(progress);
+	try {
+		await Promise.all(Array.from({ length: listeners }, (_, i) => runListener(i)));
+	} finally {
+		if (progress) clearInterval(progress);
+	}
 
 	playlistMs.sort((a, b) => a - b);
 	return {
@@ -195,6 +202,19 @@ export async function simulateListeners(options: LoadOptions): Promise<LoadRepor
 			p95: percentile(playlistMs, 0.95),
 			max: playlistMs.at(-1) ?? 0,
 		},
+	};
+}
+
+// The traffic a run measured, in kbit/s. All Listeners together is every
+// byte over the whole run. Per Listener is the mean of each Listener's own
+// bytes over its own listening time: dividing by the whole run would count a
+// Listener that joined late in the ramp as idle before it joined.
+export function traffic(report: LoadReport): { allKbps: number; perListenerKbps: number } {
+	const kbps = (bytes: number, seconds: number): number => (seconds > 0 ? (bytes * 8) / 1000 / seconds : 0);
+	const each = report.listeners.map((l) => kbps(l.bytes, l.activeSeconds));
+	return {
+		allKbps: kbps(report.bytes, report.elapsedSeconds),
+		perListenerKbps: each.length > 0 ? each.reduce((a, b) => a + b, 0) / each.length : 0,
 	};
 }
 
@@ -303,15 +323,15 @@ if (import.meta.main) {
 	if (json) {
 		console.log(JSON.stringify(report, null, 2));
 	} else {
-		const kbps = (report.bytes * 8) / 1000 / report.elapsedSeconds;
+		const { allKbps, perListenerKbps } = traffic(report);
 		const starved = report.listeners.filter((l) => l.media < 2).length;
 		console.log(`Listeners:            ${report.listeners.length}`);
 		console.log(`elapsed:              ${report.elapsedSeconds.toFixed(1)} s`);
 		console.log(`requests:             ${report.requests}`);
 		console.log(`failures:             ${report.failures.length}`);
 		console.log(`Listeners with no audio: ${starved}`);
-		console.log(`traffic, all Listeners: ${kbps.toFixed(0)} kbit/s`);
-		console.log(`traffic, per Listener:  ${(kbps / report.listeners.length).toFixed(1)} kbit/s`);
+		console.log(`traffic, all Listeners: ${allKbps.toFixed(0)} kbit/s`);
+		console.log(`traffic, per Listener:  ${perListenerKbps.toFixed(1)} kbit/s`);
 		console.log(
 			`playlist reload ms:   p50 ${report.playlistMs.p50}  p95 ${report.playlistMs.p95}  max ${report.playlistMs.max}`,
 		);

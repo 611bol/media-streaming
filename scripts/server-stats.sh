@@ -10,8 +10,10 @@
 #
 # Columns:
 #   time         ISO-8601, UTC
-#   container    a container of this stack (the transcode's ffmpeg runs
-#                inside the mediamtx container, so its CPU is counted there)
+#   container    a container on this host. docker stats samples every
+#                running container on the host, not only this stack's, so
+#                read the mediamtx and caddy rows. The transcode's ffmpeg runs
+#                inside the mediamtx container, so its CPU is counted there.
 #   cpu_percent  docker stats CPU%. 100 means one full core.
 #   mem_mib      the container's memory use, in MiB
 #   host_load1   the host's 1-minute load average

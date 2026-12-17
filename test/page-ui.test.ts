@@ -113,7 +113,7 @@ async function bringUpTestStack(): Promise<void> {
 // getUserMedia, MediaStream, and the whole Web Audio API do not exist in
 // HappyDOM at all — not a fidelity question the way the History API is
 // (ADR 0007's own flagged risk), just a total absence, the same as in any
-// other non-browser DOM engine. web/broadcast/broadcast.ts's start() awaits
+// other non-browser DOM engine. web/broadcast/broadcast-controller.ts's start() awaits
 // fillInputs() before it ever reaches checkOccupancy() — so without a
 // getUserMedia that resolves, EVERY Broadcast Page scenario in this file
 // would dead-end at "no microphone" before its own occupancy poll ever ran.
