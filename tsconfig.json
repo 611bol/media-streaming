@@ -4,7 +4,12 @@
 		"target": "ES2022",
 		"lib": ["ES2022", "DOM", "DOM.Iterable"],
 		"module": "ESNext",
+		"jsx": "react-jsx",
+		"allowImportingTsExtensions": true,
 		"moduleResolution": "bundler",
+		// The import alias shadcn/ui writes into its components (components.json).
+		// Vite has the same alias (vite.config.ts); Bun reads it from here.
+		"paths": { "@/*": ["./web/*"] },
 		"resolveJsonModule": true,
 		"esModuleInterop": true,
 		"isolatedModules": true,
@@ -14,5 +19,5 @@
 		"allowJs": true,
 		"checkJs": false
 	},
-	"include": ["web/**/*.ts", "web/**/*.js", "test/**/*.ts"]
+	"include": ["web/**/*.ts", "web/**/*.tsx", "web/**/*.js", "test/**/*.ts", "vite.config.ts", "lingui.config.ts"]
 }

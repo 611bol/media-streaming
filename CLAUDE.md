@@ -128,9 +128,10 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
   steps.
 - **`channels.json` is served on both origins from its one copy**, by a `handle` route in
-  the broadcast site of the `Caddyfile`. The same is true of `web/shared/`, which holds the
-  words both pages show. Copying either into `web/broadcast/` would create a second list to
-  keep in sync, which is the cost ADR 0004 exists to avoid.
+  the broadcast site of the `Caddyfile`. The words both pages show have one copy too: the
+  Lingui catalogues in `web/shared/locales/`, which Vite bundles once into a chunk both
+  pages share. Copying either into `web/broadcast/` would create a second list to keep in
+  sync, which is the cost ADR 0004 exists to avoid.
 - **ffmpeg's WHIP muxer tries only the first ICE candidate it is offered.** That is why
   `test/docker-compose.test.yml` restricts candidate gathering to `eth0`: an unrestricted
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
@@ -200,27 +201,52 @@ DevTools endpoint (ADR 0007) — the hand-rolled DevTools Protocol client
 replaced are both gone, along with `test/assert.ts` and `test/lib.sh`'s hand-rolled
 pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`.
 `test/page-ui.test.ts` needs none of that browser machinery at all — it imports
-`web/broadcast/broadcast.ts` and `web/listen/listen.ts` directly under a registered
-HappyDOM, in its own separate `bun test` process (so its global `document`/`window`/`fetch`
-can never leak into another file's process), and drives them with real DOM queries and
-events against the same running stack.
+`web/broadcast/BroadcastPage.tsx` and `web/listen/ListenPage.tsx` directly under a
+registered HappyDOM, in its own separate `bun test` process (so its global
+`document`/`window`/`fetch` can never leak into another file's process), mounts each page
+with the same `mount…Page()` function its `main.tsx` calls, and drives it with real DOM
+queries and events against the same running stack.
 
 ### The web build
 
-`web/broadcast/`, `web/listen/`, and `web/shared/` are built by Vite, run through Bun. This
-is the first Node-ecosystem tooling in the repository — everything above this needs only
-Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it runs.
-`docker-compose.yml`'s `web-build` service runs it inside an `oven/bun` container, so
+Both pages are **React**, styled with **Tailwind CSS** and built from **shadcn/ui**
+components, with **Lingui** for the translations (ADR 0009). `web/broadcast/`,
+`web/listen/`, and `web/shared/` are built by Vite, run through Bun. Everything above this
+needs only Docker, but this needs Bun (`bun install`, then `bun run <script>`) wherever it
+runs. `docker-compose.yml`'s `web-build` service runs it inside an `oven/bun` container, so
 building the stack still needs nothing but Docker. The test suite no longer has that
-property — every seam now runs under the host's own Bun (see "Working on this" above) — but
+property — every seam runs under the host's own Bun (see "Working on this" above) — but
 `test/typecheck.test.ts` still checks the exact same `tsconfig.json` this section does.
 
+Where things are:
+
+| Path | Holds |
+|---|---|
+| `web/<page>/index.html`, `main.tsx` | An empty `#root`, and the entry point that imports the styles and mounts the page. |
+| `web/<page>/<Page>Page.tsx` | The React component. It only draws, and forwards clicks to its controller. |
+| `web/<page>/<page>-controller.ts` | What the page knows and does: its state, timers, polls, media element, WebRTC session. A plain class (`web/shared/store.ts`), so a re-render can never restart a timer or a poll. |
+| `web/shared/ui/` | shadcn/ui components, copied into the repository (`components.json`). Nothing loads from a CDN. |
+| `web/shared/styles.css` | Tailwind, and shadcn/ui's theme variables. |
+| `web/shared/locales/<language>.json` | One Lingui catalogue per interface language. The only source of every word both pages show. |
+| `web/shared/i18n.ts` | The Lingui setup both pages share, the language names, and `bestLanguage()`. |
+
+- **Translations are Lingui catalogues, one per language, shared by both pages.** Each is a
+  flat JSON object from a message id to its words (`lingui.config.ts`). The pages call
+  Lingui's runtime `i18n._(id)` with hand-written ids, never its macros, because
+  `test/page-ui.test.ts` imports the pages under plain Bun, with no Babel step to expand a
+  macro. **`bun run catalogs` (`lingui compile --strict`) fails when any language misses a
+  message**, and both `bun run build` and `bun run typecheck` run it first. Its output,
+  `web/shared/locales/*.ts`, is git-ignored. To add a message, add its id and words to
+  every catalogue; to add a word, never put it in a component.
+- **The Listen Page's `<audio>` element is one element for the life of the page.** React
+  renders it once, in the same place, and only its `hidden` attribute changes; its source
+  is set by the controller, never by a prop. iOS background audio depends on it. Do not
+  make it conditional, key it, or move it into a component that can unmount.
 - **`docker compose up` builds automatically.** The `web-build` service runs `bun install`
   then `bun run build` into a named volume, once, and exits; `caddy` waits for it
   (`depends_on: ... condition: service_completed_successfully`) before it starts, so Caddy
   never serves a stale or missing `dist/`. There is no separate manual build step.
-- **Editing `web/broadcast/broadcast.js`, `web/listen/listen.js`, or `web/shared/`, needs a
-  rebuild.** Unlike the old direct bind mount, these are compiled into `dist/` once by
+- **Editing anything under `web/` needs a rebuild.** It is compiled into `dist/` once by
   `web-build` and Caddy serves only that. Restart the stack
   (`docker compose up -d --build` does not rebuild `web-build`'s output by itself — use
   `docker compose up -d --force-recreate web-build caddy`, or `bun test`, which always
@@ -234,16 +260,15 @@ property — every seam now runs under the host's own Bun (see "Working on this"
   bun run typecheck
   ```
 
-- **`bun run build`** runs `vite build`, then `scripts/copy-static.sh`, which copies the
-  files a page reaches with `fetch()` rather than an import — `web/shared/messages.json`,
-  `web/listen/channels.json` — into `dist/`. Vite's own import graph never sees these, so
-  nothing puts them in `dist/` on its own; a change to either still needs a rebuild, exactly
-  like a change to `listen.js`.
+- **`bun run build`** runs `bun run catalogs`, then `vite build`, then
+  `scripts/copy-static.sh`, which copies `web/listen/channels.json` into `dist/`. A page
+  reaches it with `fetch()` rather than an import, so Vite's own import graph never sees
+  it; a change to it still needs a rebuild.
 - **`web/shared/` stays the one source directory** both pages' builds read (ADR 0004).
-  Nothing in the build duplicates it: `i18n.ts` is imported by both pages, so Vite gives it
-  one shared chunk in `dist/assets/`; `messages.json` is fetched at runtime instead of
-  imported, so `scripts/copy-static.sh` copies it once, to `dist/shared/`, served on both
-  origins by the Caddyfile's existing `/shared/*` route — exactly as it was before Vite.
+  Nothing in the build duplicates it: React, `web/shared/` and the compiled catalogues are
+  imported by both pages, so Vite gives them shared chunks in `dist/assets/`, served on
+  both origins by the Caddyfile's `/assets/*` route. The catalogues are bundled, not
+  fetched, so nothing is served from `/shared/*` any more.
 - **`bun.lock` is committed.** A fresh checkout installs the exact versions this was built
   and tested against; `bun install --frozen-lockfile` (what both the build service and
   `test/typecheck.test.ts` run) fails rather than silently drifting from it. `.bun-version`

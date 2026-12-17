@@ -100,6 +100,8 @@ export function docker(args: string[]): Promise<{ output: string; status: number
 //     It is made with openssl when it is missing.
 //   - the images. The first xcaddy build takes about 100 seconds, which is more
 //     than any beforeAll waits, so it is built here, with its own long wait.
+//   - the compiled Lingui catalogues (web/shared/locales/*.ts, git-ignored),
+//     which test/page-ui.test.ts imports with the pages themselves.
 // Each test file calls this once at the top, with `await`.
 let prepared: Promise<void> | null = null;
 
@@ -120,6 +122,8 @@ export function prepareStack(): Promise<void> {
 				);
 			}
 		}
+		const catalogs = await run("bun", ["run", "catalogs"]);
+		if (catalogs.status !== 0) throw new Error(`the Lingui catalogues did not compile:\n${catalogs.output}`);
 		const built = await run("docker", [...COMPOSE_ARGS, "build"]);
 		if (built.status !== 0) throw new Error(`docker compose build failed:\n${built.output}`);
 	})();
