@@ -2,6 +2,15 @@
 	# ACME is on for the Broadcast site only (the Listen site is http://, which
 	# automatic HTTPS skips). Nothing listens on port 80, so no redirects.
 	auto_https disable_redirects
+
+	# For a Cloudflare record that is proxied (orange cloud): take the client IP
+	# from Cf-Connecting-Ip, but only from Cloudflare's own address ranges. For a
+	# "DNS only" record no request comes from those ranges, so this does nothing.
+	# Needs the caddy-cloudflare-ip module in caddy/Dockerfile.
+	servers {
+		trusted_proxies cloudflare
+		client_ip_headers Cf-Connecting-Ip
+	}
 	email {$ACME_EMAIL}
 	admin off
 }
