@@ -88,6 +88,13 @@
 	}
 }
 
+/* The Listen Page's type (the design of 2026-12-17): the platform's own
+   font, with the Hong Kong Chinese faces named so that 粵語 and 普通话 draw in
+   a face that has them. Nothing is fetched: these are installed fonts. */
+.listen-page {
+	font-family: system-ui, -apple-system, "PingFang HK", "Noto Sans HK", sans-serif;
+}
+
 /* The Listen Page's two moving marks (#41): the Live dot pulses, and the
    Playing bars move. Both stop for a Listener who asks for less motion. */
 .listen-live-dot {
