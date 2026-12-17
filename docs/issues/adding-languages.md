@@ -79,18 +79,21 @@ edit, still no code, but worth spelling out so the second spot isn't missed.
    paths above.
 
    `language` is the interface language the Listen Page switches to when somebody taps this
-   Channel, because choosing a Channel is choosing a language. It must be one of the keys in
-   `web/shared/messages.json`. It lives here rather than in the page so that the Channel
-   List stays the only list, which is the cost ADR 0004 exists to avoid. A Channel whose
-   language the translation table does not carry still works: the page falls back to
-   English rather than rendering blank text.
+   Channel, because choosing a Channel is choosing a language. It must be one of the
+   interface languages: a catalogue in `web/shared/locales/`, listed in `lingui.config.ts`
+   and in `LANGUAGES` in `web/shared/i18n.ts`. It lives here rather than in the page so
+   that the Channel List stays the only list, which is the cost ADR 0004 exists to avoid. A
+   Channel whose language has no catalogue still works: the page falls back to English
+   rather than rendering blank text. A new interface language needs every message
+   translated, or `bun run catalogs` fails the build.
 3. Validate the config without disturbing the running stack — it exits immediately on a
    bad config:
    ```sh
    docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
    ```
-4. `docker compose up -d mediamtx`. (`./web` is a bind mount and updates live; only
-   `Caddyfile` changes need a `restart caddy`.)
+4. `docker compose up -d mediamtx`, then
+   `docker compose up -d --force-recreate web-build caddy` so the pages are rebuilt with
+   the new `channels.json`. (`Caddyfile` changes need a `restart caddy`.)
 5. Prove the round trip with the test tone from CLAUDE.md, substituting the new `<id>`,
    then confirm `curl -sL http://localhost:8080/hls/<id>/index.m3u8` returns 200 with
    `CODECS="opus"`, and `curl -sL http://localhost:8080/hls/<id>-aac/index.m3u8` returns 200
