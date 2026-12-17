@@ -392,7 +392,7 @@ proves audio actually plays; `test/page-ui.test.ts` proves the order, the pin, e
 state, the tap model, the phone-offline strip, the logo band and the retry schedule — see
 ADR 0007 for why audio playback and everything else split across two files.
 
-Nine things about it are worth knowing before changing it:
+Ten things about it are worth knowing before changing it:
 
 - **A tap on a tile is the Listener's only action** (#29). Tap a tile to play it; tap the
   playing tile to stop; tap the stopped tile to play again; tap another tile to change
@@ -457,6 +457,16 @@ Nine things about it are worth knowing before changing it:
   chosen Channel has no schedule: only the list poll runs. The numbers are published on
   `#status` (`data-delay`, `data-remaining`), not shown. `test/page-ui.test.ts` asserts
   them, so the spec and the code cannot drift apart.
+- **Playback that dies is rebuilt, with no tap, and never blamed on the phone** (#12).
+  The element's `error` event (in practice `MediaError` code 4, from a rapid stop and
+  play or an expired HLS session) and a fatal hls.js error both let go of the player;
+  the next ask attaches `<channel>-aac` again on a fresh session. Each ask also reads
+  `currentTime`: an element that has moved, is not paused, and then sits still is
+  silent, so one still ask stops the tile saying "Playing" and two (`STALL_ASKS`)
+  rebuild it. hls.js that gives up during an outage leaves exactly that, with no
+  error. A rebuilt player says "Playing" only once it moves. A failure while
+  stopped starts nothing. The page shows no message for any of it. See
+  `docs/issues/hls-playback-dies-on-rapid-replay.md`.
 - **Live Channels come first, then the rest, each in Channel List order.** The page asks
   `/hls/<channel>/index.m3u8` for all six Channels every `LIST_POLL` (3) seconds. A `200` is
   Live and any other status, a `5xx` included, is not Live: Listeners have no "server down"
