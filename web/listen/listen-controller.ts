@@ -53,7 +53,9 @@ export const WHILE_PLAYING = 2;
 export const LIST_POLL = 3;
 
 // The one fact the whole page turns on.
-export type Phase = "idle" | "connecting" | "playing" | "blocked" | "notBroadcasting" | "offline";
+//   stopped   the Listener tapped the playing tile. The Channel stays chosen
+//             and attached, and nothing starts it again but another tap.
+export type Phase = "idle" | "connecting" | "playing" | "blocked" | "stopped" | "notBroadcasting" | "offline";
 
 // The two sections of the Channel List.
 export type Section = "live" | "rest";
@@ -67,10 +69,13 @@ function sectionOf(live: boolean): Section {
 // screen reader says it too.
 //   live      the Channel is Live, and this phone is not playing it
 //   playing   the chosen Channel is sounding on this phone
+//   ready     the chosen Channel is Live and silent, and one tap on it plays
+//             it: the Listener stopped it, or the browser refused to start
+//             it without a tap (#29)
 //   waiting   the chosen Channel was tapped and is not Live yet
 //   notLive   the Channel is not Live. Never "Offline": that is this phone.
 //   none      this phone cannot reach the server, so nothing is known
-export type TileState = "live" | "playing" | "waiting" | "notLive" | "none";
+export type TileState = "live" | "playing" | "ready" | "waiting" | "notLive" | "none";
 
 // The words. They are English only, and deliberately not in the Lingui
 // catalogues: #41 keeps one translated message on the Listen Page, the
@@ -78,6 +83,7 @@ export type TileState = "live" | "playing" | "waiting" | "notLive" | "none";
 export const MARK_WORD: Record<TileState, string> = {
 	live: "Live",
 	playing: "Playing",
+	ready: "Tap to play",
 	waiting: "Waiting",
 	notLive: "Not live",
 	none: "",
@@ -114,6 +120,41 @@ function rememberLanguage(language: Language): void {
 		// Storage refused. The message falls back to the phone's language.
 	}
 }
+
+// Where the page remembers the last Channel this phone heard, so that the
+// next visit starts it on its own (#29). Kept on the phone, never sent
+// anywhere. A Channel named in the address wins over it.
+const HEARD_CHANNEL_KEY = "listen.channel";
+
+function rememberedChannel(): string | null {
+	try {
+		return localStorage.getItem(HEARD_CHANNEL_KEY);
+	} catch {
+		return null;
+	}
+}
+
+function rememberChannel(id: string): void {
+	try {
+		localStorage.setItem(HEARD_CHANNEL_KEY, id);
+	} catch {
+		// Storage refused. The next visit starts with nothing chosen.
+	}
+}
+
+function forgetChannel(): void {
+	try {
+		localStorage.removeItem(HEARD_CHANNEL_KEY);
+	} catch {
+		// Nothing to forget.
+	}
+}
+
+// How far behind the end of a native player's seekable range "the live
+// moment" is. The end itself is the newest part the server has; starting
+// exactly there leaves nothing buffered. About PART-HOLD-BACK
+// (3 × hlsPartDuration, mediamtx.yml).
+const LIVE_HOLD_BACK = 3;
 
 function brandingFrom(value: unknown): Branding | null {
 	if (!value || typeof value !== "object") return null;
@@ -198,8 +239,11 @@ export function tileState(view: ListenView, channel: Channel): TileState {
 	if (channel.id !== view.channel) return live ? "live" : "notLive";
 	if (view.phase === "playing") return "playing";
 	if (view.phase === "notBroadcasting") return "waiting";
-	// Tapped, and the answer is not in yet, or the browser refused to start the
-	// sound on its own ("blocked": one more tap on the tile starts it).
+	// Stopped, or refused by the browser: one tap plays it while it is Live.
+	// While it is not, the mark says so, so a Listener who stopped learns that
+	// the Interpreter stopped too.
+	if (view.phase === "stopped" || view.phase === "blocked") return live ? "ready" : "notLive";
+	// Tapped, and the answer is not in yet.
 	return live ? "live" : "waiting";
 }
 
@@ -253,6 +297,10 @@ export class ListenController extends Store<ListenView> {
 	#player: HTMLAudioElement | null = null;
 	#clock: ReturnType<typeof setInterval> | null = null;
 	#disposed = false;
+	// True while this controller itself calls play() or pause(). A browser
+	// may tell the element's listeners at once, inside the call, and the
+	// page's own call is not the lock screen's.
+	#ownMedia = false;
 
 	constructor() {
 		super({
@@ -282,8 +330,49 @@ export class ListenController extends Store<ListenView> {
 	// React renders it once and never replaces it: iOS background audio
 	// depends on that one element (CLAUDE.md).
 	setPlayer = (player: HTMLAudioElement | null): void => {
-		if (player) this.#player = player;
+		if (!player || player === this.#player) return;
+		this.#player = player;
+		player.addEventListener("pause", this.#pausedElsewhere);
+		player.addEventListener("play", this.#playedElsewhere);
 	};
+
+	// The page has no player controls of its own, but the lock screen's Now
+	// Playing controls, and a phone call, still pause and play the element.
+	// A pause from there is a Stop, exactly as a tap on the playing tile is,
+	// so the page never fights it by starting the sound again.
+	#pausedElsewhere = (): void => {
+		if (this.#ownMedia || this.state.phase !== "playing") return;
+		if (this.#playerElement().ended) return;
+		this.set({ phase: "stopped" });
+	};
+
+	// And a play from there, while stopped, is a resume: from the live moment.
+	#playedElsewhere = (): void => {
+		if (this.#ownMedia || this.state.phase !== "stopped") return;
+		this.#toLiveEdge();
+		this.#attempt = 0;
+		this.#playing();
+		this.#wait(WHILE_PLAYING);
+	};
+
+	// play() and pause() on the element, marked as the page's own.
+	#play(): Promise<void> {
+		this.#ownMedia = true;
+		try {
+			return this.#playerElement().play();
+		} finally {
+			this.#ownMedia = false;
+		}
+	}
+
+	#pause(): void {
+		this.#ownMedia = true;
+		try {
+			this.#playerElement().pause();
+		} finally {
+			this.#ownMedia = false;
+		}
+	}
 
 	#playerElement(): HTMLAudioElement {
 		if (!this.#player) throw new Error("the Listen Page has no <audio> element");
@@ -336,10 +425,18 @@ export class ListenController extends Store<ListenView> {
 		// chosen, and the grid is as it always is.
 		const requested = new URLSearchParams(location.search).get("channel");
 		const named = requested ? channels.find((one) => one.id === requested) : undefined;
+		// Failing that, the last Channel this phone heard (#29). One that no
+		// longer exists is forgotten.
+		const recalled = rememberedChannel();
+		const remembered = recalled ? channels.find((one) => one.id === recalled) : undefined;
+		if (recalled && !remembered) forgetChannel();
 		// The page makes no sound until a Channel is chosen. Somebody opening it
-		// during prayer must not broadcast into the room, so with no Channel
-		// named nothing is attached and the player has no source at all.
-		if (named) this.chooseChannel(named.id);
+		// during prayer for the first time must not broadcast into the room, so
+		// with no Channel named and none remembered nothing is attached and the
+		// player has no source at all. Either attempt may still be refused by
+		// the browser, with no tap behind it: the tile then says "Tap to play".
+		const chosen = named ?? remembered;
+		if (chosen) this.chooseChannel(chosen.id);
 		void this.#askAboutList();
 	}
 
@@ -376,29 +473,73 @@ export class ListenController extends Store<ListenView> {
 		history.replaceState(null, "", url);
 	}
 
-	// A tap on a Channel tile: the one action a Listener has. Ticket #29 owns
-	// what a tap means, so the tile only ever calls this.
+	// A tap on a Channel tile: the one action a Listener has (#29). The tile
+	// only ever calls this.
 	//
-	// The chosen tile, when the browser refused to start its sound on its own,
-	// starts it. Any other tap chooses that Channel, and a tap on the chosen one
-	// again is a manual retry: chooseChannel() resets the schedule.
+	//   another tile        chooses that Channel: it plays, or waits until it
+	//                       is Live and then starts on its own
+	//   the playing tile    stops it
+	//   the stopped tile    plays it again, from the live moment
+	//   the refused tile    starts the sound the browser would not start
+	//                       without a tap
+	//   the waiting tile    asks again now, and the schedule starts again at
+	//                       its shortest wait
 	//
 	// It must run synchronously inside the tap: see primePlayback().
 	tap(id: string): void {
-		if (id === this.state.channel && this.state.phase === "blocked") {
-			void this.tapToListen();
+		if (id !== this.state.channel) {
+			this.chooseChannel(id);
 			return;
 		}
-		this.chooseChannel(id);
+		switch (this.state.phase) {
+			case "playing":
+				this.#stop();
+				return;
+			case "blocked":
+				void this.tapToListen();
+				return;
+			case "stopped":
+				this.#resume(id);
+				return;
+			default:
+				this.chooseChannel(id);
+		}
+	}
+
+	// Stop. The element pauses and keeps its source, so the next tap needs no
+	// reconnect; nothing starts it again but a tap. The list poll keeps
+	// asking about the Channel, so its tile shows it if the Interpreter stops
+	// meanwhile.
+	#stop(): void {
+		this.set({ phase: "stopped" });
+		this.#pause();
+	}
+
+	// Play again after a Stop. When the page last heard the Channel was not
+	// Live, or nothing is attached any more, it starts afresh: it waits for
+	// the Channel and starts on its own once it is Live.
+	#resume(id: string): void {
+		if (this.state.live[id] === false || !this.#attached()) {
+			this.chooseChannel(id);
+			return;
+		}
+		this.#attempt = 0;
+		this.set({ phase: "connecting" });
+		void this.tapToListen();
 	}
 
 	// One tap. It starts the audio. It must run synchronously inside the tap:
-	// see primePlayback().
+	// see primePlayback(). The same Channel again is a manual retry: a tap
+	// means somebody is watching and expects the next attempt to be prompt, so
+	// the schedule starts again at its shortest wait rather than joining the
+	// queue, and the tap re-unlocks the element.
 	chooseChannel(id: string): void {
 		const channel = this.state.channels.find((one) => one.id === id);
 		if (!channel) return;
 
 		const changed = this.state.channel !== id;
+		// A stopped Channel chosen again starts afresh, on the live moment.
+		const stopped = this.state.phase === "stopped";
 		// Every tap is a fresh choice, the same Channel again included: the
 		// Channel's section may have changed since it was last chosen.
 		const heard = this.state.live[id];
@@ -407,45 +548,66 @@ export class ListenController extends Store<ListenView> {
 
 		// Changing Channel switches the audio, with no reload. The old encoding is
 		// let go first so that two are never attached at once.
-		if (changed) this.#detach();
-
-		this.#primePlayback();
+		if (changed || stopped) this.#detach();
 
 		this.#attempt = 0;
 		this.set({ phase: "connecting" });
-		void this.#ask();
-	}
-
-	// A tap means somebody is watching and expects the next attempt to be prompt,
-	// so a manual retry resets the schedule rather than joining the queue. It is
-	// also, itself, a real gesture — see primePlayback() — so it re-unlocks the
-	// element in case the earlier tap that chose this Channel never got the
-	// chance to.
-	retry(): void {
 		this.#primePlayback();
-		this.#attempt = 0;
 		void this.#ask();
 	}
 
-	// The one tap a blocked Listener needs. Unlike every play() call the retry
-	// loop makes, this one runs synchronously inside a real tap, so the browser
-	// honours it — the media is already loaded, so sound starts at once, with no
-	// reconnect wait.
+	// The one tap a blocked or stopped Listener needs. Unlike every play()
+	// call the retry loop makes, this one runs synchronously inside a real
+	// tap, so the browser honours it — the media is already loaded, so sound
+	// starts at once, with no reconnect wait. It starts from the live moment,
+	// never from what the element buffered while it was silent.
 	async tapToListen(): Promise<void> {
+		const channel = this.state.channel;
+		// Another tap changed the Channel, or stopped it, while play() was
+		// pending: that tap wins.
+		const overtaken = () => this.state.channel !== channel || this.state.phase === "stopped";
+		this.#toLiveEdge();
 		try {
-			await this.#playerElement().play();
-			this.#attempt = 0;
-			this.#playing();
-			this.#wait(WHILE_PLAYING);
+			await this.#play();
 		} catch {
-			// Still refused. Stays in "blocked"; another tap on the tile tries again.
+			// Still refused. Another tap on the tile tries again.
+			if (!overtaken()) this.set({ phase: "blocked" });
+			return;
+		}
+		if (overtaken()) return;
+		this.#attempt = 0;
+		this.#playing();
+		this.#wait(WHILE_PLAYING);
+	}
+
+	// Moves the element to the live moment. Starting or resuming always lands
+	// there, never on a stale buffer (#29); nothing corrects the position while
+	// the sound is already playing. hls.js knows the live moment itself; a
+	// native player reports it as the end of its seekable range.
+	#toLiveEdge(): void {
+		const player = this.#playerElement();
+		try {
+			if (this.#hls) {
+				const edge = this.#hls.liveSyncPosition;
+				if (edge !== null && Number.isFinite(edge)) player.currentTime = edge;
+				return;
+			}
+			const seekable = player.seekable;
+			if (!seekable || seekable.length === 0) return;
+			const last = seekable.length - 1;
+			const end = seekable.end(last);
+			if (Number.isFinite(end)) player.currentTime = Math.max(seekable.start(last), end - LIVE_HOLD_BACK);
+		} catch {
+			// A player that cannot seek yet starts where it is.
 		}
 	}
 
-	// The chosen Channel is sounding. Its language becomes the one the
-	// phone-offline message is shown in first, now and on a later visit.
+	// The chosen Channel is sounding. It is the Channel the next visit starts
+	// on its own, and its language becomes the one the phone-offline message
+	// is shown in first, now and on a later visit.
 	#playing(): void {
 		const channel = this.state.channels.find((one) => one.id === this.state.channel);
+		if (channel) rememberChannel(channel.id);
 		const language = channel && isLanguage(channel.language) ? channel.language : null;
 		if (language && language !== this.state.offlineLanguage) rememberLanguage(language);
 		this.set({ phase: "playing", ...(language ? { offlineLanguage: language } : {}) });
@@ -494,7 +656,7 @@ export class ListenController extends Store<ListenView> {
 	// fail — there is nothing to play yet — and is thrown away; what matters is
 	// that it happened inside the click.
 	#primePlayback(): void {
-		this.#playerElement().play().catch(() => {});
+		this.#play().catch(() => {});
 	}
 
 	#attached(): boolean {
@@ -539,14 +701,15 @@ export class ListenController extends Store<ListenView> {
 		}
 
 		this.set({ playerShown: true });
-		// A page that cannot start playing on its own is not a failure worth a
-		// message: the element is on the page with its own controls.
-		await player.play().catch(() => {});
+		// A browser may refuse this play(), with no tap behind it. That is not a
+		// failure worth a message: ask() reads `paused`, and the tile says
+		// "Tap to play".
+		await this.#play().catch(() => {});
 	}
 
 	#detach(): void {
 		const player = this.#playerElement();
-		player.pause();
+		this.#pause();
 		if (this.#hls) {
 			this.#hls.destroy();
 			this.#hls = null;
@@ -582,8 +745,9 @@ export class ListenController extends Store<ListenView> {
 
 		// The Listener changed Channel while this ask was in flight, so its answer
 		// is about a Channel nobody is on any more. Acting on it would show one
-		// Channel's state under another Channel's name.
-		if (this.state.channel !== asked) return;
+		// Channel's state under another Channel's name. And a Listener who
+		// stopped meanwhile stays stopped.
+		if (this.state.channel !== asked || this.state.phase === "stopped") return;
 
 		// Remember what was heard, so that the Channel falls into the right section
 		// if the Listener moves on. A Channel reached by a link has no section yet;
@@ -615,7 +779,7 @@ export class ListenController extends Store<ListenView> {
 				// (WHILE_PLAYING) instead of giving up once attached, in case the
 				// browser starts allowing it — even though the tap-to-listen
 				// button is what a Listener should actually rely on.
-				await player.play().catch(() => {});
+				await this.#play().catch(() => {});
 			}
 			// The truth, read off the element itself rather than assumed: a play()
 			// call issued from here is never gesture-backed, and every browser is
@@ -641,7 +805,8 @@ export class ListenController extends Store<ListenView> {
 	}
 
 	#tick(): void {
-		if (!this.state.channel || this.#asking) return;
+		// Stopped: only a tap starts it again. The list poll still runs.
+		if (!this.state.channel || this.#asking || this.state.phase === "stopped") return;
 		const remaining = this.state.remaining - 1;
 		if (remaining <= 0) {
 			void this.#ask();
