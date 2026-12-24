@@ -13,10 +13,12 @@
 // the point of them is that they are not.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { simulateListeners, traffic, type LoadReport } from "../scripts/simulate-listeners";
 import {
+  AUTH_COMPOSE_FILES,
+  composeEnv,
   createTestStack,
   docker,
   fetchWithTimeout,
@@ -25,6 +27,7 @@ import {
   pollUntil,
   prepareStack,
   ROOT,
+  runStreams,
   TEST_LABEL_KEY,
   TEST_OWNER_PID_LABEL,
   TEST_WORKTREE_LABEL,
@@ -863,9 +866,9 @@ async function brandingDocument(): Promise<Branding | null> {
 }
 
 // The Broadcast origin has a self-signed certificate in the test stack.
-async function broadcastStatus(path: string): Promise<number> {
+async function broadcastStatus(path: string, origin: string = stack.broadcastUrl): Promise<number> {
   try {
-    const res = await fetch(`${stack.broadcastUrl}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
+    const res = await fetch(`${origin}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
     await res.arrayBuffer();
     return res.status;
   } catch {
@@ -1154,4 +1157,194 @@ describe("the Broadcast Page's sign-in", () => {
     expect((await fetchWithTimeout(`${auth.listenUrl}/oauth2/start`, 5000))?.status).toBe(404);
     await auth.removeContainer(auth.containerName(TONE_ROLE));
   }, 90000);
+});
+
+// --- the emergency fallback password (issue #53, ADR 0008) -----------------
+//
+// A sign-in stack of its own, switched by the script Staff run. The script gets
+// its own copy of test/test.env, so it never touches a checkout's .env.
+
+describe("the Broadcast Page's fallback password", () => {
+  let scratch: string;
+  let envFile: string;
+  let auth: SignInStack;
+  let password = "";
+  let formerPassword = "";
+
+  async function fallback(command: string): Promise<{ stdout: string; stderr: string; status: number }> {
+    // An exported value would win over the environment file in Docker Compose.
+    // The script must not let it.
+    const env = composeEnv({ BROADCAST_AUTH: "none", BROADCAST_FALLBACK_HASH: "" });
+    const result = await runStreams("bash", ["scripts/broadcast-fallback.sh", command, ...auth.composeArgs.slice(1)], env);
+    // The script recreated Caddy, so Docker published it on new ports.
+    if (command !== "status" && result.status === 0) await auth.resolvePorts();
+    return result;
+  }
+
+  // Turns the fallback on and returns the password, read as Staff read it.
+  async function turnOn(): Promise<string> {
+    const { stdout, stderr, status } = await fallback("on");
+    expect([status, status === 0 ? "" : stderr]).toEqual([0, ""]);
+    expect(stdout).toMatch(/^Username: interpreter$/m);
+    const printed = stdout.match(/^Password: (\S+)$/m)?.[1] ?? "";
+    expect(printed.length).toBeGreaterThanOrEqual(16);
+    expect((stdout + stderr).split(printed).length - 1).toBe(1);
+    return printed;
+  }
+
+  function withPassword(secret: string, init: RequestInit = {}): RequestInit {
+    return { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: `Basic ${btoa(`interpreter:${secret}`)}` } };
+  }
+
+  const statusWith = async (secret: string, path = "/") => (await auth.client().request(path, withPassword(secret))).status;
+  const envLines = (key: string) => readFileSync(envFile, "utf8").split("\n").filter((line) => line.startsWith(`${key}=`));
+
+  beforeAll(async () => {
+    scratch = mkdtempSync(`${tmpdir()}/mediastreaming-fallback-`);
+    envFile = `${scratch}/.env`;
+    writeFileSync(envFile, readFileSync(`${ROOT}/test/test.env`));
+    chmodSync(envFile, 0o600);
+    auth = new SignInStack({ composeFiles: AUTH_COMPOSE_FILES.map((arg) => (arg === "test/test.env" ? envFile : arg)) });
+    await auth.up();
+    await auth.startProvider();
+  }, 150000);
+
+  afterAll(async () => {
+    // First the stack: Compose reads the environment file to remove it.
+    await auth.down();
+    rmSync(scratch, { recursive: true, force: true });
+  }, 60000);
+
+  test("status says oauth2 before anybody turns the fallback on", async () => {
+    expect(await fallback("status")).toMatchObject({ stdout: "oauth2\n", status: 0 });
+  }, 30000);
+
+  test("on works while the provider and oauth2-proxy are down, and keeps only a bcrypt hash", async () => {
+    expect((await auth.compose(["stop", "mock-oidc", "oauth2-proxy"])).status).toBe(0);
+    password = await turnOn();
+
+    expect(envLines("BROADCAST_AUTH")).toEqual(["BROADCAST_AUTH=password"]);
+    expect(envLines("BROADCAST_FALLBACK_HASH")).toEqual([expect.stringMatching(/^BROADCAST_FALLBACK_HASH='\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}'$/)]);
+    const written = readFileSync(envFile, "utf8");
+    expect(written).not.toContain(password);
+    // Every other line is as it was, and the file is still private.
+    expect(written).toStartWith(readFileSync(`${ROOT}/test/test.env`, "utf8"));
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    // Only Caddy was started.
+    expect((await docker(["inspect", "-f", "{{.State.Running}}", auth.serviceContainer("oauth2-proxy"), auth.serviceContainer("mock-oidc")])).output).toBe("false\nfalse\n");
+  }, 90000);
+
+  test("without the password every route is 401 Basic, never a redirect to the provider", async () => {
+    for (const path of ["/", "/channels.json", `/hls/${CHANNEL}/index.m3u8`, `/${CHANNEL}/whip`, "/oauth2/start"]) {
+      const res = await auth.client().request(path);
+      expect([path, res.status, res.headers.get("location")]).toEqual([path, 401, null]);
+      expect(res.headers.get("www-authenticate")).toStartWith("Basic");
+    }
+    expect(await statusWith("not-the-password")).toBe(401);
+  }, 30000);
+
+  test("with the password the page opens and a Live Channel's playlist is served", async () => {
+    const page = await auth.client().request("/", withPassword(password));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("/assets/broadcast");
+    expect(await statusWith(password, "/channels.json")).toBe(200);
+
+    await auth.startTestTone(TONE_ROLE, CHANNEL, 60);
+    const client = auth.client();
+    const live = await pollUntil(40, async () => {
+      const res = await client.request(`/hls/${CHANNEL}/index.m3u8`, withPassword(password));
+      const next = res.headers.get("location");
+      return (next ? await client.request(next, withPassword(password)) : res).status === 200;
+    });
+    await auth.removeContainer(auth.containerName(TONE_ROLE));
+    expect(live).toBe(true);
+  }, 90000);
+
+  test("with the password WHIP starts and ends a session, and the media server never sees the password", async () => {
+    // What a browser offers for one audio track. The media server answers 201
+    // before any media flows.
+    const offer = [
+      "v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0",
+      "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", "a=ice-options:trickle",
+      `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`,
+      "a=setup:actpass", "a=mid:0", "a=sendonly", "a=msid:- audio", "a=rtcp-mux",
+      "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10;useinbandfec=1", "a=ssrc:1 cname:test", "",
+    ].join("\r\n");
+    const client = auth.client();
+    const started = await client.request("/japanese/whip", withPassword(password, { method: "POST", headers: { "Content-Type": "application/sdp" }, body: offer }));
+    expect(started.status).toBe(201);
+    const session = started.headers.get("location")!;
+    expect(session).toStartWith("/japanese/whip/");
+    const candidate = "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=end-of-candidates\r\n";
+    const patched = await client.request(session, withPassword(password, { method: "PATCH", headers: { "Content-Type": "application/trickle-ice-sdpfrag", "If-Match": "*" }, body: candidate }));
+    expect(patched.status).toBe(204);
+    expect((await client.request(session, withPassword(password, { method: "DELETE" }))).status).toBe(200);
+
+    const { output } = await auth.compose(["logs", "--no-log-prefix", "mediamtx"]);
+    expect(output).toContain("POST /japanese/whip"); // so the requests are really in this log
+    expect(output).not.toMatch(/Authorization:/i);
+    expect(output).not.toContain(btoa(`interpreter:${password}`));
+  }, 30000);
+
+  test("the Listen Page needs no password while the fallback is on", async () => {
+    for (const path of ["/", "/channels.json", "/branding.json"]) {
+      expect([path, (await fetchWithTimeout(auth.listenUrl + path, 5000))?.status]).toEqual([path, 200]);
+    }
+  });
+
+  test("status says password, and nothing else", async () => {
+    const { stdout, stderr, status } = await fallback("status");
+    expect([stdout, status]).toEqual(["password\n", 0]);
+    expect(stderr).not.toContain(password);
+    expect(stderr).not.toContain("$2");
+  }, 30000);
+
+  test("on again makes a new password, and the previous one stops", async () => {
+    formerPassword = password;
+    password = await turnOn();
+    expect(password).not.toBe(formerPassword);
+    expect(envLines("BROADCAST_AUTH").length).toBe(1);
+    expect(envLines("BROADCAST_FALLBACK_HASH").length).toBe(1);
+    expect(await statusWith(formerPassword)).toBe(401);
+    expect(await statusWith(password)).toBe(200);
+  }, 90000);
+
+  test("off removes the hash and brings the provider's sign-in back, and the password stops", async () => {
+    const { stdout, stderr, status } = await fallback("off");
+    expect([status, status === 0 ? "" : stderr]).toEqual([0, ""]);
+    expect(stdout + stderr).not.toContain("$2");
+    expect(envLines("BROADCAST_AUTH")).toEqual(["BROADCAST_AUTH=oauth2"]);
+    expect(envLines("BROADCAST_FALLBACK_HASH")).toEqual(["BROADCAST_FALLBACK_HASH="]);
+    expect((await fallback("status")).stdout).toBe("oauth2\n");
+
+    // oauth2-proxy is still down: closed, not open.
+    expect(await statusWith(password)).toBe(502);
+    await auth.upServices(["--no-deps", "oauth2-proxy"]);
+    await auth.startProvider();
+    const res = await auth.client().request("/", withPassword(password));
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toStartWith(`${PROVIDER_ORIGIN}/authorize`);
+    expect((await fetchWithTimeout(`${auth.listenUrl}/`, 5000))?.status).toBe(200);
+  }, 150000);
+
+  // Last, because it leaves the stack with no working Caddy.
+  test.each([
+    ["empty", "BROADCAST_FALLBACK_HASH=\n"],
+    ["missing", ""],
+  ])("password mode with the hash %s never serves the Broadcast Page", async (_, line) => {
+    writeFileSync(envFile, `${readFileSync(`${ROOT}/test/test.env`, "utf8")}BROADCAST_AUTH=password\n${line}`);
+    await auth.compose(["up", "-d", "--no-deps", "--force-recreate", "caddy"]);
+    // Caddy refuses its configuration, for this reason and no other.
+    const refused = await pollUntil(20, async () => (await auth.compose(["logs", "--no-log-prefix", "caddy"])).output.includes("auth-password.caddy"));
+    expect(refused).toBe(true);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      // Docker publishes a new port each time it restarts Caddy, and none between.
+      const port = (await auth.composePort("caddy", 8443)).match(/:([1-9]\d*)$/)?.[1];
+      if (port) expect(await broadcastStatus("/", `https://127.0.0.1:${port}`)).toBe(0);
+      await Bun.sleep(500);
+    }
+    const { stdout, status } = await fallback("status");
+    expect([stdout, status]).toEqual(["", 1]);
+  }, 60000);
 });

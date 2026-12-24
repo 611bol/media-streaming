@@ -56,6 +56,9 @@ services:
       # The Broadcast Page's sign-in mode. Caddy imports auth-<mode>.caddy, so
       # a mode needs its file mounted below. See the Caddyfile.
       BROADCAST_AUTH: ${BROADCAST_AUTH:-oauth2}
+      # The `password` mode's bcrypt hash. scripts/broadcast-fallback.sh writes
+      # it. In that mode, an empty hash stops Caddy.
+      BROADCAST_FALLBACK_HASH: ${BROADCAST_FALLBACK_HASH:-}
       # OPTIONAL. The logo's text alternative on the Listen Page. Empty means
       # the logo is decoration (alt=""). Served in /branding.json.
       CHURCH_NAME: ${CHURCH_NAME:-}
@@ -63,6 +66,7 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./caddy/tls-acme.caddy:/etc/caddy/tls-acme.caddy:ro
       - ./caddy/auth-oauth2.caddy:/etc/caddy/auth-oauth2.caddy:ro
+      - ./caddy/auth-password.caddy:/etc/caddy/auth-password.caddy:ro
       # The template for /branding.json on the Listen origin.
       - ./caddy/branding.json:/etc/caddy/listen/branding.json:ro
       # The church's own logo: branding/logo.svg or logo.png, and optionally
