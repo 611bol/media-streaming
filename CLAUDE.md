@@ -190,6 +190,23 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   with the same metadata labels. Note that `test/page-ui.test.ts` still runs in its own
   `bun test` invocation (as `package.json`'s `"test"` script does) because HappyDOM registers
   browser globals on `globalThis`, not because of Docker contention.
+- **Test teardown is interrupt-safe (`SIGINT`/`SIGTERM`) and crash-safe (`SIGKILL` / agent
+  abort), via in-process signal handlers and a detached pipe-watching reaper.**
+  `TestLifecycle` in `test/helpers.ts` tracks every active `TestStack` and standalone test
+  container (`registerTestContainer()` / `unregisterTestContainer()`, used by
+  `test/config.test.ts` as well as `TestStack.up()`, `down()`, `trackContainer()`, and
+  `runContainer()`). On the first active resource, it installs idempotent `SIGINT` and
+  `SIGTERM` handlers (which tear down every active container and Compose stack before
+  exiting with `130` / `143`) and lazily spawns a lightweight detached reaper process
+  (`test/reaper.ts`, `detached: true`, `unref()`ed) fed with flushed NDJSON
+  register/unregister events over its stdin pipe. On clean teardown, every resource is
+  unregistered before the pipe closes so the reaper sees EOF with an empty set and exits
+  immediately with zero lingering processes. On `SIGKILL`, crash, or aborted agent session,
+  kernel EOF wakes the reaper immediately to remove every remaining standalone/helper
+  container (`docker rm -f`), Compose project (`down -v --remove-orphans`), and any
+  leftover labeled container, network, or volume belonging strictly to that dead owner PID
+  (`mediastreaming.test.pid=<pid>`) — without ever disturbing sibling stacks/worktrees or
+  deleting the cached `media-streaming-caddy:test-<hash>` image.
 
 ## Working on this
 
@@ -213,8 +230,11 @@ with auto-named containers, OS-assigned ephemeral loopback ports (`127.0.0.1:0` 
 Caddy and Chrome DevTools), and `mediastreaming.test=true` metadata labels, so they run
 safely beside a live service stack, across concurrent git worktrees, and under
 `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own `bun test` process for
-HappyDOM global isolation). Manual `docker compose ... -f test/docker-compose.test.yml up -d`
-preview runs keep defaulting Caddy to host ports `18080` and `18443`.
+HappyDOM global isolation). Active test stacks and ad-hoc containers are torn down
+automatically on `SIGINT`/`SIGTERM` by in-process signal handlers and on `SIGKILL`/abort by
+the detached pipe-watching reaper (`test/reaper.ts`), while preserving the content-hashed
+test Caddy image. Manual `docker compose ... -f test/docker-compose.test.yml up -d` preview
+runs keep defaulting Caddy to host ports `18080` and `18443`.
 
 Clean up leaked Docker test resources, forgotten manual test-overlay stacks, or old
 content-hashed test Caddy images on demand with `bun run test:clean` (`scripts/test-clean.ts`):
@@ -226,12 +246,13 @@ bun run test:clean --all        # tear down every mediastreaming.test=true stack
 bun run test:clean --images     # prune unused media-streaming-caddy:test-* tags (keeps this worktree's tag unless --all; never removes :cloudflare)
 ```
 
-Six seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
+Seven seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
 
 | File | Seam | Asserts |
 |---|---|---|
 | `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
+| `teardown.test.ts` | `TestLifecycle` signal handlers and detached reaper (`test/reaper.ts`) | `SIGINT`, `SIGTERM`, `SIGKILL`, and clean-exit cleanup leave zero leftovers or lingering reapers while keeping sibling stacks and the cached test Caddy image untouched |
 | `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |

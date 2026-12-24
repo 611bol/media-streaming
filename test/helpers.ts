@@ -14,8 +14,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pidIsAlive, type ReaperMessage } from "./reaper";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
+const REAPER_SCRIPT = fileURLToPath(new URL("./reaper.ts", import.meta.url));
 
 export const TEST_LABEL_KEY = "mediastreaming.test";
 export const TEST_LABEL_VALUE = "true";
@@ -260,13 +262,211 @@ export async function ensureTestCaddyImage(
 	return { image, built: true };
 }
 
-function pidIsAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "EPERM";
+export interface ReaperHandle {
+	readonly pid: number;
+	send(msg: ReaperMessage): void;
+	close(): void;
+}
+
+export interface SignalTarget {
+	on(signal: "SIGINT" | "SIGTERM", listener: () => void): unknown;
+	off(signal: "SIGINT" | "SIGTERM", listener: () => void): unknown;
+}
+
+export interface RegisteredStack {
+	readonly project: string;
+	readonly composeArgs: readonly string[];
+	reaperEnv(): Record<string, string>;
+	down(): Promise<void>;
+}
+
+// Spawns the detached pipe-watching reaper (`test/reaper.ts`). The child runs
+// in its own session/process group (`detached: true`) and is `unref()`ed so it
+// never blocks normal process exit; every NDJSON message is flushed straight
+// to the kernel pipe so even an immediate SIGKILL delivers the registration
+// before kernel EOF wakes the reaper.
+export function spawnDetachedReaper(ownerPid: number = process.pid, cwd: string = ROOT): ReaperHandle {
+	const proc = Bun.spawn(
+		[process.execPath, REAPER_SCRIPT, "--owner-pid", String(ownerPid), "--cwd", cwd],
+		{
+			cwd,
+			stdin: "pipe",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		},
+	);
+	proc.unref();
+	let closed = false;
+	return {
+		pid: proc.pid,
+		send(msg: ReaperMessage) {
+			if (closed) return;
+			try {
+				proc.stdin.write(`${JSON.stringify(msg)}\n`);
+				proc.stdin.flush();
+			} catch {
+				// Pipe already closed; reaper is exiting or gone.
+			}
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			try {
+				proc.stdin.end();
+			} catch {
+				// Already closed.
+			}
+		},
+	};
+}
+
+export interface TestLifecycleOptions {
+	spawnReaper?: () => ReaperHandle;
+	runDocker?: typeof docker;
+	signalTarget?: SignalTarget;
+	exit?: (code: number) => void;
+}
+
+// Coordinates interrupt-safe (SIGINT/SIGTERM) and crash-safe (detached reaper)
+// teardown for all TestStacks and standalone test containers owned by the
+// current process. The reaper and signal handlers are activated lazily on the
+// first resource registration and released as soon as the active set empties,
+// leaving zero lingering processes on normal completion.
+export class TestLifecycle {
+	#stacks = new Map<string, RegisteredStack>();
+	#containers = new Set<string>();
+	#reaper: ReaperHandle | null = null;
+	#handlersInstalled = false;
+	#teardownPromise: Promise<void> | null = null;
+	#signalHandling = false;
+	#shuttingDown = false;
+
+	#spawnReaper: () => ReaperHandle;
+	#runDocker: typeof docker;
+	#signalTarget: SignalTarget;
+	#exit: (code: number) => void;
+	#onSigint = () => this.#handleSignal(130);
+	#onSigterm = () => this.#handleSignal(143);
+
+	constructor(options: TestLifecycleOptions = {}) {
+		this.#spawnReaper = options.spawnReaper ?? (() => spawnDetachedReaper());
+		this.#runDocker = options.runDocker ?? docker;
+		this.#signalTarget = options.signalTarget ?? process;
+		this.#exit = options.exit ?? ((code) => process.exit(code));
 	}
+
+	get reaperPid(): number | null {
+		return this.#reaper?.pid ?? null;
+	}
+
+	#ensureActive(): void {
+		if (!this.#handlersInstalled) {
+			this.#signalTarget.on("SIGINT", this.#onSigint);
+			this.#signalTarget.on("SIGTERM", this.#onSigterm);
+			this.#handlersInstalled = true;
+		}
+		if (!this.#reaper) {
+			this.#reaper = this.#spawnReaper();
+		}
+	}
+
+	#releaseIfIdle(): void {
+		if (this.#shuttingDown || this.#stacks.size > 0 || this.#containers.size > 0) return;
+		if (this.#reaper) {
+			this.#reaper.close();
+			this.#reaper = null;
+		}
+		if (this.#handlersInstalled) {
+			this.#signalTarget.off("SIGINT", this.#onSigint);
+			this.#signalTarget.off("SIGTERM", this.#onSigterm);
+			this.#handlersInstalled = false;
+		}
+	}
+
+	registerStack(stack: RegisteredStack): void {
+		this.#ensureActive();
+		this.#stacks.set(stack.project, stack);
+		this.#reaper?.send({
+			op: "register-stack",
+			project: stack.project,
+			composeArgs: [...stack.composeArgs],
+			env: stack.reaperEnv(),
+		});
+	}
+
+	unregisterStack(project: string): void {
+		if (!this.#stacks.delete(project)) return;
+		this.#reaper?.send({ op: "unregister-stack", project });
+		this.#releaseIfIdle();
+	}
+
+	registerContainer(name: string): void {
+		this.#ensureActive();
+		this.#containers.add(name);
+		this.#reaper?.send({ op: "register-container", name });
+	}
+
+	unregisterContainer(name: string): void {
+		if (!this.#containers.delete(name)) return;
+		this.#reaper?.send({ op: "unregister-container", name });
+		this.#releaseIfIdle();
+	}
+
+	teardownAll(): Promise<void> {
+		if (this.#teardownPromise) return this.#teardownPromise;
+		this.#shuttingDown = true;
+		this.#teardownPromise = (async () => {
+			try {
+				// Remove standalone and helper containers before Compose stacks so
+				// attached containers never block network removal.
+				const containers = Array.from(this.#containers);
+				if (containers.length > 0) {
+					await this.#runDocker(["rm", "-f", ...containers]).catch(() => {});
+					for (const name of containers) {
+						this.#containers.delete(name);
+						this.#reaper?.send({ op: "unregister-container", name });
+					}
+				}
+				const stacks = Array.from(this.#stacks.values());
+				if (stacks.length > 0) {
+					await Promise.allSettled(stacks.map((stack) => stack.down()));
+				}
+			} finally {
+				this.#shuttingDown = false;
+				this.#teardownPromise = null;
+				if (this.#reaper) {
+					this.#reaper.close();
+					this.#reaper = null;
+				}
+				if (this.#handlersInstalled) {
+					this.#signalTarget.off("SIGINT", this.#onSigint);
+					this.#signalTarget.off("SIGTERM", this.#onSigterm);
+					this.#handlersInstalled = false;
+				}
+			}
+		})();
+		return this.#teardownPromise;
+	}
+
+	#handleSignal(code: number): void {
+		if (this.#signalHandling) return;
+		this.#signalHandling = true;
+		void this.teardownAll().finally(() => {
+			this.#signalHandling = false;
+			this.#exit(code);
+		});
+	}
+}
+
+export const defaultLifecycle = new TestLifecycle();
+
+export function registerTestContainer(name: string): void {
+	defaultLifecycle.registerContainer(name);
+}
+
+export function unregisterTestContainer(name: string): void {
+	defaultLifecycle.unregisterContainer(name);
 }
 
 // Serializes worktree-local filesystem mutations (such as `bun install`,
@@ -364,6 +564,7 @@ export interface TestStackOptions {
 	fetchWithTimeout?: typeof fetchWithTimeout;
 	runDocker?: typeof docker;
 	runDockerStreams?: typeof dockerStreams;
+	lifecycle?: TestLifecycle | null;
 }
 
 export interface RunContainerOptions {
@@ -387,9 +588,11 @@ export class TestStack {
 	#listenPort: number | null = null;
 	#broadcastPort: number | null = null;
 	#trackedContainers = new Set<string>();
+	#downPromise: Promise<void> | null = null;
 	#fetchWithTimeout: typeof fetchWithTimeout;
 	#runDocker: typeof docker;
 	#runDockerStreams: typeof dockerStreams;
+	#lifecycle: TestLifecycle | null;
 
 	constructor(options: TestStackOptions = {}) {
 		this.project = options.project ?? nextStackProject();
@@ -398,6 +601,22 @@ export class TestStack {
 		this.#fetchWithTimeout = options.fetchWithTimeout ?? fetchWithTimeout;
 		this.#runDocker = options.runDocker ?? docker;
 		this.#runDockerStreams = options.runDockerStreams ?? dockerStreams;
+		this.#lifecycle =
+			options.lifecycle !== undefined
+				? options.lifecycle
+				: options.runDocker
+					? null
+					: defaultLifecycle;
+	}
+
+	reaperEnv(): Record<string, string> {
+		return {
+			TEST_CADDY_IMAGE: testCaddyImage(),
+			TEST_LISTEN_BIND: "127.0.0.1:0",
+			TEST_BROADCAST_BIND: "127.0.0.1:0",
+			TEST_WORKTREE: ROOT,
+			TEST_OWNER_PID: String(process.pid),
+		};
 	}
 
 	get listenPort(): number {
@@ -433,11 +652,13 @@ export class TestStack {
 
 	trackContainer(name: string): string {
 		this.#trackedContainers.add(name);
+		this.#lifecycle?.registerContainer(name);
 		return name;
 	}
 
 	untrackContainer(name: string): void {
 		this.#trackedContainers.delete(name);
+		this.#lifecycle?.unregisterContainer(name);
 	}
 
 	compose(
@@ -483,6 +704,7 @@ export class TestStack {
 	}
 
 	async up(): Promise<void> {
+		this.#lifecycle?.registerStack(this);
 		const { output, status } = await this.compose(["up", "-d"]);
 		if (status !== 0) {
 			throw new Error(`could not start stack ${this.project}:\n${output}`);
@@ -549,14 +771,36 @@ export class TestStack {
 	}
 
 	async down(extraContainers: string[] = []): Promise<void> {
-		const toRemove = Array.from(new Set([...this.#trackedContainers, ...extraContainers]));
-		if (toRemove.length > 0) {
-			await this.#runDocker(["rm", "-f", ...toRemove]);
+		if (this.#downPromise) {
+			if (extraContainers.length > 0) {
+				await this.#runDocker(["rm", "-f", ...extraContainers]);
+				for (const name of extraContainers) {
+					this.#trackedContainers.delete(name);
+					this.#lifecycle?.unregisterContainer(name);
+				}
+			}
+			return this.#downPromise;
 		}
-		this.#trackedContainers.clear();
-		await this.compose(["down", "-v", "--remove-orphans"]);
-		this.#listenPort = null;
-		this.#broadcastPort = null;
+		this.#downPromise = (async () => {
+			try {
+				const toRemove = Array.from(new Set([...this.#trackedContainers, ...extraContainers]));
+				if (toRemove.length > 0) {
+					await this.#runDocker(["rm", "-f", ...toRemove]);
+				}
+				for (const name of toRemove) {
+					this.#trackedContainers.delete(name);
+					this.#lifecycle?.unregisterContainer(name);
+				}
+				this.#trackedContainers.clear();
+				await this.compose(["down", "-v", "--remove-orphans"]);
+				this.#listenPort = null;
+				this.#broadcastPort = null;
+				this.#lifecycle?.unregisterStack(this.project);
+			} finally {
+				this.#downPromise = null;
+			}
+		})();
+		return this.#downPromise;
 	}
 }
 
