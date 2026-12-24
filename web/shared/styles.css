@@ -20,9 +20,6 @@
 	--accent: oklch(0.97 0 0);
 	--accent-foreground: oklch(0.205 0 0);
 	--destructive: oklch(0.577 0.245 27.325);
-	--live: oklch(0.52 0.2 27);
-	--heard: oklch(0.52 0.2 27);
-	--muted-button: oklch(0.5 0.13 150);
 	--border: oklch(0.922 0 0);
 	--input: oklch(0.85 0 0);
 	--ring: oklch(0.708 0 0);
@@ -43,7 +40,6 @@
 		--accent: oklch(0.269 0 0);
 		--accent-foreground: oklch(0.985 0 0);
 		--destructive: oklch(0.704 0.191 22.216);
-		--live: oklch(0.7 0.19 25);
 		--border: oklch(1 0 0 / 10%);
 		--input: oklch(1 0 0 / 20%);
 		--ring: oklch(0.556 0 0);
@@ -67,9 +63,6 @@
 	--color-accent: var(--accent);
 	--color-accent-foreground: var(--accent-foreground);
 	--color-destructive: var(--destructive);
-	--color-live: var(--live);
-	--color-heard: var(--heard);
-	--color-muted-button: var(--muted-button);
 	--color-border: var(--border);
 	--color-input: var(--input);
 	--color-ring: var(--ring);
@@ -88,21 +81,23 @@
 	}
 }
 
-/* The Listen Page's type (the design of 2026-12-17): the platform's own
-   font, with the Hong Kong Chinese faces named so that 粵語 and 普通话 draw in
-   a face that has them. Nothing is fetched: these are installed fonts. */
-.listen-page {
+/* Both pages' type (the design of 2026-12-17): the platform's own font, with
+   the Hong Kong Chinese faces named so that 粵語 and 普通话 draw in a face
+   that has them. Nothing is fetched: these are installed fonts. */
+.listen-page,
+.broadcast-page {
 	font-family: system-ui, -apple-system, "PingFang HK", "Noto Sans HK", sans-serif;
 }
 @media (prefers-color-scheme: dark) {
-	body:has(.listen-page) {
+	body:has(.listen-page, .broadcast-page) {
 		background-color: #0f1115;
 	}
 }
 
-/* The Listen Page's two moving marks (#41): the Live dot pulses, and the
-   Playing bars move. Both stop for a Listener who asks for less motion. */
-.listen-live-dot {
+/* The moving Live dot (Listen Page #41 and Broadcast Page #50) and the Listen
+   Page's Playing bars. All stop for someone who asks for less motion. */
+.listen-live-dot,
+.broadcast-live-dot {
 	animation: listen-live-breathe 1.6s ease-out infinite;
 }
 @keyframes listen-live-breathe {
@@ -135,6 +130,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
 	.listen-live-dot,
+	.broadcast-live-dot,
 	.listen-bar {
 		animation: none;
 	}

@@ -21,6 +21,7 @@
   "broadcastPanelLive": "Live",
   "broadcastPanelNotLive": "Hindi live",
   "broadcastPanelUnknown": "Hindi alam",
+  "broadcastPillLiveMuted": "Live · Naka-mute",
   "broadcastServerDown": "Hindi sumasagot ang media server. Hindi ka makakapag-live hangga't hindi ito bumabalik. Patuloy na nagche-check ang pahinang ito.",
   "broadcastMuteMuted": "Naka-mute. Pindutin para i-unmute.",
   "broadcastMuteHeard": "Naririnig ka. Pindutin para i-mute.",

@@ -21,6 +21,7 @@
   "broadcastPanelLive": "Sedang siaran",
   "broadcastPanelNotLive": "Tidak siaran",
   "broadcastPanelUnknown": "Tidak diketahui",
+  "broadcastPillLiveMuted": "Siaran · Dibisukan",
   "broadcastServerDown": "Server media tidak merespons. Anda tidak dapat mulai siaran sebelum server pulih. Halaman ini terus memeriksa.",
   "broadcastMuteMuted": "Dibisukan. Ketuk untuk menyuarakan.",
   "broadcastMuteHeard": "Anda terdengar. Ketuk untuk membisukan.",

@@ -21,6 +21,7 @@
   "broadcastPanelLive": "Live",
   "broadcastPanelNotLive": "Not live",
   "broadcastPanelUnknown": "Unknown",
+  "broadcastPillLiveMuted": "Live · Muted",
   "broadcastServerDown": "The media server is not responding. You cannot go live until it is back. This page keeps checking.",
   "broadcastMuteMuted": "Muted. Tap to unmute.",
   "broadcastMuteHeard": "You are heard. Tap to mute.",

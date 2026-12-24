@@ -21,6 +21,7 @@
   "broadcastPanelLive": "配信中",
   "broadcastPanelNotLive": "配信していません",
   "broadcastPanelUnknown": "不明",
+  "broadcastPillLiveMuted": "配信中 · ミュート",
   "broadcastServerDown": "メディアサーバーが応答していません。サーバーが復旧するまで配信を開始できません。このページは確認を続けます。",
   "broadcastMuteMuted": "ミュート中。タップで解除。",
   "broadcastMuteHeard": "声が届いています。タップでミュート。",

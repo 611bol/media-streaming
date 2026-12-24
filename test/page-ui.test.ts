@@ -690,12 +690,43 @@ describe("the Listen Page and the Broadcast Page", () => {
 		"an Interpreter opens the Broadcast Page",
 		async () => {
 			await openBroadcastPage();
+			await choose("#language", "en");
 			expect(document.title).toContain("Broadcast");
 			expect(document.body.textContent).toContain("Broadcast");
 			// The page cannot ask for a microphone outside a secure context, so
 			// a failure here is worth naming before it becomes a puzzle about
 			// getUserMedia.
 			expect(window.isSecureContext).toBe(true);
+
+			// Visual alignment with the Listen Page (#50): full-window light/dark
+			// shell with a 320px minimum width, full-bleed header band outside
+			// <main> holding the title, state pill and compact #language select
+			// (no church logo), green level meter fill, and solid green Go live.
+			const shell = document.querySelector<HTMLElement>(".broadcast-page")!;
+			expectClasses(shell, ["min-w-[20rem]", "bg-white", "dark:bg-[#0f1115]"]);
+
+			const header = document.querySelector<HTMLElement>("#broadcast-header")!;
+			const main = document.querySelector<HTMLElement>("main")!;
+			expect(main.contains(header)).toBe(false);
+			expectClasses(header, ["bg-[#eef2f7]", "dark:bg-[#1a1d23]"]);
+			expect(header.querySelector("#language")).not.toBeNull();
+			expect(document.querySelector("#logoBand, img")).toBeNull();
+
+			const pill = document.querySelector<HTMLElement>("#broadcast-state-pill")!;
+			expect(pill.dataset.state).toBe("notLive");
+			expect(pill.textContent).toBe("Not live");
+			expectClasses(pill, ["bg-[#f3f4f6]", "dark:bg-[#1f2228]"]);
+			expect(pill.querySelector(".broadcast-live-dot")).toBeNull();
+
+			expectClasses(document.querySelector<HTMLElement>("#level-fill")!, ["bg-[#22c55e]"]);
+			expectClasses(document.querySelector<HTMLElement>("#golive")!, ["bg-[#166534]", "rounded-xl"]);
+
+			// Mute sits above Stop in DOM order, and Stop is an outlined red
+			// button so an Interpreter never hits Stop when reaching for Mute.
+			const mute = document.querySelector<HTMLButtonElement>("#mute")!;
+			const stop = document.querySelector<HTMLButtonElement>("#stop")!;
+			expect(Boolean(mute.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+			expectClasses(stop, ["border-[#b91c1c]", "text-[#b91c1c]", "dark:text-[#fca5a5]", "rounded-xl"]);
 		},
 		30000,
 	);
@@ -829,19 +860,35 @@ describe("the Listen Page and the Broadcast Page", () => {
 				expect(clones.length).toBe(before + 1);
 				expect(sent.enabled).toBe(false);
 				const mute = document.querySelector<HTMLButtonElement>("#mute")!;
+				const pill = document.querySelector<HTMLElement>("#broadcast-state-pill")!;
 				expect(mute.hidden).toBe(false);
 				expect(mute.dataset.state).toBe("muted");
+				expectClasses(mute, ["bg-[#166534]"]);
+				expect(pill.dataset.state).toBe("liveMuted");
+				expect(pill.textContent).toBe("Live · Muted");
+				expectClasses(pill, ["bg-[#e9f8ef]", "dark:bg-[#12291c]"]);
+				expect(pill.querySelector(".broadcast-live-dot")).not.toBeNull();
 				expect(text("#status")).toContain("muted");
+
+				// The header pill translates across all six catalogues (#50).
+				await choose("#language", "ja");
+				expect(pill.textContent).toBe("配信中 · ミュート");
+				await choose("#language", "en");
 
 				// Unmuting enables the clone only. The meter reads the original,
 				// which is never disabled.
 				await click("#mute");
 				expect(sent.enabled).toBe(true);
 				expect(mute.dataset.state).toBe("heard");
+				expectClasses(mute, ["bg-[#b91c1c]"]);
 				expect(mute.getAttribute("aria-pressed")).toBe("false");
+				expect(pill.dataset.state).toBe("live");
+				expect(pill.textContent).toBe("Live");
+				expect(pill.querySelector(".broadcast-live-dot")).not.toBeNull();
 				expect(text("#status")).toContain("You are live");
 				await click("#mute");
 				expect(sent.enabled).toBe(false);
+				expect(pill.dataset.state).toBe("liveMuted");
 
 				// Closing the page deletes the session, with a request that
 				// outlives the page.
@@ -855,6 +902,8 @@ describe("the Listen Page and the Broadcast Page", () => {
 				await waitFor(() => document.querySelector<HTMLButtonElement>("#golive")!.hidden === false, 15000, "the page to stop");
 				expect(sent.stopped).toBe(true);
 				expect(mute.hidden).toBe(true);
+				expect(pill.dataset.state).toBe("notLive");
+				expect(pill.textContent).toBe("Not live");
 			} finally {
 				globalThis.fetch = real;
 			}
@@ -2011,15 +2060,23 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 
 			const ids = () => Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.channel);
 			await waitFor(() => ids().join(",") === CHANNEL_LIST, 15000, "the panel to list every Channel in the Channel List");
+			expect(document.querySelectorAll("#channel-panel button").length).toBe(0);
 			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 15000, "the idle Channel to read as not Live");
-			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Not live");
+			const idleRow = document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!;
+			expect(idleRow.textContent).toContain("Not live");
+			expectClasses(idleRow.querySelector<HTMLElement>(".panel-status")!, ["bg-[#f3f4f6]", "dark:bg-[#1f2228]"]);
 
-			// A Channel somebody else publishes on shows as Live, though it is
-			// not the Channel this Interpreter selected.
+			// A Channel somebody else publishes on shows as Live in green (matching
+			// the Listen Page, never red), though it is not the Channel this
+			// Interpreter selected.
 			await docker(["rm", "-f", PANEL_TONE]);
 			await startTone(PANEL_TONE, PANEL_CHANNEL, 40);
 			await waitFor(() => panelStatus(PANEL_CHANNEL) === "live", 60000, "the panel to show the other Channel as Live");
-			expect(document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!.textContent).toContain("Live");
+			const liveRow = document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!;
+			expect(liveRow.textContent).toContain("Live");
+			const liveBadge = liveRow.querySelector<HTMLElement>(".panel-status")!;
+			expectClasses(liveBadge, ["bg-[#e9f8ef]", "border-[#86d3a3]", "dark:bg-[#12291c]", "dark:border-[#2f9e5c]"]);
+			expect(liveBadge.querySelector(".broadcast-live-dot")).not.toBeNull();
 
 			// ...and goes back to not Live when the publisher stops.
 			await docker(["rm", "-f", PANEL_TONE]);
@@ -2055,11 +2112,15 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 				expect(banner().textContent).toContain("The media server is not responding");
 
 				// The page must not call the Channel free: go-live is disabled,
-				// no Channel claims to be not Live, and the page says it cannot tell.
+				// no Channel claims to be not Live, the header pill stays Not live,
+				// and the page says it cannot tell.
 				expect(goLive().disabled).toBe(true);
+				expectClasses(banner(), ["bg-[#b91c1c]"]);
+				expect(document.querySelector<HTMLElement>("#broadcast-state-pill")!.dataset.state).toBe("notLive");
 				const rows = Array.from(document.querySelectorAll<HTMLElement>("#channel-panel li")).map((li) => li.dataset.status);
 				expect(rows.length).toBeGreaterThan(0);
 				expect(rows.every((status) => status === "unknown")).toBe(true);
+				expectClasses(document.querySelector<HTMLElement>("#channel-panel .panel-status")!, ["border-dashed", "border-[#d1d5db]"]);
 				expect(document.querySelector<HTMLElement>("#status")!.textContent).toContain("cannot tell");
 
 				// In the Interpreter's own language.
