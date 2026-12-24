@@ -29,6 +29,7 @@ import {
   TEST_OWNER_PID_LABEL,
   TEST_WORKTREE_LABEL,
 } from "./helpers";
+import { IDENTITY, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -981,4 +982,176 @@ describe("the church's logo, with other branding folders", () => {
     await recreateCaddyWithBranding(dir);
     expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: null, logoDark: null });
   }, 60000);
+});
+
+// --- the Broadcast Page's sign-in (issue #55, ADR 0008) -------------------
+//
+// A stack of its own, with oauth2-proxy in the Broadcast Page's request path and
+// a mock OpenID provider.
+
+describe("the Broadcast Page's sign-in", () => {
+  const auth = new SignInStack();
+  afterAll(() => auth.down(), 60000);
+
+  // ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml.
+  const ACCESS_TOKEN_LIFE = 10000;
+
+  function sessionCookies(res: Response): string[] {
+    return res.headers.getSetCookie().filter((cookie) => /^_oauth2_proxy(_\d+)?=[^;]/.test(cookie));
+  }
+
+  test("Listeners are served while the provider is unreachable, and the Broadcast Page stays closed", async () => {
+    await auth.upWithoutProvider();
+    expect((await fetchWithTimeout(`${auth.listenUrl}/`, 5000))?.status).toBe(200);
+    // Closed, not open: with no oauth2-proxy there is nobody to let a request in.
+    expect((await auth.client().request("/")).status).toBe(502);
+    // And it recovers when the provider does, with nobody touching it.
+    await auth.startProvider();
+  }, 150000);
+
+  test("opening the page without a sign-in goes to the provider, with this deployment's callback", async () => {
+    const res = await auth.client().request("/");
+    expect(res.status).toBe(302);
+    const to = new URL(res.headers.get("location")!);
+    expect(to.origin + to.pathname).toBe(`${PROVIDER_ORIGIN}/authorize`);
+    expect(to.searchParams.get("redirect_uri")).toBe("https://broadcast.test:18443/oauth2/callback");
+  });
+
+  test.each([
+    ["GET", `/hls/${CHANNEL}/index.m3u8`],
+    ["GET", "/channels.json"],
+    ["POST", `/${CHANNEL}/whip`],
+    ["PATCH", `/${CHANNEL}/whip/some-session`],
+    ["DELETE", `/${CHANNEL}/whip/some-session`],
+  ])("%s %s without a sign-in is 401, never a redirect", async (method, path) => {
+    const res = await auth.client().request(path, { method });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  test("signing in sets an encrypted HttpOnly Secure cookie, and opens the page with no name in the response", async () => {
+    const client = auth.client();
+    const callback = await client.signIn();
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("/");
+
+    const session = sessionCookies(callback);
+    // The mock's tokens are long, so this session needs more than one cookie.
+    // That is the case ADR 0008 found Caddy's forward_auth to break.
+    expect(session.length).toBeGreaterThan(1);
+    for (const cookie of session) {
+      expect(cookie).toMatch(/; HttpOnly/i);
+      expect(cookie).toMatch(/; Secure/i);
+    }
+    const stored = [...client.broadcastCookies.values()].join("");
+    const readable = stored + Buffer.from(stored, "base64url").toString("latin1");
+    for (const name of IDENTITY) expect(readable).not.toContain(name);
+
+    const page = await client.request("/");
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("/assets/broadcast");
+    // Otherwise a stored copy opens later with no sign-in behind it.
+    expect(page.headers.get("cache-control")).toBe("no-cache");
+    for (const name of IDENTITY) expect(JSON.stringify([...page.headers])).not.toContain(name);
+
+    expect((await client.request("/channels.json")).status).toBe(200);
+    // The media server's own cookie check still comes back under /hls/.
+    const check = await client.request(`/hls/${CHANNEL}/index.m3u8`);
+    expect(check.headers.get("location")).toBe(`/hls/${CHANNEL}/index.m3u8?cookieCheck=1`);
+    expect((await client.request(check.headers.get("location")!)).status).toBe(404);
+  });
+
+  test("a sign-in survives a restart of oauth2-proxy", async () => {
+    const client = auth.client();
+    await client.signIn();
+    expect((await auth.compose(["restart", "oauth2-proxy"])).status).toBe(0);
+    // A request while it starts is a 502, which is not an answer about the sign-in.
+    let status = 502;
+    await pollUntil(30, async () => (status = (await client.request("/channels.json")).status) !== 502);
+    expect(status).toBe(200);
+  }, 60000);
+
+  test("after the access token expires, the next request renews the sign-in and the browser gets the new cookie", async () => {
+    const client = auth.client();
+    await client.signIn();
+    // Twice: the second renewal needs the refresh token that only the first
+    // renewal's cookie carried, so a lost cookie fails here.
+    for (const round of [1, 2]) {
+      const before = await auth.grants();
+      const held = client.broadcastCookies.get("_oauth2_proxy_0");
+      await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+
+      const res = await client.request("/channels.json");
+      expect(res.status).toBe(200);
+      expect(sessionCookies(res).length).toBeGreaterThan(1);
+      expect(client.broadcastCookies.get("_oauth2_proxy_0")).not.toBe(held);
+      const after = await auth.grants();
+      expect(after.refresh_token - before.refresh_token, `renewal ${round}`).toBe(1);
+      expect(after.rejected - before.rejected).toBe(0);
+      expect(after.authorization_code - before.authorization_code).toBe(0);
+    }
+    expect((await client.request("/")).status).toBe(200);
+  }, 60000);
+
+  test("oauth2-proxy logs nothing about a sign-in, a request, a renewal, or a sign-in that ended", async () => {
+    const before = (await auth.compose(["logs", "--no-log-prefix", "oauth2-proxy"])).output;
+
+    const client = auth.client();
+    await client.signIn();
+    expect((await client.request("/")).status).toBe(200);
+    expect((await auth.client().request("/channels.json")).status).toBe(401);
+    await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+    expect((await client.request("/channels.json")).status).toBe(200);
+    // The error log names the person when the provider refuses a renewal.
+    await auth.revokeEverySignIn();
+    await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+    expect((await client.request("/channels.json")).status).toBe(401);
+    expect((await client.request("/")).status).toBe(302);
+
+    const after = (await auth.compose(["logs", "--no-log-prefix", "oauth2-proxy"])).output;
+    expect(after).toBe(before);
+    for (const name of IDENTITY) expect(after).not.toContain(name);
+  }, 60000);
+
+  test("the media server is never told who the Interpreter is", async () => {
+    const client = auth.client();
+    await client.signIn();
+    const marker = `probe-${Date.now()}`;
+    await client.request(`/hls/${CHANNEL}/index.m3u8?${marker}`);
+    await client.request(`/${CHANNEL}/whip/${marker}`, { method: "DELETE" });
+
+    // The overlay puts the media server's log at the level that shows each
+    // request it receives, with its headers.
+    let seen: string[] = [];
+    await pollUntil(10, async () => {
+      const { output } = await auth.compose(["logs", "--no-log-prefix", "mediamtx"]);
+      seen = output.split(/(?=\d{4}\/\d{2}\/\d{2} )/).filter((entry) => entry.includes("[c->s]") && entry.includes(marker));
+      return seen.length >= 2;
+    });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    for (const request of seen) {
+      expect(request).toMatch(/X-Forwarded-For/i); // so the headers are really there
+      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:|_oauth2_proxy/i);
+      for (const name of IDENTITY) expect(request).not.toContain(name);
+    }
+  }, 30000);
+
+  test("the internal site and oauth2-proxy are published nowhere", async () => {
+    expect(await auth.composePort("caddy", 8081)).toBe("");
+    expect(await auth.composePort("oauth2-proxy", 4180)).toBe("");
+  });
+
+  test("the Listen Page needs no sign-in, sets no session cookie, and serves a Live Channel", async () => {
+    await auth.startTestTone(TONE_ROLE, CHANNEL, 60);
+    expect(await pollUntil(40, () => servedPlaylist(`${auth.listenUrl}/hls/${AAC}/index.m3u8`))).toBe(true);
+    for (const path of ["/", "/channels.json", "/branding.json", `/hls/${CHANNEL}/index.m3u8`, `/hls/${AAC}/index.m3u8`]) {
+      const res = await fetch(auth.listenUrl + path, { redirect: "manual" });
+      expect([path, res.headers.get("set-cookie") ?? ""]).toEqual([path, expect.not.stringContaining("_oauth2_proxy")]);
+      expect([path, res.headers.get("location") ?? ""]).toEqual([path, expect.not.stringContaining("authorize")]);
+      expect([path, (await fetchWithTimeout(auth.listenUrl + path, 5000))?.status]).toEqual([path, 200]);
+    }
+    // The Listen origin has no sign-in to start.
+    expect((await fetchWithTimeout(`${auth.listenUrl}/oauth2/start`, 5000))?.status).toBe(404);
+    await auth.removeContainer(auth.containerName(TONE_ROLE));
+  }, 90000);
 });

@@ -31,7 +31,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT } from "./helpers";
+import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT, type TestStack } from "./helpers";
+import { BROADCAST_ORIGIN as SIGN_IN_ORIGIN, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -103,10 +104,10 @@ function toneWav(seconds: number): Buffer {
 	return wav;
 }
 
-async function startChromeContainer(role: string, autoplayPolicy: string): Promise<{ name: string; hostPort: number }> {
-	const name = stack.containerName(role);
-	await stack.removeContainer(name);
-	const { status, output } = await stack.runContainer(
+async function startChromeContainer(role: string, autoplayPolicy: string, on: TestStack = stack): Promise<{ name: string; hostPort: number }> {
+	const name = on.containerName(role);
+	await on.removeContainer(name);
+	const { status, output } = await on.runContainer(
 		role,
 		[
 			"-p",
@@ -122,6 +123,8 @@ async function startChromeContainer(role: string, autoplayPolicy: string): Promi
 			// The Interpreter origin is HTTPS with a certificate no browser
 			// trusts by default.
 			"--ignore-certificate-errors",
+			// The address the sign-in returns to. Only the sign-in tests use it.
+			`--host-resolver-rules=MAP ${new URL(SIGN_IN_ORIGIN).host} caddy:8443`,
 			// A headless browser has no microphone and nobody to grant it.
 			"--use-fake-device-for-media-stream",
 			"--use-fake-ui-for-media-stream",
@@ -354,7 +357,7 @@ beforeAll(async () => {
 }, 300000);
 
 afterAll(async () => {
-	await stack.down();
+	await Promise.all([stack.down(), auth.down()]);
 }, 60000);
 
 // --- the controls an Interpreter is offered ---------------------------------
@@ -937,6 +940,119 @@ test(
 			expect(behind).toBeLessThan(10);
 		} finally {
 			await stack.removeContainer(recoverTone);
+			view.close();
+		}
+	},
+	240000,
+);
+
+// --- an Interpreter signs in, and goes Live through the sign-in (issue #55) --
+//
+// On a stack of its own, behind oauth2-proxy and a mock provider, with a browser
+// of its own on that stack's private network. Needs a real browser: WHIP needs
+// WebRTC, and only a browser's own cookie store shows what happens when the
+// page's own requests meet a renewal at the same time.
+const auth = new SignInStack();
+let signInBrowser: Promise<{ wsUrl: string; hostPort: number }> | null = null;
+
+// The first test that needs them starts them, so that no other test waits.
+function bringUpSignIn(): Promise<{ wsUrl: string; hostPort: number }> {
+	signInBrowser ??= (async () => {
+		await auth.upWithoutProvider();
+		await auth.startProvider();
+		const { hostPort } = await startChromeContainer(DEFAULT_CHROME_ROLE, "no-user-gesture-required", auth);
+		return { wsUrl: await webSocketDebuggerUrl(hostPort), hostPort };
+	})();
+	return signInBrowser;
+}
+
+test(
+	"an Interpreter signs in, goes Live, stays signed in past several access tokens, and stops",
+	async () => {
+		const { wsUrl } = await bringUpSignIn();
+		const view = newView(wsUrl);
+		// Every WHIP exchange, as the browser saw it.
+		const whip: { method: string; path: string; status: number; location?: string }[] = [];
+		const asked = new Map<string, { method: string; body?: string }>();
+		const refused: string[] = [];
+		let offer = "";
+		try {
+			await view.navigate("about:blank");
+			await view.cdp("Network.enable");
+			view.addEventListener("Network.requestWillBeSent", (event) => {
+				const { requestId, request } = (event as any).data;
+				asked.set(requestId, { method: request.method });
+				if (request.method === "POST" && request.url.endsWith("/whip")) offer = request.postData ?? "";
+			});
+			view.addEventListener("Network.responseReceived", (event) => {
+				const { requestId, response } = (event as any).data;
+				const path = new URL(response.url).pathname;
+				if (response.status === 401) refused.push(path);
+				if (!/^\/[^/]+\/whip/.test(path)) return;
+				const location = Object.entries(response.headers).find(([name]) => name.toLowerCase() === "location")?.[1];
+				whip.push({ method: asked.get(requestId)!.method, path, status: response.status, location: location as string | undefined });
+			});
+
+			// The page's own address leads to the provider, and back to the page.
+			await view.navigate(SIGN_IN_ORIGIN + "/");
+			await waitFor(view, `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`, 15000, "the provider's sign-in page");
+			await view.click("#sign-in");
+			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+
+			await choose(view, "#channel", FREE_CHANNEL);
+			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
+			await untrustedClick(view, "#golive");
+			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}-aac/index.m3u8`), PLAYLIST_APPEARS, "Listeners to be served the Interpreter");
+
+			const [post] = whip;
+			expect(post).toMatchObject({ method: "POST", path: `/${FREE_CHANNEL}/whip`, status: 201 });
+			expect(post.location).toMatch(new RegExp(`^/${FREE_CHANNEL}/whip/[0-9a-f-]+$`));
+
+			// The page sends every ICE candidate in its offer, so it never needs a
+			// PATCH. Another WHIP client may, so the browser sends one here, for this
+			// same session.
+			const line = (start: string) => offer.split("\r\n").find((l) => l.startsWith(start));
+			const fragment = [line("a=ice-ufrag:"), line("a=ice-pwd:"), line("m=audio"), line("a=mid:"), line("a=candidate:"), ""].join("\r\n");
+			const patched = await view.evaluate<number>(
+				`fetch(${JSON.stringify(post.location)}, { method: 'PATCH', headers: { 'Content-Type': 'application/trickle-ice-sdpfrag', 'If-Match': '*' }, body: ${JSON.stringify(fragment)} }).then(r => r.status)`,
+			);
+			expect(patched).toBe(204);
+
+			// The page asks about all six Channels every two seconds. Stay Live past
+			// three access tokens, with a provider that takes a refresh token once.
+			const before = await auth.grants();
+			await sleep(32000);
+			const after = await auth.grants();
+			expect(after.refresh_token - before.refresh_token).toBeGreaterThanOrEqual(3);
+			expect(after.rejected).toBe(0);
+			expect(after.authorization_code).toBe(1);
+			expect(refused).toEqual([]);
+
+			await untrustedClick(view, "#stop");
+			await waitFor(view, "document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}/index.m3u8`, false), 15000, "the Channel to be free as soon as the session is deleted");
+			// Stop closes the WebRTC connection before it sends its DELETE, so the
+			// media server has often ended the session already and answers 404. It
+			// does the same with no sign-in. Either answer is the media server's own.
+			expect(whip.map(({ method, path }) => [method, path])).toEqual([
+				["POST", `/${FREE_CHANNEL}/whip`],
+				["PATCH", post.location!],
+				["DELETE", post.location!],
+			]);
+			expect([200, 404]).toContain(whip[2].status);
+
+			// So a session that is still open shows that a DELETE works: it answers
+			// 200, and it ends the broadcast.
+			whip.length = 0;
+			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled again");
+			await untrustedClick(view, "#golive");
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}/index.m3u8`), PLAYLIST_APPEARS, "the Channel to go Live again");
+			const open = whip[0].location!;
+			expect(open).not.toBe(post.location!);
+			expect(await view.evaluate<number>(`fetch(${JSON.stringify(open)}, { method: 'DELETE' }).then(r => r.status)`)).toBe(200);
+			await waitFor(view, playlistAnswers(`/hls/${FREE_CHANNEL}/index.m3u8`, false), 15000, "the Channel to be free after the DELETE");
+		} finally {
 			view.close();
 		}
 	},

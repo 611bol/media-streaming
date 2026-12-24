@@ -1,0 +1,2 @@
+# Test only: the Broadcast Page's routes with no sign-in in front of them.
+import broadcast_routes

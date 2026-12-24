@@ -91,7 +91,7 @@ export {
 
 // `--env-file` replaces the checkout's own .env, so no production value can
 // reach the test stack. docker-compose.yml's required keys read test/test.env.
-export const COMPOSE_FILES = [
+const SHARED_COMPOSE_FILES = [
 	"--env-file",
 	"test/test.env",
 	"-f",
@@ -99,6 +99,12 @@ export const COMPOSE_FILES = [
 	"-f",
 	"test/docker-compose.test.yml",
 ] as const;
+// The stack every test uses unless it is about the sign-in: the Broadcast Page
+// opens with no sign-in, and no provider runs.
+export const COMPOSE_FILES = [...SHARED_COMPOSE_FILES, "-f", "test/docker-compose.no-auth.yml"] as const;
+// The same stack with the sign-in on, against a mock provider (issue #55). See
+// SignInStack in test/sign-in.ts.
+export const AUTH_COMPOSE_FILES = [...SHARED_COMPOSE_FILES, "-f", "test/docker-compose.auth.yml"] as const;
 
 // Deterministic 12-hex-char SHA-256 of the Caddy build context (`caddy/`).
 // Only relative paths and contents enter the digest, so two worktrees with
@@ -269,6 +275,7 @@ export function testComposeEnvVars(): Record<string, string> {
 		TEST_CADDY_IMAGE: testCaddyImage(),
 		TEST_LISTEN_BIND: "127.0.0.1:0",
 		TEST_BROADCAST_BIND: "127.0.0.1:0",
+		TEST_MOCK_OIDC_BIND: "127.0.0.1:0",
 		TEST_WORKTREE: ROOT,
 		TEST_OWNER_PID: String(process.pid),
 	};
@@ -276,7 +283,7 @@ export function testComposeEnvVars(): Record<string, string> {
 
 // Environment for automated Docker Compose invocations:
 // - pins TEST_CADDY_IMAGE to this worktree's content-hashed tag
-// - binds Caddy's published ports to OS-assigned ephemeral loopback ports
+// - binds every published port to an OS-assigned ephemeral loopback port
 // - tags Compose services, networks, and volumes with this worktree and PID
 export function composeEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
 	const env: Record<string, string> = {};
@@ -351,6 +358,8 @@ export function prepareStack(): Promise<void> {
 
 export interface TestStackOptions {
 	project?: string;
+	// Which overlays the stack runs. The default is COMPOSE_FILES.
+	composeFiles?: readonly string[];
 	fetchWithTimeout?: typeof fetchWithTimeout;
 	runDocker?: SimpleDockerRunner;
 	runDockerStreams?: DockerRunner;
@@ -390,7 +399,7 @@ export class TestStack {
 	constructor(options: TestStackOptions = {}) {
 		this.project = options.project ?? nextStackProject();
 		this.network = `${this.project}_default`;
-		this.composeArgs = ["compose", "-p", this.project, ...COMPOSE_FILES];
+		this.composeArgs = ["compose", "-p", this.project, ...(options.composeFiles ?? COMPOSE_FILES)];
 		this.#fetchWithTimeout = options.fetchWithTimeout ?? fetchWithTimeout;
 		this.#runDocker = options.runDocker ?? runDocker;
 		this.#runDockerStreams = options.runDockerStreams ?? runDockerStreams;
@@ -435,6 +444,11 @@ export class TestStack {
 	containerName(role: string): string {
 		const safeRole = role.replace(/[^a-zA-Z0-9_.-]/g, "-");
 		return `${this.project}-${safeRole}`;
+	}
+
+	// The name Compose gives the one container of a service.
+	serviceContainer(service: string): string {
+		return `${this.project}-${service}-1`;
 	}
 
 	trackContainer(name: string): string {
@@ -513,11 +527,13 @@ export class TestStack {
 		if (!up) throw new Error(`stack ${this.project} came up but never answered ${this.listenUrl}/channels.json`);
 	}
 
-	async up(): Promise<void> {
+	// Starts the whole stack, or only the named services and what they depend on.
+	// Caddy must be one of them.
+	async up(services: string[] = []): Promise<void> {
 		await withRegisteredStack(
 			this,
 			async () => {
-				const { output, status } = await this.compose(["up", "-d"]);
+				const { output, status } = await this.compose(["up", "-d", ...services]);
 				if (this.#lifecycle?.teardownStarted) {
 					throw new Error(`stack ${this.project} startup interrupted by teardown`);
 				}
@@ -545,6 +561,19 @@ export class TestStack {
 			}
 			await this.resolvePorts();
 			await this.waitReady(30);
+		} finally {
+			this.#lifecycle?.endStackCreate(this.project);
+		}
+	}
+
+	// Adds services to a stack that is already up. `args` go to `up -d`.
+	async upServices(args: string[]): Promise<void> {
+		this.#lifecycle?.beginStackCreate(this.project);
+		try {
+			const { output, status } = await this.compose(["up", "-d", ...args]);
+			if (status !== 0) {
+				throw new Error(`could not start ${args.join(" ")} in stack ${this.project}:\n${output}`);
+			}
 		} finally {
 			this.#lifecycle?.endStackCreate(this.project);
 		}

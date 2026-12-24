@@ -414,7 +414,13 @@ export class BroadcastController extends Store<BroadcastView> {
 
 	async #pollStatuses(): Promise<void> {
 		const ids = this.state.channels.map((channel) => channel.id);
-		const answers = await Promise.all(ids.map(channelStatus));
+		// One Channel first, then the others together. When the sign-in is due to
+		// be renewed, the first request to arrive renews it, and the provider may
+		// take each refresh token only once. Six requests at the same time would
+		// all bring the same token, and the Interpreter would be signed out. The
+		// others wait, so they carry the renewed cookie (ADR 0008).
+		const [first, ...others] = ids;
+		const answers = first === undefined ? [] : [await channelStatus(first), ...(await Promise.all(others.map(channelStatus)))];
 		const statuses = Object.fromEntries(ids.map((id, index) => [id, answers[index]]));
 
 		// The panel is told about every Channel, always. But while this Interpreter
