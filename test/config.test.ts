@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AUTH_COMPOSE_FILES,
+  AUTHENTIK_COMPOSE_FILES,
   COMPOSE_FILES,
   composeEnv,
   createTestStack,
@@ -173,6 +174,10 @@ const OVERLAY_KEYS = [
   "TEST_LISTEN_BIND",
   "TEST_BROADCAST_BIND",
   "TEST_MOCK_OIDC_BIND",
+  "TEST_AUTHENTIK_BIND",
+  "AUTHENTIK_TEST",
+  "AUTHENTIK_PORT",
+  "AUTHENTIK_BASE_URL",
   "TEST_WORKTREE",
   "TEST_OWNER_PID",
   "TEST_BRANDING_DIR",
@@ -358,6 +363,7 @@ test("the test overlay labels every service for test identification, with empty 
 describe.each([
   { name: "no sign-in", files: COMPOSE_FILES, published: { caddy: [8080, 8443] } },
   { name: "the mock provider", files: AUTH_COMPOSE_FILES, published: { caddy: [8080, 8443], "mock-oidc": [9000] } },
+  { name: "Authentik", files: AUTHENTIK_COMPOSE_FILES, published: { authentik: [9000], caddy: [8080, 8443], "mock-oidc": [9000] } },
 ])("an automated stack with $name", ({ files, published }) => {
   type Service = { container_name?: string; labels?: object; ports?: { host_ip?: string; published?: string; target: number }[] };
   type Labeled = Record<string, { labels?: object }>;
@@ -390,6 +396,15 @@ describe.each([
   test("uses the content-hashed Caddy image", () => {
     expect((config.services.caddy as { image?: string }).image).toBe(testCaddyImage());
   });
+});
+
+test("the sandbox is not a test resource, so test:clean leaves it up, and it has its own project and port", async () => {
+  const { json } = await composeConfig("test/test.env", ["test/docker-compose.authentik.yml"]);
+  expect(json.name).toBe("mediastreaming-sandbox");
+  for (const { labels } of [...Object.values<any>(json.services), ...Object.values<any>(json.volumes)]) {
+    expect(labels[TEST_LABEL_KEY]).toBe("false");
+  }
+  expect(json.services.authentik.ports).toMatchObject([{ host_ip: "127.0.0.1", published: "19010", target: 9000 }]);
 });
 
 test("production Compose keeps media-streaming-caddy:cloudflare", async () => {

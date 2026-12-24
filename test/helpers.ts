@@ -105,6 +105,15 @@ export const COMPOSE_FILES = [...SHARED_COMPOSE_FILES, "-f", "test/docker-compos
 // The same stack with the sign-in on, against a mock provider (issue #55). See
 // SignInStack in test/sign-in.ts.
 export const AUTH_COMPOSE_FILES = [...SHARED_COMPOSE_FILES, "-f", "test/docker-compose.auth.yml"] as const;
+// The same again, with a real Authentik in place of the mock provider (issue
+// #56). The mock is still named here, but nothing starts it.
+export const AUTHENTIK_COMPOSE_FILES = [
+	...AUTH_COMPOSE_FILES,
+	"--env-file",
+	"test/authentik.env",
+	"-f",
+	"test/docker-compose.authentik.yml",
+] as const;
 
 // Deterministic 12-hex-char SHA-256 of the Caddy build context (`caddy/`).
 // Only relative paths and contents enter the digest, so two worktrees with
@@ -276,6 +285,7 @@ export function testComposeEnvVars(): Record<string, string> {
 		TEST_LISTEN_BIND: "127.0.0.1:0",
 		TEST_BROADCAST_BIND: "127.0.0.1:0",
 		TEST_MOCK_OIDC_BIND: "127.0.0.1:0",
+		TEST_AUTHENTIK_BIND: "127.0.0.1:0",
 		TEST_WORKTREE: ROOT,
 		TEST_OWNER_PID: String(process.pid),
 	};
@@ -354,6 +364,16 @@ export function prepareStack(): Promise<void> {
 		await ensureTestCaddyImage();
 	})();
 	return prepared;
+}
+
+// Gets Authentik's images, which are large, outside any test hook's timer. Only
+// the file that signs in through Authentik calls this.
+export async function prepareAuthentik(): Promise<void> {
+	const pulled = await runDocker(
+		["compose", ...AUTHENTIK_COMPOSE_FILES, "pull", "--policy", "missing", "authentik", "authentik-db"],
+		composeEnv(),
+	);
+	if (pulled.status !== 0) throw new Error(`Authentik's images could not be pulled:\n${pulled.output}`);
 }
 
 export interface TestStackOptions {

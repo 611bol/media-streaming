@@ -25,6 +25,7 @@ import {
   mediamtxImage,
   nonEmptyLines,
   pollUntil,
+  prepareAuthentik,
   prepareStack,
   ROOT,
   runStreams,
@@ -32,10 +33,11 @@ import {
   TEST_OWNER_PID_LABEL,
   TEST_WORKTREE_LABEL,
 } from "./helpers";
-import { IDENTITY, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
+import { AUTHENTIK, type CookieClient, MOCK, passAuthentik, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
+await prepareAuthentik();
 
 const stack = createTestStack();
 
@@ -987,16 +989,18 @@ describe("the church's logo, with other branding folders", () => {
   }, 60000);
 });
 
-// --- the Broadcast Page's sign-in (issue #55, ADR 0008) -------------------
+// --- the Broadcast Page's sign-in (issues #55 and #56, ADR 0008) ----------
 //
-// A stack of its own, with oauth2-proxy in the Broadcast Page's request path and
-// a mock OpenID provider.
+// A stack with oauth2-proxy in the Broadcast Page's request path, once with a mock
+// OpenID provider and once with a real Authentik. The mock is strict, and
+// Authentik is what the church runs. Each has a stack of its own.
 
-describe("the Broadcast Page's sign-in", () => {
-  const auth = new SignInStack();
+describe.each([MOCK, AUTHENTIK])("the Broadcast Page's sign-in, with $name", (provider) => {
+  const auth = new SignInStack(provider);
   afterAll(() => auth.down(), 60000);
 
-  // ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml.
+  // ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml, and
+  // access_token_validity in test/authentik/broadcast-page.yaml.
   const ACCESS_TOKEN_LIFE = 10000;
 
   function sessionCookies(res: Response): string[] {
@@ -1010,13 +1014,13 @@ describe("the Broadcast Page's sign-in", () => {
     expect((await auth.client().request("/")).status).toBe(502);
     // And it recovers when the provider does, with nobody touching it.
     await auth.startProvider();
-  }, 150000);
+  }, 60000 + provider.startSeconds * 1000);
 
   test("opening the page without a sign-in goes to the provider, with this deployment's callback", async () => {
     const res = await auth.client().request("/");
     expect(res.status).toBe(302);
     const to = new URL(res.headers.get("location")!);
-    expect(to.origin + to.pathname).toBe(`${PROVIDER_ORIGIN}/authorize`);
+    expect(to.origin + to.pathname).toBe(provider.authorizeUrl);
     expect(to.searchParams.get("redirect_uri")).toBe("https://broadcast.test:18443/oauth2/callback");
   });
 
@@ -1039,23 +1043,21 @@ describe("the Broadcast Page's sign-in", () => {
     expect(callback.headers.get("location")).toBe("/");
 
     const session = sessionCookies(callback);
-    // The mock's tokens are long, so this session needs more than one cookie.
-    // That is the case ADR 0008 found Caddy's forward_auth to break.
-    expect(session.length).toBeGreaterThan(1);
+    expect(session.length).toBeGreaterThanOrEqual(provider.sessionCookies);
     for (const cookie of session) {
       expect(cookie).toMatch(/; HttpOnly/i);
       expect(cookie).toMatch(/; Secure/i);
     }
     const stored = [...client.broadcastCookies.values()].join("");
     const readable = stored + Buffer.from(stored, "base64url").toString("latin1");
-    for (const name of IDENTITY) expect(readable).not.toContain(name);
+    for (const name of await auth.identity()) expect(readable).not.toContain(name);
 
     const page = await client.request("/");
     expect(page.status).toBe(200);
     expect(await page.text()).toContain("/assets/broadcast");
     // Otherwise a stored copy opens later with no sign-in behind it.
     expect(page.headers.get("cache-control")).toBe("no-cache");
-    for (const name of IDENTITY) expect(JSON.stringify([...page.headers])).not.toContain(name);
+    for (const name of await auth.identity()) expect(JSON.stringify([...page.headers])).not.toContain(name);
 
     expect((await client.request("/channels.json")).status).toBe(200);
     // The media server's own cookie check still comes back under /hls/.
@@ -1081,13 +1083,13 @@ describe("the Broadcast Page's sign-in", () => {
     // renewal's cookie carried, so a lost cookie fails here.
     for (const round of [1, 2]) {
       const before = await auth.grants();
-      const held = client.broadcastCookies.get("_oauth2_proxy_0");
+      const held = [...client.broadcastCookies.values()].join();
       await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
 
       const res = await client.request("/channels.json");
       expect(res.status).toBe(200);
-      expect(sessionCookies(res).length).toBeGreaterThan(1);
-      expect(client.broadcastCookies.get("_oauth2_proxy_0")).not.toBe(held);
+      expect(sessionCookies(res).length).toBeGreaterThanOrEqual(provider.sessionCookies);
+      expect([...client.broadcastCookies.values()].join()).not.toBe(held);
       const after = await auth.grants();
       expect(after.refresh_token - before.refresh_token, `renewal ${round}`).toBe(1);
       expect(after.rejected - before.rejected).toBe(0);
@@ -1113,7 +1115,7 @@ describe("the Broadcast Page's sign-in", () => {
 
     const after = (await auth.compose(["logs", "--no-log-prefix", "oauth2-proxy"])).output;
     expect(after).toBe(before);
-    for (const name of IDENTITY) expect(after).not.toContain(name);
+    for (const name of await auth.identity()) expect(after).not.toContain(name);
   }, 60000);
 
   test("the media server is never told who the Interpreter is", async () => {
@@ -1135,7 +1137,7 @@ describe("the Broadcast Page's sign-in", () => {
     for (const request of seen) {
       expect(request).toMatch(/X-Forwarded-For/i); // so the headers are really there
       expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:/i);
-      for (const name of IDENTITY) expect(request).not.toContain(name);
+      for (const name of await auth.identity()) expect(request).not.toContain(name);
     }
   }, 30000);
 
@@ -1157,6 +1159,23 @@ describe("the Broadcast Page's sign-in", () => {
     expect((await fetchWithTimeout(`${auth.listenUrl}/oauth2/start`, 5000))?.status).toBe(404);
     await auth.removeContainer(auth.containerName(TONE_ROLE));
   }, 90000);
+
+  // Only a real Authentik has pages of its own.
+  async function opensBroadcastPage(client: CookieClient): Promise<string[]> {
+    const toProvider = await client.request("/");
+    expect(toProvider.status).toBe(302);
+    const { address, asked } = await passAuthentik(client, toProvider.headers.get("location")!);
+    expect((await client.request(address)).status).toBe(302);
+    expect((await client.request("/")).status).toBe(200);
+    return asked;
+  }
+
+  test.if(provider === AUTHENTIK)("Authentik's own pages ask for a name and a password and never for consent, and ask nothing of a person already signed in to Authentik", async () => {
+    const client = auth.client();
+    expect(await opensBroadcastPage(client)).toEqual(["ak-stage-identification", "ak-stage-password"]);
+    client.broadcastCookies.clear();
+    expect(await opensBroadcastPage(client)).toEqual([]);
+  }, 30000);
 });
 
 // --- the emergency fallback password (issue #53, ADR 0008) -----------------
@@ -1204,7 +1223,7 @@ describe("the Broadcast Page's fallback password", () => {
     envFile = `${scratch}/.env`;
     writeFileSync(envFile, readFileSync(`${ROOT}/test/test.env`));
     chmodSync(envFile, 0o600);
-    auth = new SignInStack({ composeFiles: AUTH_COMPOSE_FILES.map((arg) => (arg === "test/test.env" ? envFile : arg)) });
+    auth = new SignInStack(MOCK, { composeFiles: AUTH_COMPOSE_FILES.map((arg) => (arg === "test/test.env" ? envFile : arg)) });
     await auth.up();
     await auth.startProvider();
   }, 150000);
