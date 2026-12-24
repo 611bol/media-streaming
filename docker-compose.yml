@@ -110,9 +110,10 @@ services:
       # Must be registered in Authentik, character for character.
       OAUTH2_PROXY_REDIRECT_URL: https://${BROADCAST_HOST}:${BROADCAST_PORT:-8443}/oauth2/callback
       # How old a session is when the next request renews it with the provider.
-      # Keep it shorter than the access token's life in Authentik (one hour by
-      # default). The time between the two is how long an Authentik outage can
-      # last before it ends a sign-in.
+      # Keep it shorter than the access token's life in Authentik. The time between
+      # the two is how long an Authentik outage can last before it ends a sign-in.
+      # So Staff must set that life to `hours=1`: Authentik's form starts at
+      # `minutes=5`, which leaves one minute.
       OAUTH2_PROXY_COOKIE_REFRESH: 4m
       # This server keeps no record of who used the Broadcast Page or when. This
       # log and the error log must be off for that, as well as the two logs at the

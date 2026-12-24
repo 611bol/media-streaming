@@ -51,6 +51,12 @@ const SPEECH_HOLD = 1500;
 // from this side anyway.
 const STOP_TIMEOUT = 3000;
 
+// How long one turn in the request queue may take before the page gives it up.
+// Without it, one request that is never answered would hold every later one. It
+// is well above STOP_TIMEOUT on purpose: a request that is given up may be the
+// one that is renewing the sign-in, and the renewal is then lost.
+const TURN_TIMEOUT = 10000;
+
 // What this machine remembers, and where. Client-side only: ADR 0001 is about
 // server-side state, and a desk that is always the Mandarin desk should not
 // need setting up every week.
@@ -189,9 +195,10 @@ export class BroadcastController extends Store<BroadcastView> {
 	#sessionUrl: string | null = null;
 	// True while Stop waits for the server's answer.
 	#stopping = false;
-	// The poll now in flight, if any. A slow poll must not overlap the next one:
-	// two in flight could answer out of order, and an older answer would
-	// overwrite a newer one. A caller that arrives meanwhile shares this poll.
+	// The last turn in the request queue. See #inTurn().
+	#lastTurn: Promise<unknown> = Promise.resolve();
+	// The poll now waiting or in flight, if any. A caller that arrives meanwhile
+	// shares it, so a slow server never makes a line of polls.
 	#statusPoll: Promise<void> | null = null;
 	#disposed = false;
 
@@ -291,10 +298,25 @@ export class BroadcastController extends Store<BroadcastView> {
 		}
 	};
 
+	// --- one request at a time --------------------------------------------
+
+	// The status poll, the WHIP POST and the WHIP DELETE each take a turn here.
+	// When the sign-in is due to be renewed, the next request to arrive renews it,
+	// and the provider may take each refresh token only once. Two requests that
+	// arrive together would bring the same token, and the Interpreter would be
+	// signed out (ADR 0008). `request` must pass the signal to each fetch().
+	//
+	// Only the DELETE of a page that is closing skips the queue: there is no later.
+	#inTurn<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+		const turn = this.#lastTurn.then(() => request(AbortSignal.timeout(TURN_TIMEOUT)));
+		this.#lastTurn = turn.catch(() => {});
+		return turn;
+	}
+
 	// --- the Channels -----------------------------------------------------
 
 	async #fillChannels(): Promise<void> {
-		const response = await fetch("/channels.json", { cache: "no-store" });
+		const response = await fetch("/channels.json", { cache: "no-store", redirect: "manual" });
 		if (signInRefused(response)) {
 			this.set({ signInExpired: true });
 			return;
@@ -327,6 +349,8 @@ export class BroadcastController extends Store<BroadcastView> {
 			const sendTrack = stream.getAudioTracks()[0].clone();
 			sendTrack.enabled = !this.state.muted;
 			await sender.replaceTrack(sendTrack);
+			// Mute or Stop may have been pressed during the swap.
+			sendTrack.enabled = !this.state.muted;
 			this.#sendTrack?.stop();
 			this.#sendTrack = sendTrack;
 		}
@@ -427,25 +451,22 @@ export class BroadcastController extends Store<BroadcastView> {
 	// one is the Channel whose answer decides whether the go-live button is
 	// enabled.
 	refreshStatuses(): Promise<void> {
-		this.#statusPoll ??= this.#pollStatuses().finally(() => {
+		this.#statusPoll ??= this.#inTurn((signal) => this.#pollStatuses(signal)).finally(() => {
 			this.#statusPoll = null;
 		});
 		return this.#statusPoll;
 	}
 
-	async #pollStatuses(): Promise<void> {
-		// One Channel after another, never together. When the sign-in is due to be
-		// renewed, the next request to arrive renews it, and the provider may take
-		// each refresh token only once. Requests that arrive together would all
-		// bring the same token, and the Interpreter would be signed out. A renewal
-		// can become due between any two of these, so to send the first one ahead
-		// of the others is not enough (ADR 0008).
+	async #pollStatuses(signal: AbortSignal): Promise<void> {
+		// One Channel after another, never together, for the reason #inTurn() gives.
+		// A renewal can become due between any two of these, so to send the first
+		// one ahead of the others is not enough.
 		let statuses: Record<string, ChannelStatus> = {};
 		for (const { id } of this.state.channels) {
-			const answer = await channelStatusSignedIn(id);
+			const answer = await channelStatusSignedIn(id, signal);
 			// About the sign-in, not about a Channel: the others would say the same.
 			if (answer === "signInExpired") {
-				this.#signInExpired();
+				this.#markSignInExpired();
 				return;
 			}
 			statuses[id] = answer;
@@ -492,7 +513,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// The page now knows nothing about any Channel or about the media server, so
 	// it stops saying anything about them. While Live, nothing else changes: the
 	// session, the sending track and the message stay as they are.
-	#signInExpired(): void {
+	#markSignInExpired(): void {
 		const idle = !this.state.live && !this.state.starting;
 		const news = !this.state.signInExpired;
 		this.#occupancyKnown = false;
@@ -520,8 +541,9 @@ export class BroadcastController extends Store<BroadcastView> {
 		// speaking into a silent stall has no way to know.
 		connection.addEventListener("connectionstatechange", () => {
 			if (this.state.live && ["failed", "closed"].includes(connection.connectionState)) {
+				const message = this.#stopping ? "statusIdle" : "connectionFailed";
 				this.#teardown();
-				this.#say(this.#stopping ? "statusIdle" : "connectionFailed");
+				this.#say(message);
 			}
 		});
 
@@ -536,20 +558,23 @@ export class BroadcastController extends Store<BroadcastView> {
 			await connection.setLocalDescription(await connection.createOffer());
 			await gathered(connection);
 
-			const response = await fetch(`/${channel}/whip`, {
-				method: "POST",
-				redirect: "manual",
-				headers: { "Content-Type": "application/sdp" },
-				// Non-null, not optional: setLocalDescription() above guarantees this
-				// is set. Sending `undefined` on a null localDescription would post
-				// an empty offer to the WHIP endpoint instead of failing loudly.
-				body: connection.localDescription!.sdp,
-			});
+			const response = await this.#inTurn((signal) =>
+				fetch(`/${channel}/whip`, {
+					method: "POST",
+					redirect: "manual",
+					signal,
+					headers: { "Content-Type": "application/sdp" },
+					// Non-null, not optional: setLocalDescription() above guarantees this
+					// is set. Sending `undefined` on a null localDescription would post
+					// an empty offer to the WHIP endpoint instead of failing loudly.
+					body: connection.localDescription!.sdp,
+				}),
+			);
 
 			if (signInRefused(response)) {
 				this.#teardown();
 				this.set({ starting: false, message: "statusIdle" });
-				this.#signInExpired();
+				this.#markSignInExpired();
 				return;
 			}
 
@@ -559,9 +584,7 @@ export class BroadcastController extends Store<BroadcastView> {
 				// the two things happened.
 				this.#teardown();
 				this.set({ starting: false });
-				// A poll already in flight began before the refusal, so wait it out
-				// and read again.
-				await this.#statusPoll;
+				// Any poll that waits now begins after the refusal, so its answer is new.
 				await this.refreshStatuses();
 				if (!this.state.occupied) this.#say("connectionFailed");
 				return;
@@ -597,6 +620,7 @@ export class BroadcastController extends Store<BroadcastView> {
 		this.#sendTrack?.stop();
 		this.#sendTrack = null;
 		this.#sessionUrl = null;
+		this.#stopping = false;
 		if (this.#connection) {
 			this.#connection.close();
 			this.#connection = null;
@@ -610,33 +634,47 @@ export class BroadcastController extends Store<BroadcastView> {
 	stop = async (): Promise<void> => {
 		if (!this.state.live || this.#stopping) return;
 		this.#stopping = true;
+		const connection = this.#connection;
+		// Muted in the state too, not only on the track: a change of input during
+		// the wait reads the state, and the page must not say "You are heard".
 		if (this.#sendTrack) this.#sendTrack.enabled = false;
+		this.set({ muted: true, message: "broadcastStatusMuted" });
 		const refused = await this.#deleteSession();
-		this.#stopping = false;
 
-		// The connection may have dropped meanwhile, which leaves nothing to hold.
-		if (refused && this.state.live) {
-			this.set({ muted: true, message: "broadcastStatusMuted" });
-			this.#signInExpired();
+		// The connection dropped meanwhile, and was let go of then. The Interpreter
+		// may be going Live again already, on a connection that is not this one's.
+		if (this.#connection !== connection) {
+			if (refused) this.#markSignInExpired();
+			return;
+		}
+
+		if (refused) {
+			this.#stopping = false;
+			// Muted already. Said again, because an Interpreter who pressed Stop and
+			// is still Live must never be heard.
+			if (this.#sendTrack) this.#sendTrack.enabled = false;
+			this.#markSignInExpired();
 			return;
 		}
 
 		this.#teardown();
 		this.#occupancyKnown = false;
 		this.#say("statusIdle");
-		if (refused) this.#signInExpired();
-		else this.refreshStatuses();
+		this.refreshStatuses();
 	};
 
 	// True when the sign-in refused it. A server that does not answer, or not in
-	// time, must not keep an Interpreter Live who pressed Stop.
+	// time, must not keep an Interpreter Live who pressed Stop. The time includes
+	// the wait for a turn. A DELETE that comes too late still goes out in its turn,
+	// before any new Go Live.
 	async #deleteSession(): Promise<boolean> {
-		if (!this.#sessionUrl) return false;
+		const url = this.#sessionUrl;
+		if (!url) return false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timeout = new Promise<null>((resolve) => {
 			timer = setTimeout(() => resolve(null), STOP_TIMEOUT);
 		});
-		const answer = fetch(this.#sessionUrl, { method: "DELETE", redirect: "manual" }).catch(() => null);
+		const answer = this.#inTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
 		const response = await Promise.race([answer, timeout]);
 		clearTimeout(timer);
 		return response !== null && signInRefused(response);

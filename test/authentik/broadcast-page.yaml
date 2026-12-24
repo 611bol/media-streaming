@@ -5,9 +5,9 @@
 # this file, for the tests and for the sandbox. OIDC_* and OIDC_REDIRECT_URI
 # come from that service's environment.
 #
-# Everything found with !Find is a default that Authentik makes for itself. An
-# entry that is not there yet makes the whole file invalid, and the service then
-# tries again.
+# Everything found with !Find is a default that Authentik makes for itself. The
+# service waits for those, then applies this file once. One wrong entry makes the
+# whole file invalid, and the service then prints the error and fails.
 version: 1
 metadata:
   name: Broadcast Page sign-in (test)
@@ -36,7 +36,7 @@ entries:
         - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
         - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-offline_access]]
       signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
-      # Short, so that a test sees it expire. Authentik's default is one hour.
+      # Short, so that a test sees it expire. The church sets hours=1.
       # The same life as ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml.
       access_token_validity: seconds=10
       # The sign-in ends after 24 hours without use (ADR 0008), because each use

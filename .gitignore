@@ -17,6 +17,9 @@ dist/
 .claude/worktrees/*
 # Per-deployment settings and secrets; .env.example is committed
 .env
+# Any copy too: a killed scripts/broadcast-fallback.sh leaves one, with the secrets.
+.env.*
+!.env.example
 
 # Compiled Lingui catalogues: `bun run catalogs` makes them from the JSON beside them.
 web/shared/locales/*.ts

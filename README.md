@@ -279,8 +279,12 @@ Interpreters sign in to the Broadcast Page through the church's own Authentik, o
 OpenID Connect. Listeners never sign in. Staff decide in Authentik who may sign in. This
 server keeps no accounts and no record of who signed in. See `docs/adr/0008`.
 
-The questionnaire `to-questionnaire-interpreter-sign-in.md` asks Staff for every value below.
-Send it to the Staff member who runs Authentik. Get the client secret privately.
+The questionnaire `to-questionnaire-interpreter-sign-in.md` asks Staff for the issuer URL, the
+client ID and the client secret. It also asks for these settings: a confidential client, the
+redirect URI, `offline_access`, `hours=1` for access tokens, 24 hours for refresh tokens, and
+implicit consent. It does not name the grant types or the refresh token threshold, so check
+those two in the table. Send it to the Staff member who runs Authentik. Get the client secret
+privately.
 
 1. Staff: in Authentik, create an OAuth2/OpenID provider with these settings, and an
    application that uses it:
@@ -292,12 +296,16 @@ Send it to the Staff member who runs Authentik. Get the client secret privately.
    | Authorization flow | `default-provider-authorization-implicit-consent` | An Interpreter who already has an Authentik session comes back with no click. |
    | Grant types | Authorization code and refresh token, if your version has this setting | The second one renews the sign-in. |
    | Scopes | `openid` and `offline_access` | Without `offline_access`, each sign-in ends with its first access token. |
-   | Access token validity | `hours=1`, the default | It must be longer than 4 minutes, because this server renews a sign-in after 4 minutes. |
+   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. With `minutes=5`, an Authentik outage of about one minute can end it. |
    | Refresh token validity | `hours=24` | The sign-in ends after 24 hours without use. The default is 30 days. |
    | Refresh token threshold | `seconds=0`, the default | Each use gives a new refresh token, so the 24 hours start again. |
 
    `test/authentik/broadcast-page.yaml` is a working example of these settings. Its access
    token lives for 10 seconds, for the tests only. Do not copy that value.
+
+   An open Broadcast Page asks the server for news every 2 seconds, and that is use. So the
+   24 hours start when the Interpreter closes the tab, or when the Mac sleeps. A tab that stays
+   open on an awake Mac keeps the sign-in alive.
 2. Staff: allow only the Interpreters to use the application. Everybody that Authentik admits
    may go Live.
 3. Put the issuer URL, the client ID and the client secret in `OIDC_ISSUER_URL`,
@@ -637,7 +645,8 @@ connection. It needs Docker and Bun. The first start downloads an image of about
 2. Open `http://localhost:19010/if/admin/` and sign in with the admin account. The address
    works on this machine only, because the passwords are public.
 3. To try a change, edit `test/authentik/broadcast-page.yaml`, then run `bun run sandbox`
-   again. It applies the edited file.
+   again. It applies the edited file. If the file has a fault, the command prints Authentik's
+   error and fails.
 4. Prove the change against the sign-in tests. A sandbox can stay up while they run:
 
    ```sh

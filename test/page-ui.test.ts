@@ -202,15 +202,31 @@ Object.defineProperty(navigator, "mediaDevices", {
 // standInWhip below), so this file can check what the page does around a
 // session: that it sends a muted clone, and that closing the page deletes the
 // session. Real WHIP publishing stays covered by test/page.test.ts.
+class FakeSender {
+	// A scenario sets this to hold the swap of a track open.
+	static gate: Promise<void> | null = null;
+	constructor(public track: FakeMediaStreamTrack) {}
+	async replaceTrack(track: FakeMediaStreamTrack): Promise<void> {
+		await FakeSender.gate;
+		this.track = track;
+	}
+}
+// Every connection the page made, newest last.
+const connections: FakePeerConnection[] = [];
+
 class FakePeerConnection extends EventTarget {
 	iceGatheringState = "complete";
 	connectionState = "new";
 	localDescription: { type: string; sdp: string } | null = null;
-	senders: Array<{ track: FakeMediaStreamTrack }> = [];
-	addTrack(track: FakeMediaStreamTrack): void {
-		this.senders.push({ track });
+	senders: FakeSender[] = [];
+	constructor() {
+		super();
+		connections.push(this);
 	}
-	getSenders(): Array<{ track: FakeMediaStreamTrack }> {
+	addTrack(track: FakeMediaStreamTrack): void {
+		this.senders.push(new FakeSender(track));
+	}
+	getSenders(): FakeSender[] {
 		return this.senders;
 	}
 	async createOffer(): Promise<{ type: string; sdp: string }> {
@@ -1150,6 +1166,246 @@ describe("the Listen Page and the Broadcast Page", () => {
 			}
 		},
 		30000,
+	);
+
+	// --- one request at a time, and Stop (review of #34) -------------------------
+	//
+	// Every Channel is free, and WHIP is accepted, until a scenario says otherwise.
+	// `hold` keeps the next matching request open, as a slow or dead server does.
+	type Held = { release: (response?: Response) => void; aborted: () => boolean };
+	function standInServer() {
+		const real = globalThis.fetch;
+		const holds: Array<{ kind: string; arrived: (held: Held) => void }> = [];
+		const log: string[] = [];
+		let now = 0;
+		const server = {
+			// What the page asked for, in order: "poll", "POST" or "DELETE".
+			log,
+			most: 0,
+			hold: (kind: "poll" | "POST" | "DELETE") => new Promise<Held>((arrived) => holds.push({ kind, arrived })),
+			restore: () => {
+				globalThis.fetch = real;
+			},
+		};
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			const { pathname } = new URL(raw, location.href);
+			const method = init?.method ?? "GET";
+			const kind = pathname.startsWith("/hls/") ? "poll" : pathname.startsWith(`/${WHIP_CHANNEL}/whip`) ? method : null;
+			if (!kind) return real(input as any, init);
+			log.push(kind);
+			server.most = Math.max(server.most, ++now);
+			try {
+				let answer: Response | undefined;
+				const at = holds.findIndex((one) => one.kind === kind);
+				if (at !== -1) {
+					const [{ arrived }] = holds.splice(at, 1);
+					answer = await new Promise<Response | undefined>((resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => reject(new DOMException("timed out", "TimeoutError")));
+						arrived({ release: resolve, aborted: () => init?.signal?.aborted ?? false });
+					});
+				}
+				if (answer) return answer;
+				if (kind === "poll") return new Response("", { status: 404 });
+				if (kind === "DELETE") return new Response(null, { status: 200 });
+				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+			} finally {
+				now -= 1;
+			}
+		}) as typeof fetch;
+		return server;
+	}
+	async function readyToGoLive(): Promise<void> {
+		await openBroadcastPage();
+		await choose("#language", "en");
+		await choose("#channel", WHIP_CHANNEL);
+		await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+	}
+	async function goLiveAndUnmute(): Promise<void> {
+		await readyToGoLive();
+		await click("#golive");
+		await waitFor(() => !button("#stop").hidden, 15000, "the page to be Live");
+		await click("#mute");
+		expect(clones.at(-1)!.enabled).toBe(true);
+	}
+	const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	test.each([
+		["after Stop, which the server accepts", "after", 200],
+		["after Stop, which the sign-in refuses", "after", 401],
+		["just before Stop, which the sign-in refuses", "before", 401],
+	])(
+		"an audio input changed %s, never puts the Interpreter back on air",
+		async (_, when, answer) => {
+			const server = standInServer();
+			let swap = () => {};
+			try {
+				await goLiveAndUnmute();
+				const held = server.hold("DELETE");
+				if (when === "before") {
+					FakeSender.gate = new Promise((resolve) => (swap = resolve));
+					await choose("#input", "fake-microphone");
+				}
+				await click("#stop");
+				const stopping = await held;
+
+				// Nobody hears the Interpreter from here on, and the page says so.
+				expect(button("#mute").dataset.state).toBe("muted");
+				expect(document.querySelector<HTMLElement>("#broadcast-state-pill")!.dataset.state).toBe("liveMuted");
+
+				const before = clones.length;
+				if (when === "after") await choose("#input", "fake-microphone");
+				swap();
+				await settle();
+				expect(clones.length).toBe(when === "after" ? before + 1 : before);
+				const joined = connections.at(-1)!.senders[0].track;
+				expect(joined).toBe(clones.at(-1)!);
+				expect(joined.enabled).toBe(false);
+
+				stopping.release(new Response(null, { status: answer }));
+				if (answer === 401) {
+					await waitFor(() => banner() !== null, 1500, "the refused Stop to say the sign-in has expired");
+					expect(button("#stop").hidden).toBe(false);
+					expect(button("#mute").dataset.state).toBe("muted");
+					expect(joined.stopped).toBe(false);
+				} else {
+					await waitFor(() => !button("#golive").hidden, 1500, "the page to stop");
+					expect(joined.stopped).toBe(true);
+				}
+				expect(joined.enabled).toBe(false);
+			} finally {
+				swap();
+				FakeSender.gate = null;
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"a Stop that is answered after its connection dropped leaves the next broadcast alone",
+		async () => {
+			const server = standInServer();
+			try {
+				await goLiveAndUnmute();
+				const held = server.hold("DELETE");
+				await click("#stop");
+				const stopping = await held;
+
+				const dropped = connections.at(-1)!;
+				dropped.connectionState = "failed";
+				dropped.dispatchEvent(new Event("connectionstatechange"));
+				await waitFor(() => !button("#golive").hidden, 1500, "the page to notice the drop");
+				await click("#golive");
+				const next = connections.at(-1)!;
+				expect(next).not.toBe(dropped);
+
+				stopping.release();
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live again");
+				expect(next.connectionState).not.toBe("closed");
+				expect(next.senders[0].track.stopped).toBe(false);
+				// And it is a broadcast like any other: Mute and Stop work.
+				await click("#mute");
+				expect(next.senders[0].track.enabled).toBe(true);
+				await click("#stop");
+				await waitFor(() => !button("#golive").hidden, 5000, "the page to stop");
+				expect(next.connectionState).toBe("closed");
+			} finally {
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"Go Live and Stop wait for a poll in flight, and no poll starts while either is in flight",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive();
+				let poll = await server.hold("poll");
+				await click("#golive");
+				await pause(300);
+				expect(server.log).not.toContain("POST");
+				let whip = server.hold("POST");
+				poll.release();
+				let inFlight = await whip;
+				let asked = server.log.length;
+				// Longer than one interval between two polls.
+				await pause(2500);
+				expect(server.log.length).toBe(asked);
+				inFlight.release();
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live");
+
+				poll = await server.hold("poll");
+				await click("#stop");
+				await pause(300);
+				expect(server.log).not.toContain("DELETE");
+				whip = server.hold("DELETE");
+				poll.release();
+				inFlight = await whip;
+				asked = server.log.length;
+				await pause(2500);
+				expect(server.log.length).toBe(asked);
+				inFlight.release();
+				await waitFor(() => !button("#golive").hidden, 5000, "the page to stop");
+
+				await waitFor(() => server.log.length > asked, 5000, "the poll to carry on");
+				expect(server.most).toBe(1);
+			} finally {
+				server.restore();
+			}
+		},
+		40000,
+	);
+
+	test.each(["poll", "DELETE"] as const)(
+		"a %s that is never answered holds Stop for three seconds, and the page recovers on its own",
+		async (kind) => {
+			const server = standInServer();
+			try {
+				await goLiveAndUnmute();
+				const held = server.hold(kind);
+				if (kind === "poll") await held;
+				const started = Date.now();
+				await click("#stop");
+				const hung = await held;
+				await waitFor(() => !button("#golive").hidden, 5000, "the page to stop");
+				expect(Date.now() - started).toBeGreaterThan(2500);
+				expect(connections.at(-1)!.connectionState).toBe("closed");
+
+				// The page gives the request up, and only then asks the next thing.
+				const asked = server.log.length;
+				await waitFor(() => server.log.length > asked, 15000, "the next request");
+				expect(hung.aborted()).toBe(true);
+				expect(server.most).toBe(1);
+				await waitFor(() => !button("#golive").disabled, 5000, "the go-live button to be enabled");
+				await click("#golive");
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live again");
+			} finally {
+				server.restore();
+			}
+		},
+		40000,
+	);
+
+	test.each(["401", "redirect"] as const)(
+		"a sign-in that has already expired when the page opens (%s) offers a sign-in, not a broken Channel List",
+		async (how) => {
+			const proxy = standInSignIn();
+			proxy.expired = how;
+			try {
+				localStorage.setItem("broadcast.language", "en");
+				window.happyDOM.setURL(`${broadcastOrigin()}/`);
+				unmountPage = mountBroadcastPage(newContainer());
+				await waitFor(() => banner() !== null, 5000, "the page to say the sign-in has expired");
+				expect(text("#sign-in-message")).toBe(EXPIRED);
+				expect(document.body.textContent).not.toContain("The channel list could not be loaded");
+			} finally {
+				proxy.restore();
+			}
+		},
+		15000,
 	);
 
 	test(

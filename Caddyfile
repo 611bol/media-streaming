@@ -69,6 +69,17 @@
 }
 
 ################################################################
+# THE SESSION COOKIE GOES NO FURTHER
+#
+# A snippet, because it has two users: the internal site below, and
+# caddy/auth-password.caddy. The cookie is encrypted, but the media server has
+# no use for it, and at debug level it writes request headers to its log.
+################################################################
+(strip_session_cookie) {
+	request_header Cookie "_oauth2_proxy[^;]*(; *)?" ""
+}
+
+################################################################
 # BROADCAST PAGE  —  https, interpreter Macs only
 #
 # HTTPS is mandatory here and nowhere else: getUserMedia only exists in
@@ -94,9 +105,7 @@ https://{$BROADCAST_HOST}:8443 {
 # its own, so it must never be published in docker-compose.yml.
 ################################################################
 http://:8081 {
-	# The session stops at oauth2-proxy. The cookie is encrypted, but the media
-	# server has no use for it.
-	request_header Cookie "_oauth2_proxy[^;]*(; *)?" ""
+	import strip_session_cookie
 	import broadcast_routes
 }
 

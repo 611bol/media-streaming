@@ -22,7 +22,7 @@ export function isReauthTab(search: string): boolean {
 // provider, which only a request made with `redirect: "manual"` can see.
 //
 // Only use it with that option on a request the media server never redirects,
-// such as WHIP. See channelStatusSignedIn() for the playlists.
+// such as WHIP or the Channel List. See channelStatusSignedIn() for the playlists.
 export function signInRefused(response: Response): boolean {
 	return response.status === 401 || response.type === "opaqueredirect";
 }
@@ -37,13 +37,13 @@ export function signInRefused(response: Response): boolean {
 // the same as a network that is down, so only then does the page ask again
 // without following. An answer that is a redirect shows that the network is up,
 // and that the redirect leads somewhere this page cannot go.
-export async function channelStatusSignedIn(id: string): Promise<SignInAwareStatus> {
+export async function channelStatusSignedIn(id: string, signal?: AbortSignal): Promise<SignInAwareStatus> {
 	try {
-		const response = await fetch(playlistUrl(id), { cache: "no-store" });
+		const response = await fetch(playlistUrl(id), { cache: "no-store", signal });
 		return signInRefused(response) ? "signInExpired" : statusOf(response);
 	} catch {
 		try {
-			const response = await fetch(playlistUrl(id), { cache: "no-store", redirect: "manual" });
+			const response = await fetch(playlistUrl(id), { cache: "no-store", redirect: "manual", signal });
 			return signInRefused(response) ? "signInExpired" : "unknown";
 		} catch {
 			return "unknown";

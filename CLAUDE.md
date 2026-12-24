@@ -147,8 +147,15 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **The refresh token renews only once, so the page asks one thing at a time.** Authentik
   replaces the token at each use. Two parallel requests at renewal time send the same token,
   which can sign the Interpreter out. That is why the status poll reads the six
-  playlists in turn. `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than Authentik's
-  access-token life (one hour by default).
+  playlists in turn, and why the poll, the WHIP `POST` and the WHIP `DELETE` share one queue,
+  `BroadcastController.#inTurn()`. Send any new request from that page through it. A turn is
+  given up after 10 seconds, and Stop never waits more than 3.
+  `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than Authentik's access-token life.
+  Staff must set that to `hours=1` themselves: Authentik 2026.11's admin form starts at
+  `minutes=5`, and only its database model says `hours=1`.
+- **The 24 hours without use start when the Broadcast Page closes.** An open page polls every
+  2 seconds, which renews the sign-in. So the time counts from when the tab is closed or the
+  Mac sleeps. A tab left open on an awake Mac stays signed in.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
@@ -335,9 +342,10 @@ request to the port that Docker published, and Chrome maps the name with
 **The same Authentik is a sandbox**, for learning Authentik and for trying a blueprint change
 before the tests run it. `bun run sandbox` starts it (Compose profile `sandbox`, own project,
 `http://localhost:19010`, loopback only) and prints its accounts. Run it again to apply an
-edited blueprint. `bun run sandbox:down` deletes it, and nothing else does: its containers
-have `mediastreaming.test=false`, so `bun run test:clean` never sees them, even with `--all`. Authentik belongs in the test files only,
-never in `docker-compose.yml`.
+edited blueprint. A blueprint with a fault fails, and prints Authentik's error.
+`bun run sandbox:down` deletes it, and nothing else does: its containers have
+`mediastreaming.test=false`, so `bun run test:clean` never sees them, even with `--all`.
+Authentik belongs in the test files only, never in `docker-compose.yml`.
 
 `typecheck.test.ts` runs first because it is the cheapest: no Docker Compose, no browser,
 just `bun install --frozen-lockfile` and `bun run typecheck` with the host's own Bun (every
@@ -355,7 +363,9 @@ first, does not. It drives that browser over `Bun.WebView`, attached to the cont
 DevTools endpoint (ADR 0007) — the hand-rolled DevTools Protocol client
 (`test/browser/cdp.ts`) and the `test/browser/probes.ts` key=value-line scenario runner this
 replaced are both gone, along with `test/assert.ts` and `test/lib.sh`'s hand-rolled
-pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`.
+pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`. One exception
+speaks the protocol directly: `openedTab()` in `test/page.test.ts`, because `Bun.WebView`
+cannot attach to a `target="_blank"` tab that the page itself opened (ADR 0007).
 `test/page-ui.test.ts` needs none of that browser machinery at all — it imports
 `web/broadcast/BroadcastPage.tsx` and `web/listen/ListenPage.tsx` directly under a
 registered HappyDOM, in its own separate `bun test` process (so its global
@@ -497,10 +507,12 @@ Five things about it are worth knowing before changing it:
   is heard, each with a text label, and `aria-pressed` is true while Muted. Muting disables
   the outgoing audio track. The WebRTC session stays up, MediaMTX keeps the path, the
   playlist keeps answering `200`, and the AAC transcode keeps running — MediaMTX never
-  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). Toggling the mute is tested in
-  `test/page.test.ts`, because HappyDOM has no WebRTC; `test/page-ui.test.ts` checks only the
-  button's initial markup. That same test also covers a Listener hearing silence while Muted,
-  then the Interpreter once unmuted, by reading the level of the decoded audio. The page sends a
+  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). What a Listener
+  hears is tested in `test/page.test.ts`, by the level of the decoded audio: silence while
+  Muted, then the Interpreter once unmuted. `test/page-ui.test.ts` has stand-ins for WebRTC and
+  WHIP. It checks the button's markup, that `#mute` toggles `enabled` on the sent track alone,
+  and that no change of input during Stop unmutes. Stop mutes at once, in the page's state as
+  well as on the track, before it waits for the `DELETE`. The page sends a
   **clone** of the microphone track and mutes the clone. The level meter reads the
   original. A disabled track reads as silence, so muting the original would blind the
   meter. A change of input while Live joins the connection in whatever state the button

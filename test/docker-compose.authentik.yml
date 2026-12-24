@@ -95,15 +95,35 @@ services:
   # Applies the blueprint, then exits. It is not left to the worker to find: the
   # worker applies its files in no fixed order, and tries a file that came too
   # early again only much later.
+  #
+  # The blueprint builds on Authentik's own, which the worker applies at the first
+  # start. So only that is waited for, for a few minutes at most. The blueprint is
+  # then applied once, and a fault in it prints Authentik's error and fails.
   authentik-blueprint:
     <<: *authentik
     depends_on:
       authentik-worker:
         condition: service_healthy
     entrypoint: ["sh", "-c"]
-    command: ["until ak apply_blueprint broadcast-page/broadcast-page.yaml; do sleep 2; done"]
+    command:
+      - |
+        attempt=0
+        until ak shell -c "$$AUTHENTIK_IS_READY" >/dev/null 2>&1 || [ $$attempt -ge 60 ]; do
+          attempt=$$((attempt + 1))
+          sleep 2
+        done
+        ak apply_blueprint broadcast-page/broadcast-page.yaml && exit
+        echo "test/authentik/broadcast-page.yaml was not applied. The error is above." >&2
+        exit 1
     environment:
       <<: *authentik-environment
+      # Fails until every blueprint that Authentik ships is applied.
+      AUTHENTIK_IS_READY: |
+        from pathlib import Path
+        from authentik.blueprints.models import BlueprintInstance
+        shipped = {f"{folder}/{file.name}" for folder in ("default", "system") for file in Path("/blueprints", folder).glob("*.yaml")}
+        applied = set(BlueprintInstance.objects.filter(status="successful").values_list("path", flat=True))
+        raise SystemExit(0 if shipped <= applied else 1)
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
       OIDC_REDIRECT_URI: https://${BROADCAST_HOST}:${BROADCAST_PORT}/oauth2/callback
