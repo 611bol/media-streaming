@@ -12,18 +12,20 @@ import { createRoot } from "react-dom/client";
 import { I18nProvider } from "@lingui/react";
 import { MicIcon, MicOffIcon } from "lucide-react";
 
-import { LANGUAGES, LANGUAGE_NAMES, useT } from "../shared/i18n";
+import { LANGUAGES, LANGUAGE_NAMES, createI18n, useT } from "../shared/i18n";
 import type { MessageKey } from "../shared/i18n";
 import { channelName } from "../shared/channel";
 import { useStore } from "../shared/store";
 import { cn } from "../shared/lib/utils";
 import { Alert } from "../shared/ui/alert";
 import { Badge } from "../shared/ui/badge";
-import { Button } from "../shared/ui/button";
+import { Button, buttonVariants } from "../shared/ui/button";
 import { Label } from "../shared/ui/label";
 import { NativeSelect } from "../shared/ui/native-select";
-import { BroadcastController, panelStatusOf } from "./broadcast-controller";
+import { BroadcastController, panelStatusOf, startingLanguage } from "./broadcast-controller";
 import type { PanelStatus } from "./broadcast-controller";
+import { REAUTH_PATH, isReauthTab } from "./sign-in";
+import { SignedInPage } from "./SignedInPage";
 
 const PANEL_WORDS: Record<PanelStatus, MessageKey> = {
 	live: "broadcastPanelLive",
@@ -116,7 +118,7 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 	// that is not responding is not a Channel that is free, so it is disabled
 	// then too, and the banner below says why.
 	const goLiveDisabled =
-		view.starting || (!view.live && view.occupied) || !view.hasStream || view.serverDown;
+		view.starting || (!view.live && view.occupied) || !view.hasStream || view.serverDown || view.signInExpired;
 
 	// The warning shows while the Interpreter is Muted and the meter has read
 	// speech lately. Unmuting clears it at once.
@@ -288,12 +290,34 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 					{t("broadcastServerDown")}
 				</Alert>
 
+				{/* Just above Stop, because it is why Stop is disabled. While Live
+				    the sign-in opens in a new tab: this tab holds the broadcast, and
+				    to leave it would end the audio. */}
+				{view.signInExpired ? (
+					<div id="sign-in-banner" role="alert" className="mt-3 rounded-xl border-2 border-[#b91c1c] bg-[#b91c1c] px-4 py-3 text-white">
+						<p id="sign-in-message" className="font-bold">
+							{t(view.live ? "signInExpiredLive" : "signInExpired")}
+						</p>
+						<a
+							id="sign-in-again"
+							{...(view.live ? { href: REAUTH_PATH, target: "_blank", rel: "noopener" } : { href: "/" })}
+							className={cn(
+								buttonVariants({ size: "lg" }),
+								"mt-3 w-full rounded-xl bg-white font-bold text-[#b91c1c] shadow-none hover:bg-[#fee2e2]",
+							)}
+						>
+							{t(view.live ? "signInAgain" : "signIn")}
+						</a>
+					</div>
+				) : null}
+
 				<Button
 					id="stop"
 					size="lg"
 					variant="outline"
 					className="mt-4 w-full rounded-xl border-2 border-[#b91c1c] bg-transparent font-semibold text-[#b91c1c] shadow-none hover:bg-[#b91c1c]/10 hover:text-[#b91c1c] dark:text-[#fca5a5] dark:hover:bg-[#b91c1c]/20 dark:hover:text-[#fca5a5]"
 					hidden={!view.live}
+					disabled={view.signInExpired}
 					onClick={controller.stop}
 				>
 					{t("stop")}
@@ -345,10 +369,12 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 }
 
 // Draws the Broadcast Page into `container`, with its own controller and its
-// own Lingui instance. Returns the function that takes it down again.
+// own Lingui instance. In the tab a new sign-in opened, draws the signed-in
+// view alone instead, with no controller. Returns the function that takes it
+// down again.
 export function mountBroadcastPage(container: Element): () => void {
 	const root = createRoot(container);
-	root.render(<Root />);
+	root.render(isReauthTab(window.location.search) ? <SignedInRoot /> : <Root />);
 	return () => root.unmount();
 }
 
@@ -357,6 +383,16 @@ function Root() {
 	return (
 		<I18nProvider i18n={controller.i18n}>
 			<BroadcastPage controller={controller} />
+		</I18nProvider>
+	);
+}
+
+function SignedInRoot() {
+	const language = useMemo(startingLanguage, []);
+	const i18n = useMemo(() => createI18n(language), [language]);
+	return (
+		<I18nProvider i18n={i18n}>
+			<SignedInPage language={language} />
 		</I18nProvider>
 	);
 }

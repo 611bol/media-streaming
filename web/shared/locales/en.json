@@ -27,5 +27,11 @@
   "broadcastMuteHeard": "You are heard. Tap to mute.",
   "broadcastStatusMuted": "You are live and muted. The congregation cannot hear you yet. Tap the button to unmute.",
   "broadcastMutedSpeech": "You are muted. The congregation cannot hear you.",
+  "signInExpired": "Your sign-in has expired.",
+  "signInExpiredLive": "Your sign-in has expired. Your audio is still live.",
+  "signIn": "Sign in",
+  "signInAgain": "Sign in again",
+  "signedInHeading": "You are signed in.",
+  "signedInCloseTab": "Close this tab and go back to your broadcast.",
   "phoneOffline": "This phone is not connected to the church WiFi. Join the WiFi again to hear the translation."
 }

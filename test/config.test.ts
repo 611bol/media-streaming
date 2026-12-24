@@ -5,15 +5,18 @@
 // the assertion that the intended listeners exist. This is the check CLAUDE.md
 // already documents, with assertions around it.
 
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AUTH_COMPOSE_FILES,
+  AUTHENTIK_COMPOSE_FILES,
   COMPOSE_FILES,
   composeEnv,
   createTestStack,
   docker,
+  dockerStreams,
   ensureTestCaddyImage,
   isNotFoundError,
   mediamtxImage,
@@ -154,13 +157,27 @@ test("the image carries an ffmpeg that encodes AAC", () => {
 // anything. They use an explicit --env-file, so a real .env in the checkout
 // never changes the result.
 
-const REQUIRED_KEYS = ["BROADCAST_HOST", "CF_API_TOKEN", "ACME_EMAIL", "LAN_IP"];
+const REQUIRED_KEYS = [
+  "BROADCAST_HOST",
+  "CF_API_TOKEN",
+  "ACME_EMAIL",
+  "LAN_IP",
+  "OIDC_ISSUER_URL",
+  "OIDC_CLIENT_ID",
+  "OIDC_CLIENT_SECRET",
+  "OIDC_COOKIE_SECRET",
+];
 
-const KEYS_FROM_ENV_FILE = [...REQUIRED_KEYS, "LISTEN_PORT", "BROADCAST_PORT"];
+const KEYS_FROM_ENV_FILE = [...REQUIRED_KEYS, "LISTEN_PORT", "BROADCAST_PORT", "BROADCAST_AUTH", "BROADCAST_FALLBACK_HASH"];
 const OVERLAY_KEYS = [
   "TEST_CADDY_IMAGE",
   "TEST_LISTEN_BIND",
   "TEST_BROADCAST_BIND",
+  "TEST_MOCK_OIDC_BIND",
+  "TEST_AUTHENTIK_BIND",
+  "AUTHENTIK_TEST",
+  "AUTHENTIK_PORT",
+  "AUTHENTIK_BASE_URL",
   "TEST_WORKTREE",
   "TEST_OWNER_PID",
   "TEST_BRANDING_DIR",
@@ -274,7 +291,7 @@ test("the test stack keeps its own ports and takes no production value", async (
 test("the test overlay drops fixed container names so Compose auto-names per project", async () => {
   const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
   expect(result.status).toBe(0);
-  for (const service of ["web-build", "mediamtx", "caddy"]) {
+  for (const service of ["web-build", "mediamtx", "caddy", "oauth2-proxy"]) {
     expect(result.json.services[service].container_name).toBeUndefined();
   }
 });
@@ -315,7 +332,7 @@ test("the test overlay accepts ephemeral loopback host port overrides", async ()
 test("the test overlay labels every service for test identification, with empty owner PID by default", async () => {
   const manual = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
   expect(manual.status).toBe(0);
-  for (const service of ["web-build", "mediamtx", "caddy"]) {
+  for (const service of ["web-build", "mediamtx", "caddy", "oauth2-proxy"]) {
     expect(manual.json.services[service].labels).toEqual({
       "mediastreaming.test": "true",
       "mediastreaming.test.worktree": "",
@@ -332,13 +349,62 @@ test("the test overlay labels every service for test identification, with empty 
     },
   );
   expect(automated.status).toBe(0);
-  for (const service of ["web-build", "mediamtx", "caddy"]) {
+  for (const service of ["web-build", "mediamtx", "caddy", "oauth2-proxy"]) {
     expect(automated.json.services[service].labels).toEqual({
       "mediastreaming.test": "true",
       "mediastreaming.test.worktree": "/tmp/example-worktree",
       "mediastreaming.test.pid": "42424",
     });
   }
+});
+
+// Everything a stack runs must carry the test labels, or the reaper and
+// `bun run test:clean` leave it behind, or refuse the whole project as mixed.
+describe.each([
+  { name: "no sign-in", files: COMPOSE_FILES, published: { caddy: [8080, 8443] } },
+  { name: "the mock provider", files: AUTH_COMPOSE_FILES, published: { caddy: [8080, 8443], "mock-oidc": [9000] } },
+  { name: "Authentik", files: AUTHENTIK_COMPOSE_FILES, published: { authentik: [9000], caddy: [8080, 8443], "mock-oidc": [9000] } },
+])("an automated stack with $name", ({ files, published }) => {
+  type Service = { container_name?: string; labels?: object; ports?: { host_ip?: string; published?: string; target: number }[] };
+  type Labeled = Record<string, { labels?: object }>;
+  let config: { services: Record<string, Service>; networks: Labeled; volumes: Labeled };
+
+  beforeAll(async () => {
+    const { stdout, stderr, status } = await dockerStreams(["compose", ...files, "config", "--format", "json"], composeEnv());
+    if (status !== 0) throw new Error(stderr);
+    config = JSON.parse(stdout);
+  });
+
+  test("labels every service, network and volume", () => {
+    for (const [name, { labels }] of Object.entries({ ...config.services, ...config.networks, ...config.volumes })) {
+      expect([name, labels]).toEqual([name, testLabels()]);
+    }
+  });
+
+  test("names no container, and publishes ephemeral loopback ports only", () => {
+    const seen: Record<string, number[]> = {};
+    for (const [name, service] of Object.entries(config.services)) {
+      expect([name, service.container_name]).toEqual([name, undefined]);
+      for (const port of service.ports ?? []) {
+        expect([name, port.host_ip, port.published]).toEqual([name, "127.0.0.1", "0"]);
+        (seen[name] ??= []).push(port.target);
+      }
+    }
+    expect(seen as object).toEqual(published);
+  });
+
+  test("uses the content-hashed Caddy image", () => {
+    expect((config.services.caddy as { image?: string }).image).toBe(testCaddyImage());
+  });
+});
+
+test("the sandbox is not a test resource, so test:clean leaves it up, and it has its own project and port", async () => {
+  const { json } = await composeConfig("test/test.env", ["test/docker-compose.authentik.yml"]);
+  expect(json.name).toBe("mediastreaming-sandbox");
+  for (const { labels } of [...Object.values<any>(json.services), ...Object.values<any>(json.volumes)]) {
+    expect(labels[TEST_LABEL_KEY]).toBe("false");
+  }
+  expect(json.services.authentik.ports).toMatchObject([{ host_ip: "127.0.0.1", published: "19010", target: 9000 }]);
 });
 
 test("production Compose keeps media-streaming-caddy:cloudflare", async () => {

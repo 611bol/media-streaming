@@ -12,30 +12,41 @@ break the design.
 
 | Doc | Decides |
 |---|---|
-| `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Floor, Live. |
-| `docs/adr/0001` | No database, no accounts. What "stateless" does and does not mean here. |
+| `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Staff, Floor, Live, Muted. |
+| `docs/adr/0001` | No database, no accounts. What "stateless" does and does not mean here. Amended for the Interpreters' sign-in: the session is in their browser cookie, never on the server. |
 | `docs/adr/0002` | **Listeners get plain HTTP, deliberately.** Read before touching TLS. |
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the *slower* playback transport won, and why MoQ was rejected. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand instead of read from the API. |
 | `docs/adr/0005` | **RTSP is on again, deliberately.** Read before turning it back off. |
 | `docs/adr/0006` | **Every Listener plays AAC, including Android.** Read before serving Opus to anyone. |
+| `docs/adr/0008` | **Interpreters sign in through the church's Authentik; Listeners never sign in.** Read before touching `oauth2-proxy`, `forward_auth`, or the fallback password. |
 | `docs/research/` | Primary-source research behind the above, with citations and an explicit unverified section. |
 | `docs/research/codecs.md` | Opus vs AAC. Why ingest has no codec choice, and what to do if iOS can't play Opus. |
 
 ## Architecture
 
-Two containers. **Caddy is the only thing the network can reach**; MediaMTX's HTTP ports
-are published nowhere and are reachable only over the private compose network.
+Three long-running containers: `caddy`, `oauth2-proxy` and `mediamtx`. **Caddy is the only
+thing the network can reach over HTTP**; MediaMTX's HTTP ports and `oauth2-proxy` are
+published nowhere and are reachable only over the private compose network.
 
 ```
-Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
-                └──DTLS-SRTP/UDP────────────────► host :8189      (media, direct)
+Interpreter Mac ──HTTPS──► Caddy :8443 ──► oauth2-proxy:4180 ──► Caddy :8081 ──► mediamtx:8889
+                │          (public site)   (the sign-in)         (internal site)  (WHIP signalling)
+                └──DTLS-SRTP/UDP──────────────────────────────────────────────► host :8189
+                                                                                  (media, direct)
+oauth2-proxy ──OIDC──► the church's Authentik   (outside this stack; at sign-in and renewal)
 
-Phone ──────────HTTP──────────► Caddy :8080 ──► mediamtx:8888   (LL-HLS)
+Phone ──HTTP──► Caddy :8080 ──► mediamtx:8888   (LL-HLS, no sign-in)
 ```
 
-The split on the top two lines is the thing to understand. **WebRTC signalling is proxied;
-WebRTC media is not.** After the SDP exchange the browser sends audio straight to
+**`oauth2-proxy` is in the Broadcast Page's request path, not beside it, and must stay
+there.** The usual Caddy pattern, `forward_auth`, drops the renewed session cookie, so every
+sign-in would end at the first access-token expiry. ADR 0008 records the test; repeat it
+before changing this. The internal `:8081` site holds the Broadcast Page's routes and has no
+sign-in of its own, so never publish it.
+
+The other thing to understand is the split between signalling and media. **WebRTC signalling
+is proxied; WebRTC media is not.** After the SDP exchange the browser sends audio straight to
 `8189/udp` over ICE, because Caddy speaks HTTP and media is not HTTP. This is why
 `8189/udp` is the one MediaMTX port published to the host, and why `webrtcAdditionalHosts`
 must name the server's real LAN IP.
@@ -104,10 +115,47 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   The `header_down Location` rewrite in the Caddyfile exists for that. Removing it sends
   listeners into the static file server and 404s.
 - **Deployment values live in `.env`, never in tracked files.** `.env.example` lists every
-  key. `BROADCAST_HOST`, `CF_API_TOKEN`, `ACME_EMAIL` and `LAN_IP` are required
-  (`${VAR:?}`), so Compose stops and names a missing key. `LISTEN_PORT` and
+  key. `BROADCAST_HOST`, `CF_API_TOKEN`, `ACME_EMAIL`, `LAN_IP`, `OIDC_ISSUER_URL`,
+  `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `OIDC_COOKIE_SECRET` are required
+  (`${VAR:?}`), so every Compose command stops and names a missing key, in both sign-in
+  modes. `LISTEN_PORT` and
   `BROADCAST_PORT` only change the *host* side of the port mappings; container ports and
   the Caddyfile's site ports stay fixed. `CHURCH_NAME` is optional; see the logo below.
+- **`BROADCAST_AUTH` picks the one sign-in mode that works** (ADR 0008). The Caddyfile's
+  `:8443` site imports `caddy/auth-<mode>.caddy`: `oauth2` (the default) or `password`, the
+  emergency fallback, which skips `oauth2-proxy`. It fails closed: an unknown mode, or
+  `password` with an empty `BROADCAST_FALLBACK_HASH`, stops Caddy, and that takes the Listen
+  Page down too. So change both keys only with `scripts/broadcast-fallback.sh on|off|status`,
+  which writes a bcrypt hash and never the password. The README has the runbook for Staff.
+- **The redirect URI is `https://<BROADCAST_HOST>:8443/oauth2/callback`**, with
+  `BROADCAST_PORT` in place of `8443` when it is changed. Authentik must have exactly this
+  value, and `OIDC_ISSUER_URL` must match Authentik's own issuer, last slash included.
+- **`caddy` must not `depends_on` `oauth2-proxy`.** `oauth2-proxy` exits when it cannot read
+  the provider's configuration at its start, and Docker retries it. Listeners must be served
+  during that, so Caddy starts alone and the Broadcast Page answers `502` until
+  `oauth2-proxy` is up.
+- **Without a sign-in, a page load is `302` and an API route is `401`.** The `--api-route`
+  flags in `docker-compose.yml` name `/hls/*`, WHIP and `/channels.json`. The Broadcast Page
+  reads that `401` as an expired sign-in, so a new route that it calls with `fetch()` needs
+  its own flag.
+- **Nothing in this stack records or forwards who the Interpreter is.** `oauth2-proxy`'s
+  request, sign-in and standard logs are all off, because each names the person; it sends no
+  user headers, and Caddy removes `GAP-Auth` and the session cookie. So `oauth2-proxy` does
+  not say why it fails. To see why it does not start, run
+  `docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-proxy`.
+  For a failed sign-in, look in Authentik's log.
+- **The refresh token renews only once, so the page asks one thing at a time.** Authentik
+  replaces the token at each use. Two parallel requests at renewal time send the same token,
+  which can sign the Interpreter out. That is why the status poll reads the six
+  playlists in turn, and why the poll, the WHIP `POST` and the WHIP `DELETE` share one queue,
+  `BroadcastController.#inTurn()`. Send any new request from that page through it. A turn is
+  given up after 10 seconds, and Stop never waits more than 3.
+  `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than Authentik's access-token life.
+  Staff must set that to `hours=1` themselves: Authentik 2026.11's admin form starts at
+  `minutes=5`, and only its database model says `hours=1`.
+- **The 24 hours without use start when the Broadcast Page closes.** An open page polls every
+  2 seconds, which renews the sign-in. So the time counts from when the tab is closed or the
+  Mac sleeps. A tab left open on an awake Mac stays signed in.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
@@ -187,7 +235,10 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   (`ms-test-<worktree-hash>-<pid>-<seq>`), binds Caddy and Chrome DevTools to
   `127.0.0.1:0`, discovers (and re-resolves after Caddy recreate or stop/start) the assigned
   ports at runtime, and tags every ad-hoc container (tones, Chrome, config checks, probes)
-  with the same metadata labels. Note that `test/page-ui.test.ts` still runs in its own
+  with the same metadata labels. The sign-in overlays do the same for their containers, volume
+  and ports (`TEST_MOCK_OIDC_BIND`, `TEST_AUTHENTIK_BIND`), and `test/config.test.ts` fails if
+  any service, network or volume of a stack has no label or a fixed name or port. Note that
+  `test/page-ui.test.ts` still runs in its own
   `bun test` invocation (as `package.json`'s `"test"` script does) because HappyDOM registers
   browser globals on `globalThis`, not because of Docker contention.
 - **Test teardown is interrupt-safe (`SIGINT`/`SIGTERM`) and crash-safe (`SIGKILL` / agent
@@ -227,14 +278,15 @@ bun test
 (`package.json`'s `"test"` script — `bun run test` works too.)
 
 Automated test stacks run in isolated per-stack Compose projects (`ms-test-<hash>-<pid>-<seq>`)
-with auto-named containers, OS-assigned ephemeral loopback ports (`127.0.0.1:0` for both
-Caddy and Chrome DevTools), and `mediastreaming.test=true` metadata labels, so they run
+with auto-named containers, OS-assigned ephemeral loopback ports (`127.0.0.1:0` for
+Caddy, Chrome DevTools and both sign-in providers), and `mediastreaming.test=true` metadata
+labels, so they run
 safely beside a live service stack, across concurrent git worktrees, and under
 `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own `bun test` process for
 HappyDOM global isolation). Active test stacks and ad-hoc containers are torn down
 automatically on `SIGINT`/`SIGTERM` by in-process signal handlers and on `SIGKILL`/abort by
 the detached pipe-watching reaper (`test/reaper.ts`), while preserving the content-hashed
-test Caddy image. Manual `docker compose -p mediastreaming-test --env-file test/test.env -f docker-compose.yml -f test/docker-compose.test.yml up -d` preview
+test Caddy image. Manual `docker compose -p mediastreaming-test --env-file test/test.env -f docker-compose.yml -f test/docker-compose.test.yml -f test/docker-compose.no-auth.yml up -d` preview
 runs use a dedicated project name (so they never share production's default project or
 Let's Encrypt `caddy_data` volume) and keep defaulting Caddy to host ports `18080` and `18443`.
 
@@ -256,15 +308,44 @@ Seven seams, all `bun:test` files, in the order `package.json`'s `"test"` script
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
 | `teardown.test.ts` | `TestLifecycle` signal handlers and detached reaper (`test/reaper.ts`) | `SIGINT`, `SIGTERM`, `SIGKILL`, and clean-exit cleanup leave zero leftovers or lingering reapers while keeping sibling stacks and the cached test Caddy image untouched |
 | `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
-| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
-| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
-| `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior |
+| `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered, the sign-in against both providers, the fallback script |
+| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish, a sign-in that expires while Live |
+| `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior, the expired sign-in's messages and buttons |
 
 See ADR 0007 for why the browser-driving seam is two files instead of one, and
 `docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md`'s "Consequences" for real
 gaps found while building each (a headless-mode flag that silently breaks `Bun.WebView`'s
 remote attach, and where Bun's native `fetch`/`AbortController` and HappyDOM's do not
 interoperate).
+
+**Both sign-in providers run on every `bun test`; every other test has no sign-in.** The mode
+is a Compose overlay on `test/docker-compose.test.yml`, chosen in `test/helpers.ts`:
+
+| Compose files | Overlay | The Broadcast Page's sign-in |
+|---|---|---|
+| `COMPOSE_FILES` | `test/docker-compose.no-auth.yml` | None. `BROADCAST_AUTH=none` exists only here. |
+| `AUTH_COMPOSE_FILES` | `test/docker-compose.auth.yml` | A strict mock OpenID provider, `test/mock-oidc/server.ts`. |
+| `AUTHENTIK_COMPOSE_FILES` | the one above, plus `test/docker-compose.authentik.yml` | A real Authentik, set up by `test/authentik/broadcast-page.yaml`. |
+
+`test/stack.test.ts` runs the same sign-in tests once per provider (`test/sign-in.ts`): the
+mock proves standard OAuth2, and Authentik proves the provider the church runs. The slower
+run is accepted (ADR 0008). `test/page.test.ts` uses the mock alone. The rest have no
+sign-in, so they stay fast and a provider fault cannot fail them.
+
+Each sign-in block has its own `SignInStack` (`test/sign-in.ts`), a `TestStack` with a provider
+beside it. **The redirect URI and the issuer never contain an ephemeral port.** They stay
+`https://broadcast.test:18443` and `http://mock-oidc:9000` or `http://authentik:9000` in every
+stack, because they name hosts on that stack's private network. `CookieClient` sends each
+request to the port that Docker published, and Chrome maps the name with
+`--host-resolver-rules`.
+
+**The same Authentik is a sandbox**, for learning Authentik and for trying a blueprint change
+before the tests run it. `bun run sandbox` starts it (Compose profile `sandbox`, own project,
+`http://localhost:19010`, loopback only) and prints its accounts. Run it again to apply an
+edited blueprint. A blueprint with a fault fails, and prints Authentik's error.
+`bun run sandbox:down` deletes it, and nothing else does: its containers have
+`mediastreaming.test=false`, so `bun run test:clean` never sees them, even with `--all`.
+Authentik belongs in the test files only, never in `docker-compose.yml`.
 
 `typecheck.test.ts` runs first because it is the cheapest: no Docker Compose, no browser,
 just `bun install --frozen-lockfile` and `bun run typecheck` with the host's own Bun (every
@@ -282,7 +363,9 @@ first, does not. It drives that browser over `Bun.WebView`, attached to the cont
 DevTools endpoint (ADR 0007) — the hand-rolled DevTools Protocol client
 (`test/browser/cdp.ts`) and the `test/browser/probes.ts` key=value-line scenario runner this
 replaced are both gone, along with `test/assert.ts` and `test/lib.sh`'s hand-rolled
-pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`.
+pass/fail counters: every seam now asserts with `bun:test`'s own `expect()`. One exception
+speaks the protocol directly: `openedTab()` in `test/page.test.ts`, because `Bun.WebView`
+cannot attach to a `target="_blank"` tab that the page itself opened (ADR 0007).
 `test/page-ui.test.ts` needs none of that browser machinery at all — it imports
 `web/broadcast/BroadcastPage.tsx` and `web/listen/ListenPage.tsx` directly under a
 registered HappyDOM, in its own separate `bun test` process (so its global
@@ -408,17 +491,28 @@ publisher starts the AAC transcode, and mute (its Chrome containers are given a 
 the fake microphone, because the default fake device is silent in headless Chrome); `test/page-ui.test.ts` proves the rest,
 including the occupied-Channel button and message below.
 
-Four things about it are worth knowing before changing it:
+Five things about it are worth knowing before changing it:
 
+- **An expired sign-in never ends a broadcast** (ADR 0008). Media goes straight to
+  `8189/udp`, past `oauth2-proxy`, so the audio continues. The page reads a `401`, or a
+  redirect to the provider, as expired (`web/broadcast/sign-in.ts`), never as a Channel's
+  state or a server fault. While Live it says "Your sign-in has expired. Your audio is still
+  live.", keeps Mute working, and disables Stop, because Stop's `DELETE` would be refused.
+  "Sign in again" opens a new tab at `/?reauth=1`, which shows only `SignedInPage.tsx` and
+  asks for no microphone. The next poll in the first tab then clears the message and gives
+  Stop back. **Never reload or navigate the Live tab: that ends the broadcast.** When not
+  Live, Go Live is disabled and "Sign in" uses the same tab.
 - **Going Live starts Muted, and mute is client-side only.** One round button toggles it:
   green with a crossed microphone while Muted, red with a microphone while the Interpreter
   is heard, each with a text label, and `aria-pressed` is true while Muted. Muting disables
   the outgoing audio track. The WebRTC session stays up, MediaMTX keeps the path, the
   playlist keeps answering `200`, and the AAC transcode keeps running — MediaMTX never
-  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). Toggling the mute is tested in
-  `test/page.test.ts`, because HappyDOM has no WebRTC; `test/page-ui.test.ts` checks only the
-  button's initial markup. That same test also covers a Listener hearing silence while Muted,
-  then the Interpreter once unmuted, by reading the level of the decoded audio. The page sends a
+  learns of a mute, which is why Muted is a kind of Live (`CONTEXT.md`). What a Listener
+  hears is tested in `test/page.test.ts`, by the level of the decoded audio: silence while
+  Muted, then the Interpreter once unmuted. `test/page-ui.test.ts` has stand-ins for WebRTC and
+  WHIP. It checks the button's markup, that `#mute` toggles `enabled` on the sent track alone,
+  and that no change of input during Stop unmutes. Stop mutes at once, in the page's state as
+  well as on the track, before it waits for the `DELETE`. The page sends a
   **clone** of the microphone track and mutes the clone. The level meter reads the
   original. A disabled track reads as silence, so muting the original would blind the
   meter. A change of input while Live joins the connection in whatever state the button

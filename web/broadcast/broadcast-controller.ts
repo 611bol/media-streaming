@@ -20,9 +20,9 @@ import type { I18n } from "@lingui/core";
 
 import { bestLanguage, createI18n, isLanguage } from "../shared/i18n";
 import type { Language, MessageKey } from "../shared/i18n";
-import { channelStatus } from "../shared/channel";
 import type { Channel, ChannelStatus } from "../shared/channel";
 import { Store } from "../shared/store";
+import { channelStatusSignedIn, signInRefused } from "./sign-in";
 
 // How often the page asks whether each Channel is Live. Two seconds is short
 // enough that an Interpreter waiting for a colleague to stop sees the button
@@ -47,6 +47,16 @@ const LEVEL_INTERVAL = 100;
 const SPEECH_LEVEL = 15;
 const SPEECH_HOLD = 1500;
 
+// How long Stop waits for the server to answer before it ends the broadcast
+// from this side anyway.
+const STOP_TIMEOUT = 3000;
+
+// How long one turn in the request queue may take before the page gives it up.
+// Without it, one request that is never answered would hold every later one. It
+// is well above STOP_TIMEOUT on purpose: a request that is given up may be the
+// one that is renewing the sign-in, and the renewal is then lost.
+const TURN_TIMEOUT = 10000;
+
 // What this machine remembers, and where. Client-side only: ADR 0001 is about
 // server-side state, and a desk that is always the Mandarin desk should not
 // need setting up every week.
@@ -67,6 +77,14 @@ function recall(key: string): string | null {
 	} catch {
 		return null;
 	}
+}
+
+// The interface language is chosen explicitly and remembered on this machine.
+// Before any choice is made, open in the browser's preferred language where the
+// page carries one, and in English otherwise.
+export function startingLanguage(): Language {
+	const chosen = recall(REMEMBERED_LANGUAGE);
+	return isLanguage(chosen) ? chosen : bestLanguage(navigator.languages);
 }
 
 // The single most consequential lines on this page. All three of these default
@@ -143,6 +161,11 @@ export interface BroadcastView {
 	// True while any Channel's playlist answers 5xx: the media server is not
 	// responding properly, whatever the Channel is doing.
 	serverDown: boolean;
+	// True from the moment oauth2-proxy refuses a request until a poll reaches
+	// the media server again. A broadcast already Live carries on: its audio does
+	// not pass through the sign-in (ADR 0008). The page must never reload then,
+	// because the WebRTC session lives in it.
+	signInExpired: boolean;
 	message: MessageKey;
 }
 
@@ -170,18 +193,17 @@ export class BroadcastController extends Store<BroadcastView> {
 	// muting the original would blind the meter and the muted-speech warning.
 	#sendTrack: MediaStreamTrack | null = null;
 	#sessionUrl: string | null = null;
-	// The poll now in flight, if any. A slow poll must not overlap the next one:
-	// two in flight could answer out of order, and an older answer would
-	// overwrite a newer one. A caller that arrives meanwhile shares this poll.
+	// True while Stop waits for the server's answer.
+	#stopping = false;
+	// The last turn in the request queue. See #inTurn().
+	#lastTurn: Promise<unknown> = Promise.resolve();
+	// The poll now waiting or in flight, if any. A caller that arrives meanwhile
+	// shares it, so a slow server never makes a line of polls.
 	#statusPoll: Promise<void> | null = null;
 	#disposed = false;
 
 	constructor() {
-		// The interface language is chosen explicitly and remembered on this
-		// machine. Before any choice is made, open in the browser's preferred
-		// language where the page carries one, and in English otherwise.
-		const chosen = recall(REMEMBERED_LANGUAGE);
-		const language = isLanguage(chosen) ? chosen : bestLanguage(navigator.languages);
+		const language = startingLanguage();
 		super({
 			language,
 			channels: [],
@@ -196,6 +218,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			occupied: false,
 			statuses: {},
 			serverDown: false,
+			signInExpired: false,
 			message: "statusIdle",
 		});
 		this.i18n = createI18n(language);
@@ -243,6 +266,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			this.#say("channelsUnavailable");
 			return;
 		}
+		if (this.state.signInExpired) return;
 
 		try {
 			await this.#fillInputs();
@@ -274,10 +298,29 @@ export class BroadcastController extends Store<BroadcastView> {
 		}
 	};
 
+	// --- one request at a time --------------------------------------------
+
+	// The status poll, the WHIP POST and the WHIP DELETE each take a turn here.
+	// When the sign-in is due to be renewed, the next request to arrive renews it,
+	// and the provider may take each refresh token only once. Two requests that
+	// arrive together would bring the same token, and the Interpreter would be
+	// signed out (ADR 0008). `request` must pass the signal to each fetch().
+	//
+	// Only the DELETE of a page that is closing skips the queue: there is no later.
+	#inTurn<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+		const turn = this.#lastTurn.then(() => request(AbortSignal.timeout(TURN_TIMEOUT)));
+		this.#lastTurn = turn.catch(() => {});
+		return turn;
+	}
+
 	// --- the Channels -----------------------------------------------------
 
 	async #fillChannels(): Promise<void> {
-		const response = await fetch("/channels.json", { cache: "no-store" });
+		const response = await fetch("/channels.json", { cache: "no-store", redirect: "manual" });
+		if (signInRefused(response)) {
+			this.set({ signInExpired: true });
+			return;
+		}
 		if (!response.ok) throw new Error(`the Channel List answered ${response.status}`);
 		const { channels } = (await response.json()) as { channels: Channel[] };
 		const chosen = recall(REMEMBERED_CHANNEL);
@@ -306,6 +349,8 @@ export class BroadcastController extends Store<BroadcastView> {
 			const sendTrack = stream.getAudioTracks()[0].clone();
 			sendTrack.enabled = !this.state.muted;
 			await sender.replaceTrack(sendTrack);
+			// Mute or Stop may have been pressed during the swap.
+			sendTrack.enabled = !this.state.muted;
 			this.#sendTrack?.stop();
 			this.#sendTrack = sendTrack;
 		}
@@ -406,21 +451,39 @@ export class BroadcastController extends Store<BroadcastView> {
 	// one is the Channel whose answer decides whether the go-live button is
 	// enabled.
 	refreshStatuses(): Promise<void> {
-		this.#statusPoll ??= this.#pollStatuses().finally(() => {
+		this.#statusPoll ??= this.#inTurn((signal) => this.#pollStatuses(signal)).finally(() => {
 			this.#statusPoll = null;
 		});
 		return this.#statusPoll;
 	}
 
-	async #pollStatuses(): Promise<void> {
-		const ids = this.state.channels.map((channel) => channel.id);
-		const answers = await Promise.all(ids.map(channelStatus));
-		const statuses = Object.fromEntries(ids.map((id, index) => [id, answers[index]]));
+	async #pollStatuses(signal: AbortSignal): Promise<void> {
+		// One Channel after another, never together, for the reason #inTurn() gives.
+		// A renewal can become due between any two of these, so to send the first
+		// one ahead of the others is not enough.
+		let statuses: Record<string, ChannelStatus> = {};
+		for (const { id } of this.state.channels) {
+			const answer = await channelStatusSignedIn(id, signal);
+			// About the sign-in, not about a Channel: the others would say the same.
+			if (answer === "signInExpired") {
+				this.#markSignInExpired();
+				return;
+			}
+			statuses[id] = answer;
+		}
+		const answers = Object.values(statuses);
+
+		// Only an answer from the media server shows that the sign-in is good
+		// again. A 5xx may come from in front of it, and no answer shows nothing.
+		if (answers.includes("live") || answers.includes("notLive")) this.set({ signInExpired: false });
 
 		// The panel is told about every Channel, always. But while this Interpreter
 		// is Live the playlist is answering because of them. Reading that as
 		// somebody else would disable the page against its own user.
 		const serverDown = answers.includes("down");
+		// The server may have stopped in the middle of this poll. The answers from
+		// before that are out of date, and must not call a Channel free.
+		if (serverDown) statuses = {};
 		if (this.state.live || this.state.starting) {
 			this.set({ statuses, serverDown });
 			return;
@@ -447,6 +510,22 @@ export class BroadcastController extends Store<BroadcastView> {
 		});
 	}
 
+	// The page now knows nothing about any Channel or about the media server, so
+	// it stops saying anything about them. While Live, nothing else changes: the
+	// session, the sending track and the message stay as they are.
+	#markSignInExpired(): void {
+		const idle = !this.state.live && !this.state.starting;
+		const news = !this.state.signInExpired;
+		this.#occupancyKnown = false;
+		this.set({
+			signInExpired: true,
+			statuses: {},
+			serverDown: false,
+			occupied: false,
+			...(idle && news ? { message: "statusIdle" } : {}),
+		});
+	}
+
 	// --- going Live -------------------------------------------------------
 
 	goLive = async (): Promise<void> => {
@@ -462,8 +541,9 @@ export class BroadcastController extends Store<BroadcastView> {
 		// speaking into a silent stall has no way to know.
 		connection.addEventListener("connectionstatechange", () => {
 			if (this.state.live && ["failed", "closed"].includes(connection.connectionState)) {
+				const message = this.#stopping ? "statusIdle" : "connectionFailed";
 				this.#teardown();
-				this.#say("connectionFailed");
+				this.#say(message);
 			}
 		});
 
@@ -478,14 +558,25 @@ export class BroadcastController extends Store<BroadcastView> {
 			await connection.setLocalDescription(await connection.createOffer());
 			await gathered(connection);
 
-			const response = await fetch(`/${channel}/whip`, {
-				method: "POST",
-				headers: { "Content-Type": "application/sdp" },
-				// Non-null, not optional: setLocalDescription() above guarantees this
-				// is set. Sending `undefined` on a null localDescription would post
-				// an empty offer to the WHIP endpoint instead of failing loudly.
-				body: connection.localDescription!.sdp,
-			});
+			const response = await this.#inTurn((signal) =>
+				fetch(`/${channel}/whip`, {
+					method: "POST",
+					redirect: "manual",
+					signal,
+					headers: { "Content-Type": "application/sdp" },
+					// Non-null, not optional: setLocalDescription() above guarantees this
+					// is set. Sending `undefined` on a null localDescription would post
+					// an empty offer to the WHIP endpoint instead of failing loudly.
+					body: connection.localDescription!.sdp,
+				}),
+			);
+
+			if (signInRefused(response)) {
+				this.#teardown();
+				this.set({ starting: false, message: "statusIdle" });
+				this.#markSignInExpired();
+				return;
+			}
 
 			if (!response.ok) {
 				// The server refuses a second publisher. That is the enforcement the
@@ -493,9 +584,7 @@ export class BroadcastController extends Store<BroadcastView> {
 				// the two things happened.
 				this.#teardown();
 				this.set({ starting: false });
-				// A poll already in flight began before the refusal, so wait it out
-				// and read again.
-				await this.#statusPoll;
+				// Any poll that waits now begins after the refusal, so its answer is new.
 				await this.refreshStatuses();
 				if (!this.state.occupied) this.#say("connectionFailed");
 				return;
@@ -520,7 +609,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// session stays up and the media server keeps the path, so unmuting is
 	// instant and nobody waits for a reconnect.
 	toggleMute = (): void => {
-		if (!this.state.live || !this.#sendTrack) return;
+		if (!this.state.live || !this.#sendTrack || this.#stopping) return;
 		const muted = !this.state.muted;
 		this.#sendTrack.enabled = !muted;
 		this.set({ muted, message: muted ? "broadcastStatusMuted" : "statusLive" });
@@ -531,20 +620,63 @@ export class BroadcastController extends Store<BroadcastView> {
 		this.#sendTrack?.stop();
 		this.#sendTrack = null;
 		this.#sessionUrl = null;
+		this.#stopping = false;
 		if (this.#connection) {
 			this.#connection.close();
 			this.#connection = null;
 		}
 	}
 
+	// The server ends the session first, and then the page lets go of it. An
+	// expired sign-in refuses the DELETE, and the page must still hold the
+	// session then, or nobody could end it cleanly after signing in again. The
+	// congregation stops hearing the Interpreter at once in every case.
 	stop = async (): Promise<void> => {
-		const sessionUrl = this.#sessionUrl;
+		if (!this.state.live || this.#stopping) return;
+		this.#stopping = true;
+		const connection = this.#connection;
+		// Muted in the state too, not only on the track: a change of input during
+		// the wait reads the state, and the page must not say "You are heard".
+		if (this.#sendTrack) this.#sendTrack.enabled = false;
+		this.set({ muted: true, message: "broadcastStatusMuted" });
+		const refused = await this.#deleteSession();
+
+		// The connection dropped meanwhile, and was let go of then. The Interpreter
+		// may be going Live again already, on a connection that is not this one's.
+		if (this.#connection !== connection) {
+			if (refused) this.#markSignInExpired();
+			return;
+		}
+
+		if (refused) {
+			this.#stopping = false;
+			// Muted already. Said again, because an Interpreter who pressed Stop and
+			// is still Live must never be heard.
+			if (this.#sendTrack) this.#sendTrack.enabled = false;
+			this.#markSignInExpired();
+			return;
+		}
+
 		this.#teardown();
 		this.#occupancyKnown = false;
 		this.#say("statusIdle");
-		if (sessionUrl) {
-			await fetch(sessionUrl, { method: "DELETE" }).catch(() => {});
-		}
 		this.refreshStatuses();
 	};
+
+	// True when the sign-in refused it. A server that does not answer, or not in
+	// time, must not keep an Interpreter Live who pressed Stop. The time includes
+	// the wait for a turn. A DELETE that comes too late still goes out in its turn,
+	// before any new Go Live.
+	async #deleteSession(): Promise<boolean> {
+		const url = this.#sessionUrl;
+		if (!url) return false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<null>((resolve) => {
+			timer = setTimeout(() => resolve(null), STOP_TIMEOUT);
+		});
+		const answer = this.#inTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
+		const response = await Promise.race([answer, timeout]);
+		clearTimeout(timer);
+		return response !== null && signInRefused(response);
+	}
 }

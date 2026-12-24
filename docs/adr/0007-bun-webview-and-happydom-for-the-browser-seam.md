@@ -84,6 +84,12 @@ time and is worth a future implementer knowing in advance.
   satisfy the browser's autoplay policy) — there is no built-in way to get one; it took a
   manual `evaluate()`-based `el.click()` helper alongside the real `view.click()`, one for
   each trust level a scenario needs.
+- `Bun.WebView` drives only the tabs it made. It cannot attach to a `target="_blank"` tab that
+  the page itself opened, which is what "Sign in again" does while Live (ADR 0008). So
+  `openedTab()` in `test/page.test.ts` finds that tab in the browser's `/json/list` and speaks
+  to its DevTools WebSocket directly. This is a deliberate exception, for that one scenario,
+  and not a return of `test/browser/cdp.ts`. Use `Bun.WebView` for every other tab. Remove the
+  exception when `Bun.WebView` can attach to an existing tab.
 
 **HappyDOM, importing `web/broadcast/broadcast.ts` and `web/listen/listen.ts` directly:**
 

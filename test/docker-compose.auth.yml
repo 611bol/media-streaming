@@ -1,0 +1,45 @@
+# Test-only overlay: the Broadcast Page behind the real oauth2-proxy, with a
+# mock OpenID provider in place of the church's Authentik (issue #55). It goes
+# on top of docker-compose.test.yml, in place of docker-compose.no-auth.yml.
+#
+# BROADCAST_AUTH is not set here, on purpose: these tests then prove that
+# production's default is the sign-in.
+#
+# To test against another provider, change OIDC_* in the environment file and
+# replace the mock-oidc service.
+
+x-test-labels: &test-labels
+  mediastreaming.test: "true"
+  mediastreaming.test.worktree: "${TEST_WORKTREE:-}"
+  mediastreaming.test.pid: "${TEST_OWNER_PID:-}"
+
+services:
+  oauth2-proxy:
+    environment:
+      # Shorter than ACCESS_TOKEN_SECONDS below, as production's value is
+      # shorter than Authentik's access token.
+      OAUTH2_PROXY_COOKIE_REFRESH: 8s
+
+  mock-oidc:
+    image: oven/bun:1
+    labels: *test-labels
+    command: bun /app/server.ts
+    init: true
+    environment:
+      ISSUER: ${OIDC_ISSUER_URL}
+      CLIENT_ID: ${OIDC_CLIENT_ID}
+      CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      REDIRECT_URI: https://${BROADCAST_HOST}:${BROADCAST_PORT}/oauth2/callback
+      ACCESS_TOKEN_SECONDS: "10"
+    volumes:
+      - ./test/mock-oidc:/app:ro
+    # The browser containers use the service name. The stack tests run on the
+    # host, so they need a port: an ephemeral one, or 19000 in a manual run.
+    ports:
+      - "${TEST_MOCK_OIDC_BIND:-127.0.0.1:19000}:9000"
+
+  mediamtx:
+    environment:
+      # At this level the media server logs each request with its headers. That
+      # is how the tests see what reaches it.
+      MTX_LOGLEVEL: debug

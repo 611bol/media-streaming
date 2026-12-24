@@ -13,25 +13,31 @@
 // the point of them is that they are not.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { simulateListeners, traffic, type LoadReport } from "../scripts/simulate-listeners";
 import {
+  AUTH_COMPOSE_FILES,
+  composeEnv,
   createTestStack,
   docker,
   fetchWithTimeout,
   mediamtxImage,
   nonEmptyLines,
   pollUntil,
+  prepareAuthentik,
   prepareStack,
   ROOT,
+  runStreams,
   TEST_LABEL_KEY,
   TEST_OWNER_PID_LABEL,
   TEST_WORKTREE_LABEL,
 } from "./helpers";
+import { AUTHENTIK, type CookieClient, MOCK, passAuthentik, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
+await prepareAuthentik();
 
 const stack = createTestStack();
 
@@ -862,9 +868,9 @@ async function brandingDocument(): Promise<Branding | null> {
 }
 
 // The Broadcast origin has a self-signed certificate in the test stack.
-async function broadcastStatus(path: string): Promise<number> {
+async function broadcastStatus(path: string, origin: string = stack.broadcastUrl): Promise<number> {
   try {
-    const res = await fetch(`${stack.broadcastUrl}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
+    const res = await fetch(`${origin}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
     await res.arrayBuffer();
     return res.status;
   } catch {
@@ -980,5 +986,384 @@ describe("the church's logo, with other branding folders", () => {
     writeFileSync(`${dir}/logo-dark.svg`, readFileSync(`${SAMPLE_BRANDING}/logo-dark.svg`));
     await recreateCaddyWithBranding(dir);
     expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: null, logoDark: null });
+  }, 60000);
+});
+
+// --- the Broadcast Page's sign-in (issues #55 and #56, ADR 0008) ----------
+//
+// A stack with oauth2-proxy in the Broadcast Page's request path, once with a mock
+// OpenID provider and once with a real Authentik. The mock is strict, and
+// Authentik is what the church runs. Each has a stack of its own.
+
+describe.each([MOCK, AUTHENTIK])("the Broadcast Page's sign-in, with $name", (provider) => {
+  const auth = new SignInStack(provider);
+  afterAll(() => auth.down(), 60000);
+
+  // ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml, and
+  // access_token_validity in test/authentik/broadcast-page.yaml.
+  const ACCESS_TOKEN_LIFE = 10000;
+
+  function sessionCookies(res: Response): string[] {
+    return res.headers.getSetCookie().filter((cookie) => /^_oauth2_proxy(_\d+)?=[^;]/.test(cookie));
+  }
+
+  test("Listeners are served while the provider is unreachable, and the Broadcast Page stays closed", async () => {
+    await auth.upWithoutProvider();
+    expect((await fetchWithTimeout(`${auth.listenUrl}/`, 5000))?.status).toBe(200);
+    // Closed, not open: with no oauth2-proxy there is nobody to let a request in.
+    expect((await auth.client().request("/")).status).toBe(502);
+    // And it recovers when the provider does, with nobody touching it.
+    await auth.startProvider();
+  }, 60000 + provider.startSeconds * 1000);
+
+  test("opening the page without a sign-in goes to the provider, with this deployment's callback", async () => {
+    const res = await auth.client().request("/");
+    expect(res.status).toBe(302);
+    const to = new URL(res.headers.get("location")!);
+    expect(to.origin + to.pathname).toBe(provider.authorizeUrl);
+    expect(to.searchParams.get("redirect_uri")).toBe("https://broadcast.test:18443/oauth2/callback");
+  });
+
+  test.each([
+    ["GET", `/hls/${CHANNEL}/index.m3u8`],
+    ["GET", "/channels.json"],
+    ["POST", `/${CHANNEL}/whip`],
+    ["PATCH", `/${CHANNEL}/whip/some-session`],
+    ["DELETE", `/${CHANNEL}/whip/some-session`],
+  ])("%s %s without a sign-in is 401, never a redirect", async (method, path) => {
+    const res = await auth.client().request(path, { method });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  test("signing in sets an encrypted HttpOnly Secure cookie, and opens the page with no name in the response", async () => {
+    const client = auth.client();
+    const callback = await client.signIn();
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("/");
+
+    const session = sessionCookies(callback);
+    expect(session.length).toBeGreaterThanOrEqual(provider.sessionCookies);
+    for (const cookie of session) {
+      expect(cookie).toMatch(/; HttpOnly/i);
+      expect(cookie).toMatch(/; Secure/i);
+    }
+    const stored = [...client.broadcastCookies.values()].join("");
+    const readable = stored + Buffer.from(stored, "base64url").toString("latin1");
+    for (const name of await auth.identity()) expect(readable).not.toContain(name);
+
+    const page = await client.request("/");
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("/assets/broadcast");
+    // Otherwise a stored copy opens later with no sign-in behind it.
+    expect(page.headers.get("cache-control")).toBe("no-cache");
+    for (const name of await auth.identity()) expect(JSON.stringify([...page.headers])).not.toContain(name);
+
+    expect((await client.request("/channels.json")).status).toBe(200);
+    // The media server's own cookie check still comes back under /hls/.
+    const check = await client.request(`/hls/${CHANNEL}/index.m3u8`);
+    expect(check.headers.get("location")).toBe(`/hls/${CHANNEL}/index.m3u8?cookieCheck=1`);
+    expect((await client.request(check.headers.get("location")!)).status).toBe(404);
+  });
+
+  test("a sign-in survives a restart of oauth2-proxy", async () => {
+    const client = auth.client();
+    await client.signIn();
+    expect((await auth.compose(["restart", "oauth2-proxy"])).status).toBe(0);
+    // A request while it starts is a 502, which is not an answer about the sign-in.
+    let status = 502;
+    await pollUntil(30, async () => (status = (await client.request("/channels.json")).status) !== 502);
+    expect(status).toBe(200);
+  }, 60000);
+
+  test("after the access token expires, the next request renews the sign-in and the browser gets the new cookie", async () => {
+    const client = auth.client();
+    await client.signIn();
+    // Twice: the second renewal needs the refresh token that only the first
+    // renewal's cookie carried, so a lost cookie fails here.
+    for (const round of [1, 2]) {
+      const before = await auth.grants();
+      const held = [...client.broadcastCookies.values()].join();
+      await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+
+      const res = await client.request("/channels.json");
+      expect(res.status).toBe(200);
+      expect(sessionCookies(res).length).toBeGreaterThanOrEqual(provider.sessionCookies);
+      expect([...client.broadcastCookies.values()].join()).not.toBe(held);
+      const after = await auth.grants();
+      expect(after.refresh_token - before.refresh_token, `renewal ${round}`).toBe(1);
+      expect(after.rejected - before.rejected).toBe(0);
+      expect(after.authorization_code - before.authorization_code).toBe(0);
+    }
+    expect((await client.request("/")).status).toBe(200);
+  }, 60000);
+
+  test("oauth2-proxy logs nothing about a sign-in, a request, a renewal, or a sign-in that ended", async () => {
+    const before = (await auth.compose(["logs", "--no-log-prefix", "oauth2-proxy"])).output;
+
+    const client = auth.client();
+    await client.signIn();
+    expect((await client.request("/")).status).toBe(200);
+    expect((await auth.client().request("/channels.json")).status).toBe(401);
+    await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+    expect((await client.request("/channels.json")).status).toBe(200);
+    // The error log names the person when the provider refuses a renewal.
+    await auth.revokeEverySignIn();
+    await Bun.sleep(ACCESS_TOKEN_LIFE + 1000);
+    expect((await client.request("/channels.json")).status).toBe(401);
+    expect((await client.request("/")).status).toBe(302);
+
+    const after = (await auth.compose(["logs", "--no-log-prefix", "oauth2-proxy"])).output;
+    expect(after).toBe(before);
+    for (const name of await auth.identity()) expect(after).not.toContain(name);
+  }, 60000);
+
+  test("the media server is never told who the Interpreter is", async () => {
+    const client = auth.client();
+    await client.signIn();
+    const marker = `probe-${Date.now()}`;
+    await client.request(`/hls/${CHANNEL}/index.m3u8?${marker}`);
+    await client.request(`/${CHANNEL}/whip/${marker}`, { method: "DELETE" });
+
+    // The overlay puts the media server's log at the level that shows each
+    // request it receives, with its headers.
+    let seen: string[] = [];
+    await pollUntil(10, async () => {
+      const { output } = await auth.compose(["logs", "--no-log-prefix", "mediamtx"]);
+      seen = output.split(/(?=\d{4}\/\d{2}\/\d{2} )/).filter((entry) => entry.includes("[c->s]") && entry.includes(marker));
+      return seen.length >= 2;
+    });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    for (const request of seen) {
+      expect(request).toMatch(/X-Forwarded-For/i); // so the headers are really there
+      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:/i);
+      for (const name of await auth.identity()) expect(request).not.toContain(name);
+    }
+  }, 30000);
+
+  test("the internal site and oauth2-proxy are published nowhere", async () => {
+    expect(await auth.composePort("caddy", 8081)).toBe("");
+    expect(await auth.composePort("oauth2-proxy", 4180)).toBe("");
+  });
+
+  test("the Listen Page needs no sign-in, sets no session cookie, and serves a Live Channel", async () => {
+    await auth.startTestTone(TONE_ROLE, CHANNEL, 60);
+    expect(await pollUntil(40, () => servedPlaylist(`${auth.listenUrl}/hls/${AAC}/index.m3u8`))).toBe(true);
+    for (const path of ["/", "/channels.json", "/branding.json", `/hls/${CHANNEL}/index.m3u8`, `/hls/${AAC}/index.m3u8`]) {
+      const res = await fetch(auth.listenUrl + path, { redirect: "manual" });
+      expect([path, res.headers.get("set-cookie") ?? ""]).toEqual([path, expect.not.stringContaining("_oauth2_proxy")]);
+      expect([path, res.headers.get("location") ?? ""]).toEqual([path, expect.not.stringContaining("authorize")]);
+      expect([path, (await fetchWithTimeout(auth.listenUrl + path, 5000))?.status]).toEqual([path, 200]);
+    }
+    // The Listen origin has no sign-in to start.
+    expect((await fetchWithTimeout(`${auth.listenUrl}/oauth2/start`, 5000))?.status).toBe(404);
+    await auth.removeContainer(auth.containerName(TONE_ROLE));
+  }, 90000);
+
+  // Only a real Authentik has pages of its own.
+  async function opensBroadcastPage(client: CookieClient): Promise<string[]> {
+    const toProvider = await client.request("/");
+    expect(toProvider.status).toBe(302);
+    const { address, asked } = await passAuthentik(client, toProvider.headers.get("location")!);
+    expect((await client.request(address)).status).toBe(302);
+    expect((await client.request("/")).status).toBe(200);
+    return asked;
+  }
+
+  test.if(provider === AUTHENTIK)("Authentik's own pages ask for a name and a password and never for consent, and ask nothing of a person already signed in to Authentik", async () => {
+    const client = auth.client();
+    expect(await opensBroadcastPage(client)).toEqual(["ak-stage-identification", "ak-stage-password"]);
+    client.broadcastCookies.clear();
+    expect(await opensBroadcastPage(client)).toEqual([]);
+  }, 30000);
+});
+
+// --- the emergency fallback password (issue #53, ADR 0008) -----------------
+//
+// A sign-in stack of its own, switched by the script Staff run. The script gets
+// its own copy of test/test.env, so it never touches a checkout's .env.
+
+describe("the Broadcast Page's fallback password", () => {
+  let scratch: string;
+  let envFile: string;
+  let auth: SignInStack;
+  let password = "";
+  let formerPassword = "";
+
+  async function fallback(command: string): Promise<{ stdout: string; stderr: string; status: number }> {
+    // An exported value would win over the environment file in Docker Compose.
+    // The script must not let it.
+    const env = composeEnv({ BROADCAST_AUTH: "none", BROADCAST_FALLBACK_HASH: "" });
+    const result = await runStreams("bash", ["scripts/broadcast-fallback.sh", command, ...auth.composeArgs.slice(1)], env);
+    // The script recreated Caddy, so Docker published it on new ports.
+    if (command !== "status" && result.status === 0) await auth.resolvePorts();
+    return result;
+  }
+
+  // Turns the fallback on and returns the password, read as Staff read it.
+  async function turnOn(): Promise<string> {
+    const { stdout, stderr, status } = await fallback("on");
+    expect([status, status === 0 ? "" : stderr]).toEqual([0, ""]);
+    expect(stdout).toMatch(/^Username: interpreter$/m);
+    const printed = stdout.match(/^Password: (\S+)$/m)?.[1] ?? "";
+    expect(printed.length).toBeGreaterThanOrEqual(16);
+    expect((stdout + stderr).split(printed).length - 1).toBe(1);
+    return printed;
+  }
+
+  function withPassword(secret: string, init: RequestInit = {}): RequestInit {
+    return { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: `Basic ${btoa(`interpreter:${secret}`)}` } };
+  }
+
+  const statusWith = async (secret: string, path = "/") => (await auth.client().request(path, withPassword(secret))).status;
+  const envLines = (key: string) => readFileSync(envFile, "utf8").split("\n").filter((line) => line.startsWith(`${key}=`));
+
+  beforeAll(async () => {
+    scratch = mkdtempSync(`${tmpdir()}/mediastreaming-fallback-`);
+    envFile = `${scratch}/.env`;
+    writeFileSync(envFile, readFileSync(`${ROOT}/test/test.env`));
+    chmodSync(envFile, 0o600);
+    auth = new SignInStack(MOCK, { composeFiles: AUTH_COMPOSE_FILES.map((arg) => (arg === "test/test.env" ? envFile : arg)) });
+    await auth.up();
+    await auth.startProvider();
+  }, 150000);
+
+  afterAll(async () => {
+    // First the stack: Compose reads the environment file to remove it.
+    await auth.down();
+    rmSync(scratch, { recursive: true, force: true });
+  }, 60000);
+
+  test("status says oauth2 before anybody turns the fallback on", async () => {
+    expect(await fallback("status")).toMatchObject({ stdout: "oauth2\n", status: 0 });
+  }, 30000);
+
+  test("on works while the provider and oauth2-proxy are down, and keeps only a bcrypt hash", async () => {
+    expect((await auth.compose(["stop", "mock-oidc", "oauth2-proxy"])).status).toBe(0);
+    password = await turnOn();
+
+    expect(envLines("BROADCAST_AUTH")).toEqual(["BROADCAST_AUTH=password"]);
+    expect(envLines("BROADCAST_FALLBACK_HASH")).toEqual([expect.stringMatching(/^BROADCAST_FALLBACK_HASH='\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}'$/)]);
+    const written = readFileSync(envFile, "utf8");
+    expect(written).not.toContain(password);
+    // Every other line is as it was, and the file is still private.
+    expect(written).toStartWith(readFileSync(`${ROOT}/test/test.env`, "utf8"));
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    // Only Caddy was started.
+    expect((await docker(["inspect", "-f", "{{.State.Running}}", auth.serviceContainer("oauth2-proxy"), auth.serviceContainer("mock-oidc")])).output).toBe("false\nfalse\n");
+  }, 90000);
+
+  test("without the password every route is 401 Basic, never a redirect to the provider", async () => {
+    for (const path of ["/", "/channels.json", `/hls/${CHANNEL}/index.m3u8`, `/${CHANNEL}/whip`, "/oauth2/start"]) {
+      const res = await auth.client().request(path);
+      expect([path, res.status, res.headers.get("location")]).toEqual([path, 401, null]);
+      expect(res.headers.get("www-authenticate")).toStartWith("Basic");
+    }
+    expect(await statusWith("not-the-password")).toBe(401);
+  }, 30000);
+
+  test("with the password the page opens and a Live Channel's playlist is served", async () => {
+    const page = await auth.client().request("/", withPassword(password));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("/assets/broadcast");
+    expect(await statusWith(password, "/channels.json")).toBe(200);
+
+    await auth.startTestTone(TONE_ROLE, CHANNEL, 60);
+    const client = auth.client();
+    const live = await pollUntil(40, async () => {
+      const res = await client.request(`/hls/${CHANNEL}/index.m3u8`, withPassword(password));
+      const next = res.headers.get("location");
+      return (next ? await client.request(next, withPassword(password)) : res).status === 200;
+    });
+    await auth.removeContainer(auth.containerName(TONE_ROLE));
+    expect(live).toBe(true);
+  }, 90000);
+
+  test("with the password WHIP starts and ends a session, and the media server never sees the password", async () => {
+    // What a browser offers for one audio track. The media server answers 201
+    // before any media flows.
+    const offer = [
+      "v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0",
+      "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", "a=ice-options:trickle",
+      `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`,
+      "a=setup:actpass", "a=mid:0", "a=sendonly", "a=msid:- audio", "a=rtcp-mux",
+      "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10;useinbandfec=1", "a=ssrc:1 cname:test", "",
+    ].join("\r\n");
+    const client = auth.client();
+    const started = await client.request("/japanese/whip", withPassword(password, { method: "POST", headers: { "Content-Type": "application/sdp" }, body: offer }));
+    expect(started.status).toBe(201);
+    const session = started.headers.get("location")!;
+    expect(session).toStartWith("/japanese/whip/");
+    const candidate = "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=end-of-candidates\r\n";
+    const patched = await client.request(session, withPassword(password, { method: "PATCH", headers: { "Content-Type": "application/trickle-ice-sdpfrag", "If-Match": "*" }, body: candidate }));
+    expect(patched.status).toBe(204);
+    expect((await client.request(session, withPassword(password, { method: "DELETE" }))).status).toBe(200);
+
+    const { output } = await auth.compose(["logs", "--no-log-prefix", "mediamtx"]);
+    expect(output).toContain("POST /japanese/whip"); // so the requests are really in this log
+    expect(output).not.toMatch(/Authorization:/i);
+    expect(output).not.toContain(btoa(`interpreter:${password}`));
+  }, 30000);
+
+  test("the Listen Page needs no password while the fallback is on", async () => {
+    for (const path of ["/", "/channels.json", "/branding.json"]) {
+      expect([path, (await fetchWithTimeout(auth.listenUrl + path, 5000))?.status]).toEqual([path, 200]);
+    }
+  });
+
+  test("status says password, and nothing else", async () => {
+    const { stdout, stderr, status } = await fallback("status");
+    expect([stdout, status]).toEqual(["password\n", 0]);
+    expect(stderr).not.toContain(password);
+    expect(stderr).not.toContain("$2");
+  }, 30000);
+
+  test("on again makes a new password, and the previous one stops", async () => {
+    formerPassword = password;
+    password = await turnOn();
+    expect(password).not.toBe(formerPassword);
+    expect(envLines("BROADCAST_AUTH").length).toBe(1);
+    expect(envLines("BROADCAST_FALLBACK_HASH").length).toBe(1);
+    expect(await statusWith(formerPassword)).toBe(401);
+    expect(await statusWith(password)).toBe(200);
+  }, 90000);
+
+  test("off removes the hash and brings the provider's sign-in back, and the password stops", async () => {
+    const { stdout, stderr, status } = await fallback("off");
+    expect([status, status === 0 ? "" : stderr]).toEqual([0, ""]);
+    expect(stdout + stderr).not.toContain("$2");
+    expect(envLines("BROADCAST_AUTH")).toEqual(["BROADCAST_AUTH=oauth2"]);
+    expect(envLines("BROADCAST_FALLBACK_HASH")).toEqual(["BROADCAST_FALLBACK_HASH="]);
+    expect((await fallback("status")).stdout).toBe("oauth2\n");
+
+    // oauth2-proxy is still down: closed, not open.
+    expect(await statusWith(password)).toBe(502);
+    await auth.upServices(["--no-deps", "oauth2-proxy"]);
+    await auth.startProvider();
+    const res = await auth.client().request("/", withPassword(password));
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toStartWith(`${PROVIDER_ORIGIN}/authorize`);
+    expect((await fetchWithTimeout(`${auth.listenUrl}/`, 5000))?.status).toBe(200);
+  }, 150000);
+
+  // Last, because it leaves the stack with no working Caddy.
+  test.each([
+    ["empty", "BROADCAST_FALLBACK_HASH=\n"],
+    ["missing", ""],
+  ])("password mode with the hash %s never serves the Broadcast Page", async (_, line) => {
+    writeFileSync(envFile, `${readFileSync(`${ROOT}/test/test.env`, "utf8")}BROADCAST_AUTH=password\n${line}`);
+    await auth.compose(["up", "-d", "--no-deps", "--force-recreate", "caddy"]);
+    // Caddy refuses its configuration, for this reason and no other.
+    const refused = await pollUntil(20, async () => (await auth.compose(["logs", "--no-log-prefix", "caddy"])).output.includes("auth-password.caddy"));
+    expect(refused).toBe(true);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      // Docker publishes a new port each time it restarts Caddy, and none between.
+      const port = (await auth.composePort("caddy", 8443)).match(/:([1-9]\d*)$/)?.[1];
+      if (port) expect(await broadcastStatus("/", `https://127.0.0.1:${port}`)).toBe(0);
+      await Bun.sleep(500);
+    }
+    const { stdout, status } = await fallback("status");
+    expect([stdout, status]).toEqual(["", 1]);
   }, 60000);
 });

@@ -7,17 +7,12 @@
 }
 
 ################################################################
-# BROADCAST PAGE  —  https, interpreter Macs only
+# THE BROADCAST PAGE'S ROUTES
 #
-# HTTPS is mandatory here and nowhere else: getUserMedia only exists in
-# a secure context. The hostname comes from .env, and the certificate is
-# Let's Encrypt over DNS-01 (ADR 0002). The `tls` block sits in the file
-# BROADCAST_TLS names. The test stack swaps in a self-signed one, and sets an
-# empty hostname so the site answers on any name.
+# A snippet, because the sign-in mode decides which site serves them. See the
+# two sites below.
 ################################################################
-https://{$BROADCAST_HOST}:8443 {
-	import {$BROADCAST_TLS}
-
+(broadcast_routes) {
 	# WHIP is matched at the ROOT, not under a prefix, on purpose.
 	# A WHIP POST returns a Location header pointing at the session
 	# resource (/<channel>/whip/<session-id>), which the browser then
@@ -65,8 +60,53 @@ https://{$BROADCAST_HOST}:8443 {
 
 	handle {
 		root * /srv/broadcast
+		# The browser must ask before it shows a stored copy of the page. A
+		# stored copy would open without a sign-in, and then every request it
+		# makes would be refused.
+		header Cache-Control "no-cache"
 		file_server
 	}
+}
+
+################################################################
+# THE SESSION COOKIE GOES NO FURTHER
+#
+# A snippet, because it has two users: the internal site below, and
+# caddy/auth-password.caddy. The cookie is encrypted, but the media server has
+# no use for it, and at debug level it writes request headers to its log.
+################################################################
+(strip_session_cookie) {
+	request_header Cookie "_oauth2_proxy[^;]*(; *)?" ""
+}
+
+################################################################
+# BROADCAST PAGE  —  https, interpreter Macs only
+#
+# HTTPS is mandatory here and nowhere else: getUserMedia only exists in
+# a secure context. The hostname comes from .env, and the certificate is
+# Let's Encrypt over DNS-01 (ADR 0002). The `tls` block sits in the file
+# BROADCAST_TLS names. The test stack swaps in a self-signed one, and sets an
+# empty hostname so the site answers on any name.
+#
+# BROADCAST_AUTH names the sign-in mode (ADR 0008), and each mode is one file,
+# auth-<mode>.caddy. The file is the whole of this site's behaviour, so only one
+# mode works at a time. A mode with no file stops Caddy with an error that names
+# the file: a wrong value never opens the page to everybody.
+################################################################
+https://{$BROADCAST_HOST}:8443 {
+	import {$BROADCAST_TLS}
+	import /etc/caddy/auth-{$BROADCAST_AUTH}.caddy
+}
+
+################################################################
+# BROADCAST PAGE, AFTER THE SIGN-IN  —  internal, for oauth2-proxy only
+#
+# oauth2-proxy sends each signed-in request here. This port has no sign-in of
+# its own, so it must never be published in docker-compose.yml.
+################################################################
+http://:8081 {
+	import strip_session_cookie
+	import broadcast_routes
 }
 
 ################################################################

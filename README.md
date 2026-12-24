@@ -10,8 +10,8 @@ Six Channels exist: Mandarin, Cantonese, English, Tagalog, Indonesian, and Japan
 
 The infrastructure works end to end. **Both pages are built.**
 
-- The Broadcast Page: an Interpreter opens it, picks an audio input, picks a Channel, and
-  goes Live.
+- The Broadcast Page: an Interpreter opens it, signs in, picks an audio input, picks a
+  Channel, and goes Live.
 - The Listen Page: a Listener opens one plain-HTTP address, taps a language, and hears the
   translation.
 
@@ -26,16 +26,22 @@ why every Listener plays AAC.
 
 ## Architecture
 
-Two long-running containers on one private Docker network. **Caddy is the only thing the
-LAN can reach.** MediaMTX publishes no Hypertext Transfer Protocol (HTTP) port to the host.
-A third container, `web-build`, builds the pages once and then exits.
+Three long-running containers on one private Docker network: `caddy`, `oauth2-proxy` and
+`mediamtx`. **Caddy is the only thing the LAN can reach over Hypertext Transfer Protocol
+(HTTP).** MediaMTX publishes no HTTP port to the host, and `oauth2-proxy` publishes no port at
+all. A fourth container, `web-build`, builds the pages once and then exits.
 
 ```
-Interpreter Mac ──WHIP/HTTPS──► Caddy :8443 ──► mediamtx:8889   (signalling)
-                └──DTLS-SRTP/UDP────────────────► host :8189      (media, direct)
+Interpreter Mac ──HTTPS──► Caddy :8443 ──► oauth2-proxy ──► Caddy :8081 ──► mediamtx:8889
+                │                          (the sign-in)    (internal)      (WHIP signalling)
+                └──DTLS-SRTP/UDP──────────────────────────────────────────► host :8189
+                                                                            (media, direct)
 
-Phone ──────────HTTP──────────► Caddy :8080 ──► mediamtx:8888   (LL-HLS)
+Phone ──HTTP──► Caddy :8080 ──► mediamtx:8888   (LL-HLS, no sign-in)
 ```
+
+`oauth2-proxy` is the Broadcast Page's sign-in. It is a client of the church's own Authentik,
+which runs outside this stack. Listeners never reach it. See `docs/adr/0008`.
 
 WebRTC signalling is proxied. WebRTC media is not. Caddy speaks HTTP, and media is not
 HTTP. So `8189/udp` is the one MediaMTX port published to the host.
@@ -52,6 +58,7 @@ host side. The container side is fixed.
 The server also needs outbound access. Caddy uses the Cloudflare API over HTTPS to get the
 certificate. It also checks the DNS-01 challenge record through the public resolvers
 `1.1.1.1` and `1.0.0.1` (port 53), because a LAN resolver often cannot see that record.
+`oauth2-proxy` connects to the church's Authentik to sign Interpreters in.
 
 MediaMTX also listens on `8554` for Real Time Streaming Protocol (RTSP) over TCP. It is
 published nowhere. It is both the input and the output of the AAC transcode, which runs as
@@ -59,18 +66,20 @@ an ffmpeg process inside the MediaMTX container. See `docs/adr/0005`.
 
 ## Dependencies
 
-You need two things on the server:
+The server needs Docker, a Cloudflare zone and an Authentik:
 
 - **Docker** with Compose v2.24.4 or newer. The test overlay uses `!override`, which needs
   that version.
 - **A Cloudflare zone**, for the Broadcast Page hostname and its certificate. A production
   server needs a hostname, an API token and an email address. See the deploy steps.
+- **The church's Authentik**, for the Interpreters' sign-in. Staff run it, outside this stack.
 - **`mkcert`**, only for a development machine that must trust its own test certificate. A
   production server does not need it.
 
 The containers carry everything else:
 
 - `oven/bun:1` — the `web-build` service. It builds both pages with Vite, then exits.
+- `quay.io/oauth2-proxy/oauth2-proxy` — the Broadcast Page's sign-in.
 - `caddy:2-alpine` — serves both pages, terminates Transport Layer Security (TLS), proxies
   to MediaMTX.
 - `bluenviron/mediamtx:1-ffmpeg` — the media server. The `-ffmpeg` variant is required,
@@ -83,12 +92,14 @@ The server does not need Bun or Node.js. Docker runs the build. A machine that r
 
 The production server is a Linux or macOS machine on the church LAN with a static IP
 address. Linux is the default. The stack needs the internet once, to pull images and install
-build packages. After that, it runs with no internet. The three Interpreter machines are
-Macs in both cases.
+build packages. After that, the Listen Page works with no internet. The normal sign-in of the
+Broadcast Page needs the church's Authentik. The emergency fallback replaces it in an outage.
+The three Interpreter machines are Macs in both cases.
 
 Do the first-time steps for your server: "Deploy to Linux" or "Deploy to macOS". Then use
-the shared sections: "Check the deployment", "Operate the deployment", "Update the
-deployment", and "Tune the stream".
+the shared sections: "Connect the sign-in to Authentik", "Check the deployment", "Operate the
+deployment", "Emergency: Interpreters cannot sign in", "Update the deployment", and "Tune the
+stream".
 
 ### Deploy to Linux
 
@@ -132,7 +143,9 @@ deployment", and "Tune the stream".
    Edit `.env`. Every key has a comment in `.env.example`. Set `LAN_IP` to the address from
    the previous step. A wrong value causes a silent five-second DTLS timeout. See "Gotchas
    that cost real time". Docker Compose stops and names the key when a required key is empty.
-   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains.
+   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains. Set the
+   `OIDC_*` keys as "Connect the sign-in to Authentik" explains. Until Staff send their
+   values, keep the examples: the Listen Page works, and the Broadcast Page answers `502`.
 6. Prepare the Broadcast Page hostname and certificate. Caddy gets a Let's Encrypt
    certificate by itself over the DNS-01 challenge through Cloudflare, and renews it. No
    `mkcert` root is needed on the Interpreter Macs. Do these steps once:
@@ -153,7 +166,7 @@ deployment", and "Tune the stream".
    ```
 
    `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
-   restarts `caddy` and `mediamtx` after a reboot.
+   restarts `caddy`, `oauth2-proxy` and `mediamtx` after a reboot.
 8. Start Docker at boot. Without this, the stack does not return after a reboot:
 
     ```sh
@@ -206,7 +219,9 @@ The server is a Mac. It runs Docker Desktop.
    Edit `.env`. Every key has a comment in `.env.example`. Set `LAN_IP` to the address from
    the previous step. A wrong value causes a silent five-second DTLS timeout. See "Gotchas
    that cost real time". Docker Compose stops and names the key when a required key is empty.
-   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains.
+   Set `BROADCAST_HOST`, `CF_API_TOKEN` and `ACME_EMAIL` as the next step explains. Set the
+   `OIDC_*` keys as "Connect the sign-in to Authentik" explains. Until Staff send their
+   values, keep the examples: the Listen Page works, and the Broadcast Page answers `502`.
 5. Prepare the Broadcast Page hostname and certificate. Caddy gets a Let's Encrypt
    certificate by itself over the DNS-01 challenge through Cloudflare, and renews it. No
    `mkcert` root is needed on the Interpreter Macs. Do these steps once:
@@ -227,17 +242,109 @@ The server is a Mac. It runs Docker Desktop.
    ```
 
    `web-build` runs first, then exits. Caddy starts after it. `restart: unless-stopped`
-   restarts `caddy` and `mediamtx` after a reboot.
+   restarts `caddy`, `oauth2-proxy` and `mediamtx` after a reboot.
 7. Set Docker Desktop to start at login. Without this, the stack does not return after a
    reboot until somebody logs in.
 8. Open the macOS firewall for Docker, if the firewall is on. Restrict the network so the
    congregation subnet reaches `8080` only. `8443` and `8189/udp` belong to the Interpreter
    Macs.
 
+### Settings in `.env`
+
+Docker Compose stops and names the key when a required key is empty. This applies to every
+`docker compose` command. `.env.example` has a comment for each key.
+
+| Key | Required | What it is |
+|---|---|---|
+| `BROADCAST_HOST` | Yes | The hostname of the Broadcast Page. |
+| `CF_API_TOKEN` | Yes | The Cloudflare token for the certificate. |
+| `ACME_EMAIL` | Yes | The email address for the Let's Encrypt account. |
+| `LAN_IP` | Yes | The LAN address of this server. |
+| `LISTEN_PORT` | No, `8080` | The host port of the Listen Page. |
+| `BROADCAST_PORT` | No, `8443` | The host port of the Broadcast Page. It is part of the redirect URI. |
+| `CHURCH_NAME` | No | The text alternative of the logo. |
+| `BROADCAST_AUTH` | No, `oauth2` | The sign-in mode: `oauth2` or `password`. The fallback script writes it. |
+| `BROADCAST_FALLBACK_HASH` | No | The hash of the fallback password. The fallback script writes it. |
+| `OIDC_ISSUER_URL` | Yes | The OpenID issuer URL of the church's Authentik. |
+| `OIDC_CLIENT_ID` | Yes | The client ID from Authentik. |
+| `OIDC_CLIENT_SECRET` | Yes | The client secret from Authentik. |
+| `OIDC_COOKIE_SECRET` | Yes | Your own secret. It encrypts each sign-in in the Interpreter's browser. |
+
+After a change to `.env`, run `docker compose up -d`. `docker compose restart` does not read
+the new values.
+
+### Connect the sign-in to Authentik
+
+Interpreters sign in to the Broadcast Page through the church's own Authentik, over OAuth2 /
+OpenID Connect. Listeners never sign in. Staff decide in Authentik who may sign in. This
+server keeps no accounts and no record of who signed in. See `docs/adr/0008`.
+
+The questionnaire `to-questionnaire-interpreter-sign-in.md` asks Staff for the issuer URL, the
+client ID and the client secret. It also asks for these settings: a confidential client, the
+redirect URI, `offline_access`, `hours=1` for access tokens, 24 hours for refresh tokens, and
+implicit consent. It does not name the grant types or the refresh token threshold, so check
+those two in the table. Send it to the Staff member who runs Authentik. Get the client secret
+privately.
+
+1. Staff: in Authentik, create an OAuth2/OpenID provider with these settings, and an
+   application that uses it:
+
+   | Setting | Value | Why |
+   |---|---|---|
+   | Client type | Confidential | This server holds a client secret. |
+   | Redirect URI | `https://<BROADCAST_HOST>:8443/oauth2/callback`, strict | It must match exactly. If you change `BROADCAST_PORT`, use that port. |
+   | Authorization flow | `default-provider-authorization-implicit-consent` | An Interpreter who already has an Authentik session comes back with no click. |
+   | Grant types | Authorization code and refresh token, if your version has this setting | The second one renews the sign-in. |
+   | Scopes | `openid` and `offline_access` | Without `offline_access`, each sign-in ends with its first access token. |
+   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. With `minutes=5`, an Authentik outage of about one minute can end it. |
+   | Refresh token validity | `hours=24` | The sign-in ends after 24 hours without use. The default is 30 days. |
+   | Refresh token threshold | `seconds=0`, the default | Each use gives a new refresh token, so the 24 hours start again. |
+
+   `test/authentik/broadcast-page.yaml` is a working example of these settings. Its access
+   token lives for 10 seconds, for the tests only. Do not copy that value.
+
+   An open Broadcast Page asks the server for news every 2 seconds, and that is use. So the
+   24 hours start when the Interpreter closes the tab, or when the Mac sleeps. A tab that stays
+   open on an awake Mac keeps the sign-in alive.
+2. Staff: allow only the Interpreters to use the application. Everybody that Authentik admits
+   may go Live.
+3. Put the issuer URL, the client ID and the client secret in `OIDC_ISSUER_URL`,
+   `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`. Copy the issuer URL exactly, with its
+   last slash.
+4. Make a cookie secret, and put it in `OIDC_COOKIE_SECRET`. Keep it. A new value signs
+   everybody out:
+
+   ```sh
+   openssl rand -base64 32 | tr -- '+/' '-_'
+   ```
+
+5. Apply the values. On the first deployment, `docker compose up -d` does this:
+
+   ```sh
+   docker compose up -d oauth2-proxy
+   ```
+
+6. Open the Broadcast Page. The browser must go to Authentik, and come back after the sign-in.
+
+The server itself must reach the issuer URL, not only the Interpreter Macs. If it cannot,
+`oauth2-proxy` restarts again and again, the Broadcast Page answers `502`, and the Listen Page
+works as usual. The log of `oauth2-proxy` does not show the reason, because logging is off: that
+log names people. To see why it does not start, run this command. If it does start, press
+Ctrl+C to stop it:
+
+```sh
+docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-proxy
+```
+
+For a sign-in that Authentik refuses, look in Authentik's own log.
+
+If Staff remove a person in Authentik, that person cannot renew the sign-in or start a new
+broadcast after that. A broadcast that is already Live continues.
+
 ### Check the deployment
 
-1. Check that `caddy` and `mediamtx` are `Up`. `web-build` shows `Exited (0)`. This is
-   correct:
+1. Check that `caddy`, `oauth2-proxy` and `mediamtx` are `Up`. `web-build` shows `Exited (0)`.
+   This is correct. If `oauth2-proxy` shows `Restarting`, it cannot reach Authentik:
 
    ```sh
    docker compose ps -a
@@ -266,7 +373,7 @@ The server is a Mac. It runs Docker Desktop.
    phone, tap the language, and listen. Test on an iPhone as well as an Android phone.
 6. On an Interpreter Mac, open `https://<BROADCAST_HOST>:8443/`, with your own hostname and
    `BROADCAST_PORT`. The browser must show no certificate warning, and the Mac needs no
-   `mkcert` root. Go Live on a Channel, and check that a phone hears it.
+   `mkcert` root. Sign in through Authentik. Go Live on a Channel, and check that a phone hears it.
 
 ### Add the church's logo
 
@@ -316,6 +423,8 @@ folder.
 | Start the stack again | `docker compose up -d` |
 | Restart after a `mediamtx.yml` change | `docker compose restart mediamtx` |
 | Restart after a `Caddyfile` change | `docker compose restart caddy` |
+| Apply a `.env` change | `docker compose up -d` |
+| Show the active sign-in mode | `scripts/broadcast-fallback.sh status` |
 
 `docker compose down` keeps the volumes. Do not add `-v`. It deletes `web_dist`, so the
 next start rebuilds the pages and needs the internet.
@@ -323,6 +432,49 @@ next start rebuilds the pages and needs the internet.
 If Listeners on iPhones hear silence, search the media server log for
 `runOnAvailable command exited`. A transcode that died writes that line and names its
 Channel.
+
+### Emergency: Interpreters cannot sign in
+
+Use this procedure when Authentik, Microsoft or the internet is down before or during a
+service. It replaces the normal sign-in with a temporary password. A Staff member runs it
+**on the server**, in the `media-streaming` folder. The script needs no internet.
+
+1. Turn the fallback on:
+
+   ```sh
+   scripts/broadcast-fallback.sh on
+   ```
+
+2. Write down the password that the script prints. It shows the password once. The username
+   is always `interpreter`.
+3. Tell the Interpreters who are not Live to open the Broadcast Page again. The browser asks
+   for the username and the password.
+4. Tell an Interpreter who is Live to **keep the page open and not reload it**. Their audio
+   continues. A reload ends the broadcast. If the browser or the page asks them to sign in,
+   they use the same username and password.
+5. Turn the fallback off when the normal sign-in works again. The password stops at once:
+
+   ```sh
+   scripts/broadcast-fallback.sh off
+   ```
+
+To see which mode is active, run this command. It prints `oauth2` or `password`:
+
+```sh
+scripts/broadcast-fallback.sh status
+```
+
+Know these facts before you use it:
+
+- `on` and `off` recreate Caddy. Listeners lose a few seconds of audio while their phones
+  connect again. They do nothing.
+- `.env` holds only a bcrypt hash, never the password. If you lose the password, run `on`
+  again. This makes a new password, and the old one stops.
+- Do not edit `BROADCAST_AUTH` or `BROADCAST_FALLBACK_HASH` by hand. A wrong value stops Caddy,
+  and then neither page works.
+- The Interpreter Macs must still find `BROADCAST_HOST` when the internet is down. Its DNS
+  record is at Cloudflare. So add the same name and LAN address to the church's local DNS, or
+  to `/etc/hosts` on each Interpreter Mac, before you need this procedure.
 
 ### Update the deployment
 
@@ -332,21 +484,29 @@ Channel.
    git pull
    ```
 
-2. Rebuild the pages and recreate the web containers. A plain `docker compose up -d` does
+2. Compare `.env` with `.env.example`. Add each new required key first. Without it, every
+   `docker compose` command stops and names the key.
+3. Rebuild the pages and recreate the web containers. A plain `docker compose up -d` does
    not rebuild `web-build`'s output:
 
    ```sh
    docker compose up -d --force-recreate web-build caddy
    ```
 
-3. If `mediamtx.yml` changed, restart the media server. This ends every Live Channel for a
+4. Start any container that is new in this version, such as `oauth2-proxy`:
+
+   ```sh
+   docker compose up -d
+   ```
+
+5. If `mediamtx.yml` changed, restart the media server. This ends every Live Channel for a
    few seconds, so do it between services:
 
    ```sh
    docker compose restart mediamtx
    ```
 
-4. If a new image version is needed, pull it first:
+6. If a new image version is needed, pull it first:
 
    ```sh
    docker compose pull
@@ -366,8 +526,8 @@ Budget about 53 kilobits per second for each Listener.
 1. Find the server's LAN Internet Protocol (IP) address. On Linux run `hostname -I`. On
    macOS run `ipconfig getifaddr en0`.
 2. Create a placeholder certificate for the Broadcast Page. The development stack does not
-   use Let's Encrypt. It uses the test overlay, which has a self-signed certificate and no
-   hostname. `getUserMedia` needs a secure context, so this step is mandatory:
+   use Let's Encrypt. It uses the test overlays, which have a self-signed certificate, no
+   hostname and no sign-in. `getUserMedia` needs a secure context, so this step is mandatory:
 
    ```sh
    mkcert -install
@@ -377,13 +537,14 @@ Budget about 53 kilobits per second for each Listener.
 
    Use your own IP address in place of `192.168.1.50`. `certs/` is git-ignored, so every
    machine makes its own.
-3. Start the stack with the test overlay under a dedicated project name
+3. Start the stack with the test overlays under a dedicated project name
    (`-p mediastreaming-test`), so it never shares production's default project
    or Let's Encrypt `caddy_data` volume. It reads `test/test.env`, not your `.env`:
 
    ```sh
    docker compose -p mediastreaming-test --env-file test/test.env \
-     -f docker-compose.yml -f test/docker-compose.test.yml up -d
+     -f docker-compose.yml -f test/docker-compose.test.yml \
+     -f test/docker-compose.no-auth.yml up -d
    ```
 
    The first start pulls the images, builds Caddy and builds the pages. This takes a few
@@ -396,7 +557,8 @@ and Caddy serves only that. To see a page edit, rebuild:
 
 ```sh
 docker compose -p mediastreaming-test --env-file test/test.env \
-  -f docker-compose.yml -f test/docker-compose.test.yml up -d --force-recreate web-build caddy
+  -f docker-compose.yml -f test/docker-compose.test.yml \
+  -f test/docker-compose.no-auth.yml up -d --force-recreate web-build caddy
 ```
 
 `Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run
@@ -429,7 +591,7 @@ bun test
 ```
 
 Each automated test stack runs in its own isolated Docker Compose project with auto-named
-containers and OS-assigned ephemeral loopback ports (for both Caddy and Chrome DevTools),
+containers and OS-assigned ephemeral loopback ports (for Caddy, Chrome DevTools and the sign-in providers),
 so the suite runs safely beside a stack that is up for a service, across concurrent
 worktrees, and under `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own
 `bun test` process because HappyDOM installs DOM globals). Manual local-preview runs with
@@ -452,7 +614,9 @@ Seven files run, at seven seams, all `bun:test`, in `package.json` `"test"` orde
 `test/config.test.ts` runs the media server against `mediamtx.yml`.
 `test/teardown.test.ts` verifies interrupt-safe signal handlers and crash-safe detached
 reaper teardown. `test/clean.test.ts` verifies `bun run test:clean` and its safety
-guarantees. `test/stack.test.ts` reads playlists through Caddy, as a phone does.
+guarantees. `test/stack.test.ts` reads playlists through Caddy, as a phone does. It also
+proves the sign-in, once with a mock provider and once with a real Authentik, and the fallback
+script.
 `test/page.test.ts` drives a real browser, over `Bun.WebView`, for whatever needs real
 audio decode. `test/page-ui.test.ts` drives the same two pages over HappyDOM for
 everything else — see `docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md`
@@ -465,6 +629,39 @@ Validate a MediaMTX config change alone. The server exits at once on a bad confi
 ```sh
 docker run --rm -v "$PWD/mediamtx.yml:/mediamtx.yml:ro" bluenviron/mediamtx:1-ffmpeg
 ```
+
+## Try Authentik in a sandbox
+
+The sandbox is a real Authentik on your own machine. Use it to learn Authentik, or to try a
+change to the test blueprint. It is not the church's Authentik, and it has no Microsoft
+connection. It needs Docker and Bun. The first start downloads an image of about 2 GB.
+
+1. Start it. It prints the address of the admin page, an admin account and a test account:
+
+   ```sh
+   bun run sandbox
+   ```
+
+2. Open `http://localhost:19010/if/admin/` and sign in with the admin account. The address
+   works on this machine only, because the passwords are public.
+3. To try a change, edit `test/authentik/broadcast-page.yaml`, then run `bun run sandbox`
+   again. It applies the edited file. If the file has a fault, the command prints Authentik's
+   error and fails.
+4. Prove the change against the sign-in tests. A sandbox can stay up while they run:
+
+   ```sh
+   bun test test/stack.test.ts
+   ```
+
+5. Stop the sandbox and delete its data:
+
+   ```sh
+   bun run sandbox:down
+   ```
+
+`bun run test:clean` never removes the sandbox. These commands start the Compose profile
+`sandbox` in `test/docker-compose.authentik.yml`.
+Production never runs an Authentik from this repository.
 
 ## Add a language
 
@@ -493,6 +690,9 @@ agreement between the two files, so do all three steps:
   in the static file server and get a 404.
 - **An occupied Channel cannot be taken.** `overridePublisher: false` makes MediaMTX refuse
   a second publisher. The recovery window after a browser crash is about 30 seconds.
+- **Never reload the Broadcast Page while Live.** A reload ends the broadcast. If the page says
+  "Your sign-in has expired. Your audio is still live.", press "Sign in again". It opens a new
+  tab. Mute works during this time, and Stop works again after the sign-in.
 - **OBS is a debugging tool here, not a production publisher.** It has no audio-only output
   mode, so its WHIP output always carries a video track. Use the ffmpeg test tone instead.
 
@@ -503,13 +703,14 @@ would break the design.
 
 | Doc | Decides |
 |---|---|
-| `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Floor, Live. |
+| `CONTEXT.md` | The domain vocabulary. Use these words — Channel, Listener, Interpreter, Staff, Floor, Live, Muted. |
 | `CLAUDE.md` | Working instructions for agents, and the long form of this README. |
-| `docs/adr/0001` | No database, no accounts. |
+| `docs/adr/0001` | No database, no accounts. Amended for the Interpreters' sign-in. |
 | `docs/adr/0002` | Listeners get plain HTTP, deliberately. Read before you touch TLS. |
 | `docs/adr/0003` | WHIP in, LL-HLS out. Why the slower playback transport won. |
 | `docs/adr/0004` | Why the Channel list is duplicated by hand. |
 | `docs/adr/0005` | RTSP is on again, deliberately. Read before you turn it back off. |
 | `docs/adr/0006` | Every Listener plays AAC, Android included. Read before you serve Opus. |
+| `docs/adr/0008` | Interpreters sign in through the church's Authentik. Listeners never sign in. Read before you touch the sign-in. |
 | `docs/research/` | Primary-source research, with citations. |
 | `docs/issues/` | Open problems, including the iOS Opus failure. |

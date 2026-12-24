@@ -31,7 +31,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT } from "./helpers";
+import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT, type TestStack } from "./helpers";
+import { BROADCAST_ORIGIN as SIGN_IN_ORIGIN, PROVIDER_ORIGIN, SignInStack } from "./sign-in";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -103,10 +104,10 @@ function toneWav(seconds: number): Buffer {
 	return wav;
 }
 
-async function startChromeContainer(role: string, autoplayPolicy: string): Promise<{ name: string; hostPort: number }> {
-	const name = stack.containerName(role);
-	await stack.removeContainer(name);
-	const { status, output } = await stack.runContainer(
+async function startChromeContainer(role: string, autoplayPolicy: string, on: TestStack = stack): Promise<{ name: string; hostPort: number }> {
+	const name = on.containerName(role);
+	await on.removeContainer(name);
+	const { status, output } = await on.runContainer(
 		role,
 		[
 			"-p",
@@ -122,6 +123,8 @@ async function startChromeContainer(role: string, autoplayPolicy: string): Promi
 			// The Interpreter origin is HTTPS with a certificate no browser
 			// trusts by default.
 			"--ignore-certificate-errors",
+			// The address the sign-in returns to. Only the sign-in tests use it.
+			`--host-resolver-rules=MAP ${new URL(SIGN_IN_ORIGIN).host} caddy:8443`,
 			// A headless browser has no microphone and nobody to grant it.
 			"--use-fake-device-for-media-stream",
 			"--use-fake-ui-for-media-stream",
@@ -354,7 +357,7 @@ beforeAll(async () => {
 }, 300000);
 
 afterAll(async () => {
-	await stack.down();
+	await Promise.all([stack.down(), auth.down()]);
 }, 60000);
 
 // --- the controls an Interpreter is offered ---------------------------------
@@ -937,6 +940,284 @@ test(
 			expect(behind).toBeLessThan(10);
 		} finally {
 			await stack.removeContainer(recoverTone);
+			view.close();
+		}
+	},
+	240000,
+);
+
+// A wait for a playlist that carries no sign-in. A wait on the Broadcast Page's
+// own origin would send requests beside the page's poll, and two requests that
+// meet when a renewal is due end the sign-in (test/mock-oidc/server.ts).
+async function playlistOnListenOrigin(path: string, want: boolean, timeoutMs: number, what: string): Promise<void> {
+	const seen = await pollUntil(timeoutMs / 1000, async () => (await servedPlaylist(auth.listenUrl + path)) === want);
+	if (!seen) throw new Error(`waited ${timeoutMs}ms and never saw: ${what}`);
+}
+
+// --- an Interpreter signs in, and goes Live through the sign-in (issue #55) --
+//
+// On a stack of its own, behind oauth2-proxy and a mock provider, with a browser
+// of its own on that stack's private network. Needs a real browser: WHIP needs
+// WebRTC, and only a browser's own cookie store shows what happens when the
+// page's own requests meet a renewal at the same time.
+const auth = new SignInStack();
+let signInBrowser: Promise<{ wsUrl: string; hostPort: number }> | null = null;
+
+// The first test that needs them starts them, so that no other test waits.
+function bringUpSignIn(): Promise<{ wsUrl: string; hostPort: number }> {
+	signInBrowser ??= (async () => {
+		await auth.upWithoutProvider();
+		await auth.startProvider();
+		const { hostPort } = await startChromeContainer(DEFAULT_CHROME_ROLE, "no-user-gesture-required", auth);
+		return { wsUrl: await webSocketDebuggerUrl(hostPort), hostPort };
+	})();
+	return signInBrowser;
+}
+
+test(
+	"an Interpreter signs in, goes Live, stays signed in past several access tokens, and stops",
+	async () => {
+		const { wsUrl } = await bringUpSignIn();
+		const view = newView(wsUrl);
+		// Every WHIP exchange, as the browser saw it.
+		const whip: { method: string; path: string; status: number; location?: string }[] = [];
+		const asked = new Map<string, { method: string; body?: string }>();
+		const refused: string[] = [];
+		let offer = "";
+		try {
+			await view.navigate("about:blank");
+			await view.cdp("Network.enable");
+			view.addEventListener("Network.requestWillBeSent", (event) => {
+				const { requestId, request } = (event as any).data;
+				asked.set(requestId, { method: request.method });
+				if (request.method === "POST" && request.url.endsWith("/whip")) offer = request.postData ?? "";
+			});
+			view.addEventListener("Network.responseReceived", (event) => {
+				const { requestId, response } = (event as any).data;
+				const path = new URL(response.url).pathname;
+				if (response.status === 401) refused.push(path);
+				if (!/^\/[^/]+\/whip/.test(path)) return;
+				const location = Object.entries(response.headers).find(([name]) => name.toLowerCase() === "location")?.[1];
+				whip.push({ method: asked.get(requestId)!.method, path, status: response.status, location: location as string | undefined });
+			});
+
+			// The page's own address leads to the provider, and back to the page.
+			await view.navigate(SIGN_IN_ORIGIN + "/");
+			await waitFor(view, `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`, 15000, "the provider's sign-in page");
+			await view.click("#sign-in");
+			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+
+			await choose(view, "#channel", FREE_CHANNEL);
+			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
+			await untrustedClick(view, "#golive");
+			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await playlistOnListenOrigin(`/hls/${FREE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "Listeners to be served the Interpreter");
+
+			const [post] = whip;
+			expect(post).toMatchObject({ method: "POST", path: `/${FREE_CHANNEL}/whip`, status: 201 });
+			expect(post.location).toMatch(new RegExp(`^/${FREE_CHANNEL}/whip/[0-9a-f-]+$`));
+
+			// The page sends every ICE candidate in its offer, so it never needs a
+			// PATCH. Another WHIP client may, so the browser sends one here, for this
+			// same session.
+			const line = (start: string) => offer.split("\r\n").find((l) => l.startsWith(start));
+			const fragment = [line("a=ice-ufrag:"), line("a=ice-pwd:"), line("m=audio"), line("a=mid:"), line("a=candidate:"), ""].join("\r\n");
+			const patched = await view.evaluate<number>(
+				`fetch(${JSON.stringify(post.location)}, { method: 'PATCH', headers: { 'Content-Type': 'application/trickle-ice-sdpfrag', 'If-Match': '*' }, body: ${JSON.stringify(fragment)} }).then(r => r.status)`,
+			);
+			expect(patched).toBe(204);
+
+			// The page asks about all six Channels every two seconds. Stay Live past
+			// three access tokens, with a provider that takes a refresh token once.
+			const before = await auth.grants();
+			await sleep(32000);
+			const after = await auth.grants();
+			expect(after.refresh_token - before.refresh_token).toBeGreaterThanOrEqual(3);
+			expect(after.rejected).toBe(0);
+			expect(after.authorization_code).toBe(1);
+			expect(refused).toEqual([]);
+
+			await untrustedClick(view, "#stop");
+			await waitFor(view, "document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
+			await playlistOnListenOrigin(`/hls/${FREE_CHANNEL}/index.m3u8`, false, 15000, "the Channel to be free as soon as the session is deleted");
+			expect(whip.map(({ method, path }) => [method, path])).toEqual([
+				["POST", `/${FREE_CHANNEL}/whip`],
+				["PATCH", post.location!],
+				["DELETE", post.location!],
+			]);
+			// Stop deletes the session while it is still open, so it is found.
+			expect(whip[2].status).toBe(200);
+		} finally {
+			view.close();
+		}
+	},
+	240000,
+);
+
+// A tab the page opened on its own, which Bun.WebView cannot attach to: it only
+// drives tabs it made. So this speaks to the tab's own DevTools endpoint, as
+// much as one scenario needs.
+type OpenedTab = { cdp: (method: string, params?: object) => Promise<any>; evaluate: <T>(expression: string) => Promise<T>; close: () => Promise<void> };
+
+async function openedTab(hostPort: number, matches: (url: string) => boolean): Promise<OpenedTab> {
+	type Target = { type: string; url: string; webSocketDebuggerUrl: string };
+	let found: Target | undefined;
+	await pollUntil(20, async () => {
+		const targets = (await (await fetch(`http://127.0.0.1:${hostPort}/json/list`)).json()) as Target[];
+		found = targets.find((target) => target.type === "page" && matches(target.url));
+		return found !== undefined;
+	});
+	if (!found) throw new Error("the page never opened the new tab");
+
+	const socket = new WebSocket(found.webSocketDebuggerUrl);
+	await new Promise((resolve, reject) => {
+		socket.onopen = resolve;
+		socket.onerror = reject;
+	});
+	let last = 0;
+	const waiting = new Map<number, (answer: any) => void>();
+	socket.onmessage = (event) => {
+		const answer = JSON.parse(String(event.data));
+		waiting.get(answer.id)?.(answer);
+		waiting.delete(answer.id);
+	};
+	const cdp = async (method: string, params: object = {}): Promise<any> => {
+		const id = ++last;
+		const answer = await new Promise<any>((resolve, reject) => {
+			waiting.set(id, resolve);
+			setTimeout(() => reject(new Error(`${method} was never answered`)), 10000);
+			socket.send(JSON.stringify({ id, method, params }));
+		});
+		if (answer.error) throw new Error(`${method}: ${answer.error.message}`);
+		return answer.result;
+	};
+	return {
+		cdp,
+		evaluate: async (expression) => {
+			const { result, exceptionDetails } = await cdp("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+			if (exceptionDetails) throw new Error(exceptionDetails.text);
+			return result.value;
+		},
+		close: async () => {
+			await cdp("Page.close").catch(() => {});
+			socket.close();
+		},
+	};
+}
+
+// --- a sign-in expires while Live (issue #52) --------------------------------
+//
+// Runs on the stack and in the browser that the test above started. If it runs
+// alone, it starts them itself.
+test(
+	"a sign-in expires while an Interpreter is Live: Listeners still hear them, and a sign-in in a new tab gives Stop back",
+	async () => {
+		const { wsUrl, hostPort } = await bringUpSignIn();
+		const view = newView(wsUrl);
+		const listener = newView(wsUrl);
+		let tab: OpenedTab | null = null;
+		const deletes: number[] = [];
+		const deleteIds = new Set<string>();
+		const disabled = (id: string) => `document.querySelector('${id}').disabled`;
+		const panel = `document.querySelector('#channel-panel li[data-channel="${MUTE_CHANNEL}"]').dataset.status`;
+		try {
+			await view.navigate("about:blank");
+			await view.cdp("Network.enable");
+			// The tests share one browser profile, and the one above left a session.
+			await view.cdp("Network.clearBrowserCookies");
+			view.addEventListener("Network.requestWillBeSent", (event) => {
+				const { requestId, request } = (event as any).data;
+				if (request.method === "DELETE") deleteIds.add(requestId);
+			});
+			view.addEventListener("Network.responseReceived", (event) => {
+				const { requestId, response } = (event as any).data;
+				if (deleteIds.has(requestId)) deletes.push(response.status);
+			});
+
+			await view.navigate(SIGN_IN_ORIGIN + "/");
+			await waitFor(view, "document.querySelector('#sign-in') !== null", 15000, "the provider's sign-in page");
+			await view.click("#sign-in");
+			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+			await view.evaluate("window.__sameVisit = true");
+			await choose(view, "#channel", MUTE_CHANNEL);
+			await waitFor(view, `${disabled("#golive")} === false`, 30000, "the go-live button to be enabled");
+			await untrustedClick(view, "#golive");
+			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await untrustedClick(view, "#mute");
+			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "the AAC encoding to appear");
+			// A healthy sign-in shows no banner, though every playlist redirects once.
+			await waitFor(view, `${panel} === 'live'`, 10000, "the panel to show the Channel as Live");
+			expect(await view.evaluate<boolean>("document.querySelector('#sign-in-banner') === null")).toBe(true);
+
+			await openListenPage(listener);
+			await tapChannel(listener, MUTE_CHANNEL);
+			expect(await audioIsPlaying(listener, PLAYLIST_APPEARS)).toBe(true);
+			await listener.evaluate(LEVEL_PROBE);
+			await waitFor(listener, "window.__level.peak() > 0.1", 30000, "the Listener to hear the Interpreter");
+
+			// Staff end the sign-in. It holds until the access token runs out.
+			await auth.revokeEverySignIn();
+			await waitFor(view, "document.querySelector('#sign-in-banner') !== null", 30000, "the page to say the sign-in has expired");
+			expect(await view.evaluate<string>("document.querySelector('#sign-in-message').textContent")).toBe(
+				"Your sign-in has expired. Your audio is still live.",
+			);
+			expect(await view.evaluate<number>(`fetch('/hls/${MUTE_CHANNEL}/index.m3u8').then(r => r.status)`)).toBe(401);
+			expect(await view.evaluate<boolean>(disabled("#stop"))).toBe(true);
+			expect(await view.evaluate<boolean>("document.querySelector('#server-banner').hidden")).toBe(true);
+
+			// Mute still works, and the Listener is the judge of it. A Listener is a
+			// few seconds behind, so each level is waited for. Sound that comes back
+			// after a silence was sent after the sign-in expired.
+			await untrustedClick(view, "#mute");
+			await waitFor(
+				listener,
+				"new Promise(done => { window.__level.peak(); setTimeout(() => done(window.__level.peak() < 0.01), 1500); })",
+				45000,
+				"the Listener to hear silence",
+			);
+			await untrustedClick(view, "#mute");
+			await waitFor(listener, "window.__level.peak() > 0.1", 45000, "the Listener to hear the Interpreter again");
+			expect(await audioIsPlaying(listener, 10000)).toBe(true);
+			expect(await view.evaluate<boolean>("window.__sameVisit === true")).toBe(true);
+			expect(await view.evaluate<boolean>(disabled("#stop"))).toBe(true);
+
+			// A new tab, through the provider, and back. The page in it is watched
+			// from before its first script runs.
+			await trustedTap(view, "#sign-in-again");
+			tab = await openedTab(hostPort, (url) => url.startsWith(PROVIDER_ORIGIN));
+			await tab.cdp("Page.enable");
+			await tab.cdp("Page.addScriptToEvaluateOnNewDocument", {
+				source: `window.__microphone = 0;
+				  if (navigator.mediaDevices) {
+				    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+				    navigator.mediaDevices.getUserMedia = (asked) => { window.__microphone += 1; return real(asked); };
+				  }`,
+			});
+			await tab.evaluate("document.querySelector('#sign-in').click()");
+			const back = await pollUntil(20, () => tab!.evaluate<boolean>("document.querySelector('#signed-in') !== null").catch(() => false));
+			expect(back).toBe(true);
+			expect(await tab.evaluate<string>("location.href")).toBe(`${SIGN_IN_ORIGIN}/?reauth=1`);
+			expect(await tab.evaluate<string>("document.querySelector('#signed-in').textContent")).toContain("Close this tab");
+			await sleep(3000);
+			expect(await tab.evaluate<number>("window.__microphone")).toBe(0);
+			expect(
+				await tab.evaluate<string[]>("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).filter(p => !p.startsWith('/assets/') && p !== '/favicon.ico')"),
+			).toEqual([]);
+
+			// The Live tab recovers with nobody touching it, on the same visit.
+			await waitFor(view, "document.querySelector('#sign-in-banner') === null", 15000, "the banner to clear");
+			await waitFor(view, `${panel} === 'live'`, 10000, "the panel to come back");
+			expect(await view.evaluate<boolean>(disabled("#stop"))).toBe(false);
+			expect(await view.evaluate<boolean>("window.__sameVisit === true")).toBe(true);
+			await waitFor(listener, "window.__level.peak() > 0.1", 10000, "the Listener to hear the Interpreter throughout");
+
+			await untrustedClick(view, "#stop");
+			await waitFor(view, "document.querySelector('#golive').hidden === false", 30000, "the page to show that the Interpreter has stopped");
+			expect(deletes).toEqual([200]);
+			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}/index.m3u8`, false, 15000, "the Channel to be free as soon as the session is deleted");
+		} finally {
+			await tab?.close();
+			listener.close();
 			view.close();
 		}
 	},
