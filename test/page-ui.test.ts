@@ -941,6 +941,255 @@ describe("the Listen Page and the Broadcast Page", () => {
 		60000,
 	);
 
+	// --- an expired sign-in (issue #52) ----------------------------------------
+	//
+	// oauth2-proxy is stood in for: once `expired` is set, it refuses what the
+	// page asks, as a 401 or as a redirect to a provider on another origin. The
+	// browser fails to follow that redirect, and shows it as an opaque one to a
+	// request that does not follow. test/page.test.ts has the real thing.
+	function standInSignIn(): { expired: false | "401" | "redirect"; whip: string[]; restore: () => void } {
+		const real = globalThis.fetch;
+		const proxy = {
+			expired: false as false | "401" | "redirect",
+			whip: [] as string[],
+			restore: () => {
+				globalThis.fetch = real;
+			},
+		};
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			const { pathname } = new URL(raw, location.href);
+			const method = init?.method ?? "GET";
+			const isWhip = pathname.startsWith(`/${WHIP_CHANNEL}/whip`);
+			if (isWhip) proxy.whip.push(`${method} ${proxy.expired ? "refused" : "accepted"}`);
+			if (proxy.expired === "401") return new Response("", { status: 401 });
+			if (proxy.expired === "redirect") {
+				if (init?.redirect !== "manual") throw new TypeError("Failed to fetch");
+				return { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as Response;
+			}
+			if (isWhip && method === "POST") {
+				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+			}
+			if (isWhip) return new Response(null, { status: 200 });
+			if (pathname.startsWith("/hls/")) return new Response("", { status: 404 });
+			return real(input as any, init);
+		}) as typeof fetch;
+		return proxy;
+	}
+	const banner = () => document.querySelector<HTMLElement>("#sign-in-banner");
+	const signInLink = () => document.querySelector<HTMLAnchorElement>("#sign-in-again");
+	const button = (id: string) => document.querySelector<HTMLButtonElement>(id)!;
+	const EXPIRED = "Your sign-in has expired.";
+	const EXPIRED_LIVE = "Your sign-in has expired. Your audio is still live.";
+
+	for (const how of ["401", "redirect"] as const) {
+		test(
+			`a sign-in that expires while nobody is Live (${how}) stops Go Live and offers a sign-in, and never blames the media server`,
+			async () => {
+				const proxy = standInSignIn();
+				try {
+					await openBroadcastPage();
+					await choose("#language", "en");
+					await choose("#channel", WHIP_CHANNEL);
+					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					expect(banner()).toBeNull();
+
+					proxy.expired = how;
+					await waitFor(() => banner() !== null, 10000, "the page to say the sign-in has expired");
+					expect(text("#sign-in-message")).toBe(EXPIRED);
+					expect(button("#golive").disabled).toBe(true);
+					expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(true);
+					// The page knows nothing about any Channel now, and claims nothing.
+					expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+					// Nothing is Live, so the sign-in may take this tab.
+					expect(signInLink()!.textContent).toBe("Sign in");
+					expect(signInLink()!.getAttribute("href")).toBe("/");
+					expect(signInLink()!.target).toBe("");
+
+					proxy.expired = false;
+					await waitFor(() => banner() === null, 10000, "the banner to clear after a sign-in");
+					expect(button("#golive").disabled).toBe(false);
+					expect(panelStatus(WHIP_CHANNEL)).toBe("notLive");
+				} finally {
+					proxy.restore();
+				}
+			},
+			60000,
+		);
+
+		test(
+			`a sign-in that expires while Live (${how}) keeps the session and Mute, and holds Stop until a poll succeeds`,
+			async () => {
+				const proxy = standInSignIn();
+				try {
+					await openBroadcastPage();
+					await choose("#language", "en");
+					await choose("#channel", WHIP_CHANNEL);
+					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					await click("#golive");
+					await waitFor(() => !button("#stop").hidden, 15000, "the page to be Live");
+					expect(button("#stop").disabled).toBe(false);
+					const sent = clones[clones.length - 1];
+
+					proxy.expired = how;
+					await waitFor(() => banner() !== null, 10000, "the page to say the sign-in has expired");
+					expect(text("#sign-in-message")).toBe(EXPIRED_LIVE);
+					expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(true);
+					expect(document.querySelector<HTMLElement>("#broadcast-state-pill")!.dataset.state).toBe("liveMuted");
+					expect(button("#stop").disabled).toBe(true);
+					expect(sent.stopped).toBe(false);
+
+					// Mute never asks the server, so it still works.
+					expect(button("#mute").disabled).toBe(false);
+					await click("#mute");
+					expect(sent.enabled).toBe(true);
+					await click("#mute");
+					expect(sent.enabled).toBe(false);
+
+					// This tab holds the audio, so the sign-in opens in another.
+					expect(signInLink()!.textContent).toBe("Sign in again");
+					expect(signInLink()!.getAttribute("href")).toBe("/?reauth=1");
+					expect(signInLink()!.target).toBe("_blank");
+
+					for (const language of LANGUAGES) {
+						await choose("#language", language);
+						for (const said of [text("#sign-in-message"), signInLink()!.textContent!]) {
+							expect(said.length).toBeGreaterThan(0);
+							if (language !== "en") expect([EXPIRED_LIVE, "Sign in again"]).not.toContain(said);
+						}
+					}
+					await choose("#language", "en");
+
+					proxy.expired = false;
+					await waitFor(() => banner() === null, 10000, "the banner to clear after a sign-in");
+					expect(button("#stop").disabled).toBe(false);
+					await click("#stop");
+					await waitFor(() => !button("#golive").hidden, 15000, "the page to stop");
+					expect(proxy.whip).toEqual(["POST accepted", "DELETE accepted"]);
+				} finally {
+					proxy.restore();
+				}
+			},
+			60000,
+		);
+	}
+
+	test(
+		"the page learns of the expired sign-in from its own WHIP requests, before the next poll does",
+		async () => {
+			const proxy = standInSignIn();
+			try {
+				await openBroadcastPage();
+				await choose("#language", "en");
+				await choose("#channel", WHIP_CHANNEL);
+				await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+
+				// Go Live is refused: nothing is Live, and it is not a failed connection.
+				proxy.expired = "401";
+				await click("#golive");
+				await waitFor(() => banner() !== null, 1500, "the refused Go Live to say the sign-in has expired");
+				await waitFor(() => !button("#golive").hidden && text("#status") === "You are not live.", 1500, "the page to stay not Live");
+				expect(text("#sign-in-message")).toBe(EXPIRED);
+
+				proxy.expired = false;
+				await waitFor(() => !button("#golive").disabled, 10000, "the go-live button to be enabled again");
+				await click("#golive");
+				await waitFor(() => !button("#stop").hidden, 15000, "the page to be Live");
+				await click("#mute");
+				const sent = clones[clones.length - 1];
+
+				// Stop is refused: the session is still there and still the page's to
+				// end, so the page stays Live. It is Muted, because the Interpreter
+				// asked not to be heard any more.
+				proxy.expired = "401";
+				await click("#stop");
+				await waitFor(() => banner() !== null, 1500, "the refused Stop to say the sign-in has expired");
+				expect(text("#sign-in-message")).toBe(EXPIRED_LIVE);
+				expect(button("#stop").hidden).toBe(false);
+				expect(button("#mute").dataset.state).toBe("muted");
+				expect(sent.enabled).toBe(false);
+				expect(sent.stopped).toBe(false);
+
+				proxy.expired = false;
+				await waitFor(() => !button("#stop").disabled, 10000, "Stop to be enabled again");
+				await click("#stop");
+				await waitFor(() => !button("#golive").hidden, 15000, "the page to stop");
+				expect(proxy.whip).toEqual(["POST refused", "POST accepted", "DELETE refused", "DELETE accepted"]);
+			} finally {
+				proxy.restore();
+			}
+		},
+		60000,
+	);
+
+	test(
+		"the status poll never has two requests in flight, so only one can renew the sign-in",
+		async () => {
+			// The provider takes each refresh token once (ADR 0008). Two requests
+			// that arrive together when a renewal is due end the sign-in, and it can
+			// become due between any two requests of one poll.
+			const real = globalThis.fetch;
+			let now = 0;
+			let most = 0;
+			let asked = 0;
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (!new URL(raw, location.href).pathname.startsWith("/hls/")) return real(input as any, init);
+				asked += 1;
+				most = Math.max(most, ++now);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				now -= 1;
+				return new Response("", { status: 404 });
+			}) as typeof fetch;
+			try {
+				await openBroadcastPage();
+				await waitFor(() => asked >= 12, 15000, "two polls of all six Channels");
+				expect(most).toBe(1);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		30000,
+	);
+
+	test(
+		"the tab a new sign-in opens says to close it, in the Interpreter's language, and asks for no microphone and no Channel",
+		async () => {
+			const tracked = trackFetches();
+			const media = navigator.mediaDevices;
+			const realMicrophone = media.getUserMedia;
+			let asked = 0;
+			media.getUserMedia = (constraints) => {
+				asked += 1;
+				return realMicrophone.call(media, constraints);
+			};
+			try {
+				localStorage.setItem("broadcast.language", "en");
+				window.happyDOM.setURL(`${broadcastOrigin()}/?reauth=1`);
+				unmountPage = mountBroadcastPage(newContainer());
+				await waitFor(() => document.querySelector("#signed-in") !== null, 5000, "the signed-in view");
+				expect(text("#signed-in")).toContain("You are signed in.");
+				expect(text("#signed-in")).toContain("Close this tab");
+				expect(document.querySelector("#golive")).toBeNull();
+				// Longer than the page takes to ask for either.
+				await new Promise((resolve) => setTimeout(resolve, 2500));
+				expect(asked).toBe(0);
+				expect(tracked.requests).toEqual([]);
+
+				localStorage.setItem("broadcast.language", "ja");
+				unmountPage = mountBroadcastPage(newContainer());
+				await waitFor(() => document.querySelector("#signed-in") !== null, 5000, "the signed-in view");
+				expect(text("#signed-in")).not.toContain("signed in");
+				expect(document.documentElement.lang).toBe("ja");
+			} finally {
+				localStorage.setItem("broadcast.language", "en");
+				media.getUserMedia = realMicrophone;
+				tracked.restore();
+			}
+		},
+		30000,
+	);
+
 	test(
 		"a re-render never restarts the Listen Page's retry timers or polls, and never replaces its <audio> element",
 		async () => {
@@ -2117,6 +2366,23 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 			expect(heading).not.toContain("All channels");
 		},
 		240000,
+	);
+
+	test(
+		"a media server that stops in the middle of a poll leaves no Channel called free",
+		async () => {
+			// The first Channel answered before the server stopped. That answer is
+			// out of date by the time the page draws it.
+			const restore = standInFor((channel) => (channel === "mandarin" ? 404 : 502));
+			try {
+				await openBroadcastPage();
+				await waitFor(() => !document.querySelector<HTMLElement>("#server-banner")!.hidden, 15000, "the banner");
+				expect(CHANNEL_LIST.split(",").map(panelStatus)).toEqual(Array(6).fill("unknown"));
+			} finally {
+				restore();
+			}
+		},
+		30000,
 	);
 
 	test(

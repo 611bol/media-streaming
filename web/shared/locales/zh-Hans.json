@@ -27,5 +27,11 @@
   "broadcastMuteHeard": "正在播出声音。点按静音。",
   "broadcastStatusMuted": "您正在广播，但已静音。会众暂时听不到您。点按按钮取消静音。",
   "broadcastMutedSpeech": "您已静音，会众听不到您说话。",
+  "signInExpired": "您的登录已过期。",
+  "signInExpiredLive": "您的登录已过期。您的声音仍在广播。",
+  "signIn": "登录",
+  "signInAgain": "重新登录",
+  "signedInHeading": "您已登录。",
+  "signedInCloseTab": "请关闭此标签页，回到您的广播页面。",
   "phoneOffline": "这部手机没有连接教会的 WiFi。请重新连接 WiFi，才能听到翻译。"
 }

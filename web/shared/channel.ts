@@ -26,13 +26,20 @@ export function channelName(channel: Channel): string {
 //   unknown  any other answer, or no answer at all.
 export type ChannelStatus = "live" | "notLive" | "down" | "unknown";
 
+export function playlistUrl(id: string): string {
+	return `/hls/${id}/index.m3u8`;
+}
+
+export function statusOf(response: Response): ChannelStatus {
+	if (response.ok) return "live";
+	if (response.status === 404) return "notLive";
+	if (response.status >= 500) return "down";
+	return "unknown";
+}
+
 export async function channelStatus(id: string): Promise<ChannelStatus> {
 	try {
-		const response = await fetch(`/hls/${id}/index.m3u8`, { cache: "no-store" });
-		if (response.ok) return "live";
-		if (response.status === 404) return "notLive";
-		if (response.status >= 500) return "down";
-		return "unknown";
+		return statusOf(await fetch(playlistUrl(id), { cache: "no-store" }));
 	} catch {
 		return "unknown";
 	}
