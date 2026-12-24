@@ -102,7 +102,7 @@ export class CookieClient {
 		for (const line of res.headers.getSetCookie()) {
 			const [, name, value] = line.match(/^([^=]+)=([^;]*)/)!;
 			const expires = line.match(/expires=([^;]+)/i)?.[1];
-			if (expires && Date.parse(expires) <= Date.now()) jar.delete(name);
+			if (/max-age=0/i.test(line) || (expires && Date.parse(expires) <= Date.now())) jar.delete(name);
 			else jar.set(name, value);
 		}
 		return res;

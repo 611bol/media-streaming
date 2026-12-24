@@ -110,6 +110,13 @@ services:
       # default). The time between the two is how long an Authentik outage can
       # last before it ends a sign-in.
       OAUTH2_PROXY_COOKIE_REFRESH: 4m
+      # This server keeps no record of who used the Broadcast Page or when. This
+      # log and the error log must be off for that, as well as the two logs at the
+      # end of `command`: they name the person at every token refresh. So a
+      # container that cannot start says nothing. To see why, run:
+      #   docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-proxy
+      # Authentik's own log is the place to look for a failed sign-in.
+      OAUTH2_PROXY_STANDARD_LOGGING: "false"
     command:
       - --http-address=0.0.0.0:4180
       - --upstream=http://caddy:8081
@@ -140,15 +147,9 @@ services:
       # the media server.
       - --pass-user-headers=false
       - --pass-basic-auth=false
-      # This server keeps no record of who used the Broadcast Page or when. All
-      # three logs must be off: the standard log and the error log also name the
-      # person, at every token refresh. So a container that cannot start says
-      # nothing. To see why, run:
-      #   docker compose run --rm oauth2-proxy --standard-logging=true
-      # Authentik's own log is the place to look for a failed sign-in.
+      # No record of requests or sign-ins. See OAUTH2_PROXY_STANDARD_LOGGING.
       - --request-logging=false
       - --auth-logging=false
-      - --standard-logging=false
 
   mediamtx:
     # The -ffmpeg variant, not the base image. The Opus -> AAC transcode will

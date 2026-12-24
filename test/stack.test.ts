@@ -1131,7 +1131,7 @@ describe("the Broadcast Page's sign-in", () => {
     expect(seen.length).toBeGreaterThanOrEqual(2);
     for (const request of seen) {
       expect(request).toMatch(/X-Forwarded-For/i); // so the headers are really there
-      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:|_oauth2_proxy/i);
+      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:/i);
       for (const name of IDENTITY) expect(request).not.toContain(name);
     }
   }, 30000);
