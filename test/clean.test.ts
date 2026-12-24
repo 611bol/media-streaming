@@ -703,13 +703,13 @@ describe("cleanTestResources — --images", () => {
 	});
 });
 
-describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and J6 report formatting", () => {
+describe("cleanTestResources — mixed-project guard, scope filtering, and report formatting", () => {
 	for (const mode of [
 		{ label: "default", options: { worktree: false, all: false, images: false } },
 		{ label: "--worktree", options: { worktree: true, all: false, images: false } },
 		{ label: "--all", options: { worktree: false, all: true, images: false } },
 	]) {
-		test(`H3 (${mode.label}): refuses compose down -v when a project mixes test containers with an unlabeled production container`, async () => {
+		test(`${mode.label}: refuses compose down -v when a project mixes test containers with an unlabeled production container`, async () => {
 			const fake = createFakeDocker({
 				containers: [
 					{
@@ -749,7 +749,7 @@ describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and
 			expect(report.skippedProjects.some((entry) => entry.includes("media-streaming") && /mixed project/i.test(entry))).toBe(true);
 		});
 
-		test(`H3 (${mode.label}): refuses compose down -v when a project has test containers but shares an unlabeled production volume (media-streaming_caddy_data)`, async () => {
+		test(`${mode.label}: refuses compose down -v when a project has test containers but shares an unlabeled production volume (media-streaming_caddy_data)`, async () => {
 			const fake = createFakeDocker({
 				containers: [
 					{
@@ -785,7 +785,7 @@ describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and
 		});
 	}
 
-	test("H4: scope filters limit reaping and image pruning strictly to matching prefixes", async () => {
+	test("scope filters limit reaping and image pruning strictly to matching prefixes", async () => {
 		const fake = createFakeDocker({
 			containers: [
 				{
@@ -862,7 +862,7 @@ describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and
 		expect(fake.images.map((i) => `${i.repository}:${i.tag}`)).toEqual(["media-streaming-caddy:test-scopeB-unused"]);
 	});
 
-	test("J6: formatCleanReport prints skipped resources alongside removed ones", () => {
+	test("formatCleanReport prints skipped resources alongside removed ones", () => {
 		const output = formatCleanReport({
 			removedProjects: ["ms-test-dead-1"],
 			removedContainers: [],
@@ -964,7 +964,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 
 		try {
 			// Register every real fixture with defaultLifecycle BEFORE creation and
-			// bracket creation so SIGINT/SIGKILL always cleans up even manual fixtures (H5/R2).
+			// bracket creation so SIGINT/SIGKILL always cleans up even manual fixtures.
 			const deadEnv = composeEnv({ TEST_OWNER_PID: deadPid });
 			await withRegisteredStack(deadStack, async () => {
 				const upDead = await docker(
@@ -1020,7 +1020,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(await networkExists(`${deadProject}_default`)).toBe(true);
 			expect(await volumeExists(`${deadProject}_caddy_data`)).toBe(true);
 
-			// Run real-Docker cleanup scoped strictly to this test's unique prefix (H4)
+			// Run real-Docker cleanup scoped strictly to this test's unique prefix
 			// so concurrent test runs and sibling worktrees are never touched.
 			const report = await cleanTestResources(
 				{ worktree: false, all: false, images: false },

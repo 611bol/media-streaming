@@ -153,7 +153,7 @@ describe("reaper protocol and state", () => {
 		}
 	});
 
-	test("R1: reapState runs settle passes to catch late-arriving containers and project resources created asynchronously by Docker", async () => {
+	test("reapState runs settle passes to catch late-arriving containers and project resources created asynchronously by Docker", async () => {
 		const state = createReaperState();
 		applyReaperMessage(state, {
 			op: "register-stack",
@@ -344,7 +344,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(instances[0]?.closed).toBe(true);
 	});
 
-	test("H1: failed compose down (e.g. interrupted by second SIGINT, status 130) keeps stack registered with the reaper instead of disarming it", async () => {
+	test("failed compose down (e.g. interrupted by second SIGINT, status 130) keeps stack registered with the reaper instead of disarming it", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const exitCodes: number[] = [];
@@ -414,7 +414,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(instances[0]?.closed).toBe(false);
 	});
 
-	test("H1: TestStack.down() throws on non-zero compose down and keeps stack registered; removeContainer() unregisters on No such container but keeps registered on failure", async () => {
+	test("TestStack.down() throws on non-zero compose down and keeps stack registered; removeContainer() unregisters on No such container but keeps registered on failure", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const lifecycle = new TestLifecycle({
@@ -468,7 +468,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(instances[0]?.closed).toBe(true);
 	});
 
-	test("H2: SIGINT while runContainer is in flight keeps reaper registration armed and removes container if docker run finishes after teardown began", async () => {
+	test("SIGINT while runContainer is in flight keeps reaper registration armed and removes container if docker run finishes after teardown began", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const rmCalls: string[][] = [];
@@ -545,7 +545,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(instances[0]?.closed).toBe(false);
 	});
 
-	test("H2: SIGINT while compose up is in flight keeps the stack armed on the reaper even if compose down returns 0", async () => {
+	test("SIGINT while compose up is in flight keeps the stack armed on the reaper even if compose down returns 0", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const exitCodes: number[] = [];
@@ -606,7 +606,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(instances[0]?.messages.some((m) => m.op === "unregister-stack" && m.project === "ms-test-inflight-up")).toBe(false);
 	});
 
-	test("H7: failed detached docker run runs docker rm -f before untracking, and keeps tracked if rm -f fails", async () => {
+	test("failed detached docker run runs docker rm -f before untracking, and keeps tracked if rm -f fails", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const lifecycle = new TestLifecycle({
@@ -650,7 +650,7 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(lastInstance.closed).toBe(false);
 	});
 
-	test("R2: withRegisteredContainer brackets creation and keeps reaper armed on SIGINT, while removeAndUnregisterContainer unregisters only when gone", async () => {
+	test("withRegisteredContainer brackets creation and keeps reaper armed on SIGINT, while removeAndUnregisterContainer unregisters only when gone", async () => {
 		const { instances, spawnReaper } = createFakeReaperFactory();
 		const signals = createFakeSignalTarget();
 		const rmCalls: string[][] = [];

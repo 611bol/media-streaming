@@ -283,10 +283,6 @@ export class TestLifecycle {
 
 export const defaultLifecycle = new TestLifecycle();
 
-export function registerTestContainer(name: string): void {
-	defaultLifecycle.registerContainer(name);
-}
-
 export function unregisterTestContainer(name: string): void {
 	defaultLifecycle.unregisterContainer(name);
 }

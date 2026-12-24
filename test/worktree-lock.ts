@@ -66,10 +66,11 @@ function isTransientLockRaceError(err: unknown): boolean {
 	return code === "ENOENT" || code === "EINVAL" || code === "ENOTDIR";
 }
 
-// Reclaims a stale lock directory only while holding an exclusive sibling
-// `${lockDir}.reclaim` directory, re-reading `owner.json` inside that lock so
-// two contenders can never both decide to remove `lockDir` and delete a new
-// winner's freshly acquired lock.
+// Reclaims a stale lock directory while holding an exclusive sibling
+// `${lockDir}.reclaim` directory, re-reading `owner.json` inside that lock to
+// serialize concurrent contenders so one does not delete another winner's
+// freshly acquired lock. (A separate dead-reclaimer fallback removes an expired
+// `.reclaim` directory if a previous reclaimer crashed while holding it.)
 function tryReclaimStaleLock(params: {
 	lockDir: string;
 	reclaimDir: string;

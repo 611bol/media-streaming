@@ -37,7 +37,6 @@ import {
 	defaultLifecycle,
 	type ReaperHandle,
 	type RegisteredStack,
-	registerTestContainer,
 	removeAndUnregisterContainer,
 	type RemoveContainerOptions,
 	type SignalTarget,
@@ -69,12 +68,13 @@ export {
 	TEST_OWNER_PID_LABEL,
 	TEST_WORKTREE_LABEL,
 	TestLifecycle,
-	registerTestContainer,
 	unregisterTestContainer,
 	withRegisteredContainer,
 	withRegisteredStack,
 	withWorktreeLock,
 	worktreeHash,
+	runDocker as docker,
+	runDockerStreams as dockerStreams,
 	type DockerOutputResult,
 	type DockerRunner,
 	type DockerStreamResult,
@@ -237,30 +237,29 @@ export async function run(
 	return { output: stdout + stderr, status };
 }
 
-export function docker(
-	args: string[],
-	env?: Record<string, string | undefined>,
-): Promise<DockerOutputResult> {
-	return runDocker(args, env);
-}
-
-export function dockerStreams(
-	args: string[],
-	env?: Record<string, string | undefined>,
-): Promise<DockerStreamResult> {
-	return runDockerStreams(args, env);
-}
-
 export async function dockerPort(
 	container: string,
 	containerPort: number,
-	execDockerStreams: typeof dockerStreams = dockerStreams,
+	execDockerStreams: DockerRunner = runDockerStreams,
+	timeoutSeconds = 5,
+	pollMs = 150,
 ): Promise<number> {
-	const { stdout, stderr, status } = await execDockerStreams(["port", container, String(containerPort)]);
-	if (status !== 0) {
-		throw new Error(`docker port ${container} ${containerPort} failed:\n${stdout}${stderr}`);
+	const deadline = Date.now() + timeoutSeconds * 1000;
+	let lastError: Error | null = null;
+	while (true) {
+		const { stdout, stderr, status } = await execDockerStreams(["port", container, String(containerPort)]);
+		if (status === 0) {
+			try {
+				return parsePublishedPort(stdout);
+			} catch (err) {
+				lastError = err as Error;
+			}
+		} else {
+			lastError = new Error(`docker port ${container} ${containerPort} failed:\n${stdout}${stderr}`);
+		}
+		if (Date.now() >= deadline) throw lastError;
+		await Bun.sleep(pollMs);
 	}
-	return parsePublishedPort(stdout);
 }
 
 // Single source of truth for the TEST_* environment keys shared by automated
@@ -296,10 +295,10 @@ export function composeEnv(extra: Record<string, string | undefined> = {}): Reco
 // build whenever another run or sibling worktree with an identical `caddy/`
 // context has already built it.
 export async function ensureTestCaddyImage(
-	options: { contextDir?: string; runDocker?: typeof docker } = {},
+	options: { contextDir?: string; runDocker?: SimpleDockerRunner } = {},
 ): Promise<{ image: string; built: boolean }> {
 	const image = testCaddyImage(options.contextDir);
-	const execDocker = options.runDocker ?? docker;
+	const execDocker = options.runDocker ?? runDocker;
 	const present = await execDocker(["image", "inspect", image]);
 	if (present.status === 0) return { image, built: false };
 	const built = await execDocker(
@@ -353,8 +352,8 @@ export function prepareStack(): Promise<void> {
 export interface TestStackOptions {
 	project?: string;
 	fetchWithTimeout?: typeof fetchWithTimeout;
-	runDocker?: typeof docker;
-	runDockerStreams?: typeof dockerStreams;
+	runDocker?: SimpleDockerRunner;
+	runDockerStreams?: DockerRunner;
 	lifecycle?: TestLifecycle | null;
 }
 
@@ -381,17 +380,20 @@ export class TestStack {
 	#trackedContainers = new Set<string>();
 	#downPromise: Promise<void> | null = null;
 	#fetchWithTimeout: typeof fetchWithTimeout;
-	#runDocker: typeof docker;
-	#runDockerStreams: typeof dockerStreams;
+	#runDocker: SimpleDockerRunner;
+	#runDockerStreams: DockerRunner;
 	#lifecycle: TestLifecycle | null;
+	#untrackOnRemoved = (name: string): void => {
+		this.#trackedContainers.delete(name);
+	};
 
 	constructor(options: TestStackOptions = {}) {
 		this.project = options.project ?? nextStackProject();
 		this.network = `${this.project}_default`;
 		this.composeArgs = ["compose", "-p", this.project, ...COMPOSE_FILES];
 		this.#fetchWithTimeout = options.fetchWithTimeout ?? fetchWithTimeout;
-		this.#runDocker = options.runDocker ?? docker;
-		this.#runDockerStreams = options.runDockerStreams ?? dockerStreams;
+		this.#runDocker = options.runDocker ?? runDocker;
+		this.#runDockerStreams = options.runDockerStreams ?? runDockerStreams;
 		this.#lifecycle =
 			options.lifecycle !== undefined
 				? options.lifecycle
@@ -469,16 +471,38 @@ export class TestStack {
 		return stdout.trim();
 	}
 
-	async resolvePorts(): Promise<{ listenPort: number; broadcastPort: number }> {
-		const [listenOut, broadcastOut] = await Promise.all([
-			this.composePort("caddy", 8080),
-			this.composePort("caddy", 8443),
-		]);
-		const listenPort = parsePublishedPort(listenOut);
-		const broadcastPort = parsePublishedPort(broadcastOut);
-		this.#listenPort = listenPort;
-		this.#broadcastPort = broadcastPort;
-		return { listenPort, broadcastPort };
+	async resolvePorts(
+		timeoutSeconds = 10,
+		pollMs = 150,
+	): Promise<{ listenPort: number; broadcastPort: number }> {
+		const deadline = Date.now() + timeoutSeconds * 1000;
+		let lastListenOut = "";
+		let lastBroadcastOut = "";
+		let lastError: Error | null = null;
+		while (true) {
+			const [listenOut, broadcastOut] = await Promise.all([
+				this.composePort("caddy", 8080),
+				this.composePort("caddy", 8443),
+			]);
+			lastListenOut = listenOut;
+			lastBroadcastOut = broadcastOut;
+			try {
+				const listenPort = parsePublishedPort(listenOut);
+				const broadcastPort = parsePublishedPort(broadcastOut);
+				this.#listenPort = listenPort;
+				this.#broadcastPort = broadcastPort;
+				return { listenPort, broadcastPort };
+			} catch (err) {
+				lastError = err as Error;
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(
+					`could not resolve Caddy published ports for ${this.project} within ${timeoutSeconds}s ` +
+						`(8080=${JSON.stringify(lastListenOut)}, 8443=${JSON.stringify(lastBroadcastOut)}): ${lastError?.message ?? ""}`,
+				);
+			}
+			await Bun.sleep(pollMs);
+		}
 	}
 
 	async waitReady(timeoutSeconds = 30): Promise<void> {
@@ -542,7 +566,7 @@ export class TestStack {
 		await removeAndUnregisterContainer(name, {
 			runDocker: this.#runDocker,
 			lifecycle: this.#lifecycle,
-			onRemoved: (n) => this.#trackedContainers.delete(n),
+			onRemoved: this.#untrackOnRemoved,
 			throwOnError: true,
 		});
 	}
@@ -575,7 +599,7 @@ export class TestStack {
 						await removeAndUnregisterContainer(name, {
 							runDocker: this.#runDocker,
 							lifecycle: this.#lifecycle,
-							onRemoved: (n) => this.#trackedContainers.delete(n),
+							onRemoved: this.#untrackOnRemoved,
 						});
 					} else {
 						this.untrackContainer(name);
@@ -587,7 +611,7 @@ export class TestStack {
 				lifecycle: this.#lifecycle,
 				runDocker: this.#runDocker,
 				onRegister: (n) => this.#trackedContainers.add(n),
-				onRemoved: (n) => this.#trackedContainers.delete(n),
+				onRemoved: this.#untrackOnRemoved,
 			},
 		);
 	}
@@ -633,7 +657,7 @@ export class TestStack {
 				removeAndUnregisterContainer(name, {
 					runDocker: this.#runDocker,
 					lifecycle: this.#lifecycle,
-					onRemoved: (n) => this.#trackedContainers.delete(n),
+					onRemoved: this.#untrackOnRemoved,
 				}),
 			),
 		);

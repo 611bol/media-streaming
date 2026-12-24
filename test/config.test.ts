@@ -279,7 +279,7 @@ test("the test overlay drops fixed container names so Compose auto-names per pro
   }
 });
 
-test("H6: the test overlay mounts the host worktree read-only for web-build so compiled locales never write back into the checkout", async () => {
+test("the test overlay mounts the host worktree read-only for web-build so compiled locales never write back into the checkout", async () => {
   const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
   expect(result.status).toBe(0);
   const webBuild = result.json.services["web-build"];
@@ -649,7 +649,7 @@ test("withWorktreeLock writes {pid, token}, steals only dead-PID locks, refuses 
   }
 });
 
-test("R3: withWorktreeLock atomically reclaims a dead-PID lock under multi-process contention with zero dual holders or errors", async () => {
+test("withWorktreeLock atomically reclaims a dead-PID lock under multi-process contention with zero dual holders or errors", async () => {
   const lockRoot = mkdtempSync(join(tmpdir(), "ms-lock-race-"));
   const key = "race-test";
   const lockDir = join(lockRoot, `ms-test-lock-${worktreeHash()}-${key}`);
@@ -717,12 +717,42 @@ await withWorktreeLock(
   }
 }, 30_000);
 
-test("R4: isNotFoundError matches Docker 29+ network not found messages as well as No such <resource>", () => {
+test("isNotFoundError matches Docker 29+ network not found messages as well as No such <resource>", () => {
   expect(isNotFoundError("Error response from daemon: network ms-test-foo_default not found", "network")).toBe(true);
   expect(isNotFoundError("Error response from daemon: No such network: ms-test-foo_default", "network")).toBe(true);
   expect(isNotFoundError("Error response from daemon: network ms-test-foo_default not found", "container")).toBe(false);
   expect(isNotFoundError("Error response from daemon: No such container: foo", "container")).toBe(true);
   expect(isNotFoundError("Error response from daemon: permission denied", "network")).toBe(false);
+});
+
+test("TestStack.resolvePorts retries transient unready Compose port output and throws last output on timeout", async () => {
+  let calls = 0;
+  const stack = createTestStack({
+    project: "ms-test-resolve-retry",
+    lifecycle: null,
+    runDocker: async () => ({ output: "", status: 0 }),
+    runDockerStreams: async (args) => {
+      const containerPort = args[args.length - 1];
+      if (containerPort === "8080") {
+        calls++;
+        if (calls < 3) return { stdout: "invalid IP:0\n", stderr: "", status: 0 };
+        return { stdout: "127.0.0.1:41080\n", stderr: "", status: 0 };
+      }
+      return { stdout: "127.0.0.1:41443\n", stderr: "", status: 0 };
+    },
+  });
+
+  const resolved = await stack.resolvePorts(2, 10);
+  expect(resolved).toEqual({ listenPort: 41080, broadcastPort: 41443 });
+  expect(calls).toBe(3);
+
+  const failingStack = createTestStack({
+    project: "ms-test-resolve-timeout",
+    lifecycle: null,
+    runDocker: async () => ({ output: "", status: 0 }),
+    runDockerStreams: async () => ({ stdout: "invalid IP:0\n", stderr: "", status: 0 }),
+  });
+  await expect(failingStack.resolvePorts(0.05, 10)).rejects.toThrow("invalid IP:0");
 });
 
 test("ensureTestCaddyImage throws when docker compose build fails", async () => {
