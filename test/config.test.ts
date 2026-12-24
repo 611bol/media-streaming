@@ -16,6 +16,7 @@ import {
   ensureTestCaddyImage,
   mediamtxImage,
   parsePublishedPort,
+  registerTestContainer,
   ROOT,
   run,
   TEST_LABEL_KEY,
@@ -25,6 +26,7 @@ import {
   testLabelArgs,
   testLabels,
   uniqueContainerName,
+  unregisterTestContainer,
   withWorktreeLock,
 } from "./helpers";
 
@@ -40,27 +42,33 @@ beforeAll(async () => {
 
   // The server runs until killed, so give it a moment and then stop it. A bad
   // config exits on its own well inside that window.
-  const proc = Bun.spawn(
-    [
-      "docker",
-      "run",
-      "--rm",
-      "--name",
-      CONTAINER,
-      ...testLabelArgs(),
-      "-v",
-      `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`,
-      image,
-    ],
-    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
-  );
+  registerTestContainer(CONTAINER);
+  try {
+    const proc = Bun.spawn(
+      [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        CONTAINER,
+        ...testLabelArgs(),
+        "-v",
+        `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`,
+        image,
+      ],
+      { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+    );
 
-  await new Promise((resolve) => setTimeout(resolve, 4000));
-  await docker(["stop", "-t", "1", CONTAINER]);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    await docker(["stop", "-t", "1", CONTAINER]);
 
-  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  await proc.exited;
-  log = stdout + stderr;
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    await proc.exited;
+    log = stdout + stderr;
+  } finally {
+    await docker(["rm", "-f", CONTAINER]);
+    unregisterTestContainer(CONTAINER);
+  }
 
   console.log(
     log
@@ -71,23 +79,31 @@ beforeAll(async () => {
 
   console.log("\n== checking the media server can run a transcode");
 
-  const result = await docker([
-    "run",
-    "--rm",
-    "--name",
-    FFMPEG_CONTAINER,
-    ...testLabelArgs(),
-    "--entrypoint",
-    "sh",
-    image,
-    "-c",
-    'ffmpeg -hide_banner -decoders 2>/dev/null | grep -w libopus; ffmpeg -hide_banner -encoders 2>/dev/null | grep -w aac',
-  ]);
-  ffmpeg = result.output;
+  registerTestContainer(FFMPEG_CONTAINER);
+  try {
+    const result = await docker([
+      "run",
+      "--rm",
+      "--name",
+      FFMPEG_CONTAINER,
+      ...testLabelArgs(),
+      "--entrypoint",
+      "sh",
+      image,
+      "-c",
+      'ffmpeg -hide_banner -decoders 2>/dev/null | grep -w libopus; ffmpeg -hide_banner -encoders 2>/dev/null | grep -w aac',
+    ]);
+    ffmpeg = result.output;
+  } finally {
+    await docker(["rm", "-f", FFMPEG_CONTAINER]);
+    unregisterTestContainer(FFMPEG_CONTAINER);
+  }
 }, 30000);
 
 afterAll(async () => {
   await docker(["rm", "-f", CONTAINER, FFMPEG_CONTAINER]);
+  unregisterTestContainer(CONTAINER);
+  unregisterTestContainer(FFMPEG_CONTAINER);
 });
 
 test("the configuration loads", () => {
