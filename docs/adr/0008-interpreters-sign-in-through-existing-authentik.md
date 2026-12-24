@@ -65,11 +65,17 @@ The sign-in is added on top of the network restriction, not instead of it. The `
   hours and renews on use, is what ends an idle sign-in. Authentik is called at sign-in
   and at refresh, not on every request.
 - **A refresh can fail during a broadcast.** WebRTC media on `8189/udp` is not HTTP, so
-  `oauth2-proxy` never sees it: the audio continues. But a `fetch()` from the Broadcast
-  Page (Stop, a WHIP `DELETE`, a poll) that is redirected to Authentik's origin fails. The
-  page must recognise that failure, say "Your sign-in has expired. Your audio is still
-  live.", and offer a sign-in in a new tab — never reload itself, because a reload ends
-  the broadcast.
+  `oauth2-proxy` never sees it: the audio continues. For API requests (`/hls/*`, WHIP,
+  `/channels.json`), `oauth2-proxy` returns `401` instead of redirecting to Authentik
+  (while browser page loads still get `302`), and the Broadcast Page also treats an opaque
+  redirect as expired — cleanly distinguishing an expired sign-in from a `5xx` media-server
+  error or an offline server. While Live, the page says "Your sign-in has expired. Your
+  audio is still live.", keeps Stop disabled (Mute stays client-side and works immediately),
+  never reloads itself, and offers a sign-in in a new tab landing on a lightweight
+  "you are signed in — close this tab" view that does not grab the microphone or mount a
+  second Broadcast Page; once signed in, the original tab's poll recovers automatically and
+  Stop works again. While idle (not Live), the page shows "Your sign-in has expired." with
+  Go Live disabled and an in-place sign-in button.
 - **Caddy's `forward_auth` drops `oauth2-proxy`'s refreshed `Set-Cookie`.** Tested on
   Caddy v2.11.4 (2026-12-08) against a fake auth service answering `202` with two
   `Set-Cookie` headers: plain `forward_auth`, `forward_auth` with `Set-Cookie` in
@@ -87,17 +93,22 @@ The sign-in is added on top of the network restriction, not instead of it. The `
   the `Location` header MediaMTX answers with, must arrive unchanged. The first
   implementation test proves it with a real publish through the sign-in.
 - **A fallback password exists, behind a switch.** `.env` chooses the mode —
-  `BROADCAST_AUTH=oauth2` or `BROADCAST_AUTH=password` — and only one works at a time.
-  A Staff member flips it with a script in `scripts/` when the normal sign-in is
-  unavailable. It is not always on, because a shared password that always works makes
-  removing a person in Authentik meaningless. An attack that takes Authentik down does
-  not turn the password on; only the switch does.
-- **The fallback password exists only while the fallback is on.** Turning it on generates
-  a new random password, writes it to `.env` in plain text, recreates Caddy, and prints
-  it for the Staff member to give to the Interpreters; turning it off clears it. Nobody
-  can learn it in advance, and it stops working when the outage ends. Recreating Caddy
-  also restarts the Listen site, so Listeners lose a few seconds while their players
-  retry.
+  `BROADCAST_AUTH=oauth2` (the default when unset) or `BROADCAST_AUTH=password` — and only
+  one works at a time. A Staff member flips it with a script in `scripts/`
+  (`on` / `off` / `status`) when the normal sign-in is unavailable. It is not always on,
+  because a shared password that always works makes removing a person in Authentik
+  meaningless. An attack that takes Authentik down does not turn the password on; only the
+  switch does. Caddy starts independently of `oauth2-proxy` (no hard `depends_on`), so the
+  Listen Page and fallback Broadcast Page always come up even with no internet.
+- **The fallback password exists only while the fallback is on, and only its hash touches
+  `.env`.** Turning it on generates a new random password, writes only its **bcrypt hash**
+  to `.env` (never plaintext), recreates Caddy, and prints the fixed username
+  (`interpreter`) and password once to stdout for the Staff member to give to the
+  Interpreters; running `on` while already in fallback mode rotates to a fresh password.
+  Turning it off clears the hash, switches back to `oauth2`, and recreates Caddy.
+  `BROADCAST_AUTH=password` with an empty hash fails closed so the Broadcast Page can never
+  be served unauthenticated. Recreating Caddy also restarts the Listen site, so Listeners
+  lose a few seconds while their players retry.
 - **The fallback needs a Staff member to reach the server.** When the internet works,
   that can be from anywhere. When the building's internet is down, it means a
   Staff member is in the building, on a cable to the server. If the internet is down and

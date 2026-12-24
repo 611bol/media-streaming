@@ -54,6 +54,14 @@ instead of 24 hours after the Interpreter first signed in._
 
 >
 
+### Can the application use implicit consent (`default-provider-authorization-implicit-consent`)?
+
+_Why this matters: with implicit consent, an Interpreter already signed in to Authentik or
+Microsoft gets single sign-on straight back to the Broadcast Page without clicking an extra
+"Authorize" prompt._
+
+>
+
 ### Can a server on the church's building network reach the issuer URL?
 
 _Why this matters: the browser is not the only one that talks to your Authentik. The
