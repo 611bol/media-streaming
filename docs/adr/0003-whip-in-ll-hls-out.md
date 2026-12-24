@@ -38,9 +38,15 @@ explicitly accepted as a requirement, and spending that budget buys:
 - **Spec finality.** `draft-pantos-hls-rfc8216bis-22` is "Sent to the RFC Editor". WHEP is
   still blocked on an open working-group issue, not yet even in Last Call.
 
-Measured on the real stack: `PART-HOLD-BACK=2.5s` at `hlsPartDuration: 1s`, and ~53 kbps
-per Listener. Both sit comfortably inside the accepted budget, and latency can be tightened
-later by lowering `hlsPartDuration` if the WiFi turns out to tolerate it.
+Measured on the real stack: initially `PART-HOLD-BACK=2.5s` at `hlsPartDuration: 1s` (~53 kbps
+per Listener), and ~2.32–2.48 s glass-to-glass AAC latency at `hlsPartDuration: 0.8s` /
+`hlsSegmentDuration: 2s`. After lowering to MediaMTX's defaults (`hlsPartDuration: 200ms`,
+`hlsSegmentDuration: 1s`), adding low-latency ffmpeg transcode flags (`-fflags +nobuffer`,
+`-flags +low_delay`, `-max_delay 0`, `-flush_packets 1`), and enabling `hls.js` live-edge
+catch-up (`maxLiveSyncPlaybackRate: 1.2`), measured glass-to-glass AAC latency dropped to
+**~0.86 s** on LAN (`PART-HOLD-BACK=0.54s`) and **~1.19 s** under 50 concurrent Listeners
+with 80 ms emulated Wi-Fi RTT (0 stalls; ~157 kbps per Listener, ~7.9 Mbps total). Raise
+`hlsPartDuration` toward `300ms` (~1.13 s LAN / ~1.39 s loaded) if real church Wi-Fi stutters.
 
 ## Media over QUIC was considered and rejected
 
