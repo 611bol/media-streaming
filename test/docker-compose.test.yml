@@ -1,6 +1,9 @@
-# Test-only overlay. Layered on top of docker-compose.yml:
+# Test-only overlay. Layered on top of docker-compose.yml with a dedicated
+# project name so manual overlay runs never share production's default project
+# or its Let's Encrypt `caddy_data` volume:
 #
-#   docker compose -f docker-compose.yml -f test/docker-compose.test.yml ...
+#   docker compose -p mediastreaming-test --env-file test/test.env \
+#     -f docker-compose.yml -f test/docker-compose.test.yml ...
 #
 # It changes WebRTC candidate gathering, and nothing else that matters.
 # Production
@@ -16,26 +19,55 @@
 # publisher container, is the publisher itself. That fails as the same silent
 # handshake timeout, from a different cause.
 #
-# The container names and the published ports are also moved aside, so a test
-# run cannot collide with a stack the volunteer left running. The service
-# names are untouched, so the test publisher still reaches the server at
-# `mediamtx` exactly as Caddy does. The image and the config files are left
-# exactly as production runs them.
+# Fixed container names are reset so Compose auto-names every service under its
+# project prefix, and published ports default to 18080/18443 for manual local
+# preview while automated tests bind OS-assigned ephemeral loopback ports
+# (127.0.0.1:0). Concurrent worktrees and parallel test runs therefore never
+# collide with each other or with a stack the volunteer left running. The
+# service names are untouched, so the test publisher still reaches the server at
+# `mediamtx` exactly as Caddy does. Caddy's image tag is moved to a test-only
+# tag (defaulting to `media-streaming-caddy:test`, or a content-hashed tag
+# during automated test runs) so test builds never overwrite production's
+# `media-streaming-caddy:cloudflare`; the Caddy Dockerfile, MediaMTX image,
+# and config files are left exactly as production runs them.
 #
 # MediaMTX publishes no port at all here. Production publishes 8189/udp for
 # the interpreter Macs on the LAN; the test publisher is on the compose
 # network and needs nothing published. That also keeps the test honest about
 # the ports this project does not publish.
 
-# `!override` on a list replaces it instead of appending to it. It needs
-# Docker Compose 2.24.4 or newer.
+# `!override` and `!reset` require Docker Compose 2.24.4 or newer.
+
+x-test-labels: &test-labels
+  mediastreaming.test: "true"
+  mediastreaming.test.worktree: "${TEST_WORKTREE:-}"
+  mediastreaming.test.pid: "${TEST_OWNER_PID:-}"
 
 services:
   web-build:
-    container_name: web-build-test
+    container_name: !reset null
+    labels: *test-labels
+    # Mount the host checkout read-only and copy sources into a container-local
+    # scratch directory so `bun run catalogs` writes compiled Lingui locales
+    # strictly inside the container and never races with host `bun run typecheck`
+    # or concurrent test stacks.
+    working_dir: /tmp/build
+    volumes: !override
+      - .:/src:ro
+      - web_node_modules:/tmp/build/node_modules
+      - web_dist:/tmp/build/dist
+    command: >
+      sh -c 'set -eu;
+      for item in package.json bun.lock tsconfig.json vite.config.ts lingui.config.ts components.json web scripts; do
+        if [ -e "/src/$$item" ]; then
+          rm -rf "/tmp/build/$$item" && cp -a "/src/$$item" "/tmp/build/$$item";
+        fi;
+      done;
+      bun install --frozen-lockfile && bun run build'
 
   mediamtx:
-    container_name: mediamtx-test
+    container_name: !reset null
+    labels: *test-labels
     environment:
       MTX_WEBRTCIPSFROMINTERFACES: "yes"
       MTX_WEBRTCIPSFROMINTERFACESLIST: "eth0"
@@ -43,7 +75,12 @@ services:
     ports: !override []
 
   caddy:
-    container_name: caddy-test
+    # Dedicated test-only tag so test builds never overwrite production's
+    # media-streaming-caddy:cloudflare. Automated test runs override this with
+    # a content-hashed tag (media-streaming-caddy:test-<sha256-12>) from caddy/.
+    image: ${TEST_CADDY_IMAGE:-media-streaming-caddy:test}
+    container_name: !reset null
+    labels: *test-labels
     # The test site answers on any name, with the self-signed certificate in
     # certs/. No ACME, no network, and no production value reaches it.
     environment:
@@ -58,5 +95,17 @@ services:
       # TEST_BRANDING_DIR to try a missing folder and other combinations.
       - ${TEST_BRANDING_DIR:-./test/branding}:/branding:ro
     ports: !override
-      - "18080:8080"
-      - "18443:8443"
+      - "${TEST_LISTEN_BIND:-18080}:8080"
+      - "${TEST_BROADCAST_BIND:-18443}:8443"
+
+networks:
+  default:
+    labels: *test-labels
+
+volumes:
+  caddy_data:
+    labels: *test-labels
+  web_dist:
+    labels: *test-labels
+  web_node_modules:
+    labels: *test-labels

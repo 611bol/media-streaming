@@ -7,7 +7,8 @@
     "build": "bun run catalogs && vite build && bash scripts/copy-static.sh",
     "typecheck": "bun run catalogs && tsc --noEmit",
     "dev": "vite",
-    "test": "bun test test/typecheck.test.ts test/config.test.ts test/stack.test.ts test/page.test.ts && bun test test/page-ui.test.ts"
+    "test": "bun test test/typecheck.test.ts test/config.test.ts test/teardown.test.ts test/clean.test.ts test/stack.test.ts test/page.test.ts && bun test test/page-ui.test.ts",
+    "test:clean": "bun scripts/test-clean.ts"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^20.14.5",

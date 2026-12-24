@@ -20,7 +20,7 @@
 // page.
 
 import { test, expect } from "bun:test";
-import { run } from "./helpers";
+import { run, withWorktreeLock } from "./helpers";
 
 const TIMEOUT_MS = 180_000;
 
@@ -29,12 +29,14 @@ const TIMEOUT_MS = 180_000;
 // below await the same promise, so asserting two things about the outcome
 // never costs a second install.
 async function installAndTypecheck(): Promise<{ output: string; status: number }> {
-	const install = await run("bun", ["install", "--frozen-lockfile"]);
-	if (install.status !== 0) {
-		return install;
-	}
-	const typecheck = await run("bun", ["run", "typecheck"]);
-	return { output: install.output + typecheck.output, status: typecheck.status };
+	return await withWorktreeLock("worktree-build", async () => {
+		const install = await run("bun", ["install", "--frozen-lockfile"]);
+		if (install.status !== 0) {
+			return install;
+		}
+		const typecheck = await run("bun", ["run", "typecheck"]);
+		return { output: install.output + typecheck.output, status: typecheck.status };
+	});
 }
 
 const result = installAndTypecheck();

@@ -28,13 +28,15 @@
 // test/browser/probes.ts's own `launchOptions`-shaped batching rule.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bringUpStack, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, ROOT, tearDownStack, prepareStack } from "./helpers";
+import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
+
+const stack = createTestStack();
 
 // The exact image ADR 0006 needed hardware confirmation to trust: Chromium
 // built WITH proprietary codecs, so canPlayType('audio/mp4; codecs="mp4a.40.2"')
@@ -44,10 +46,8 @@ const BROWSER_IMAGE = "zenika/alpine-chrome:124-with-node";
 const CHROME_BIN = "chromium-browser";
 const DEBUG_PORT = 9222;
 
-const DEFAULT_CHROME = "mediastreaming-page-test-chrome-default";
-const STRICT_CHROME = "mediastreaming-page-test-chrome-strict";
-const DEFAULT_DEBUG_PORT = 19222;
-const STRICT_DEBUG_PORT = 19223;
+const DEFAULT_CHROME_ROLE = "chrome-default";
+const STRICT_CHROME_ROLE = "chrome-strict";
 
 // The origins as the browser containers reach them, by service name on the
 // private compose network — exactly as production's Interpreter and
@@ -55,8 +55,7 @@ const STRICT_DEBUG_PORT = 19223;
 const LISTEN_ORIGIN = "http://caddy:8080";
 const BROADCAST_ORIGIN = "https://caddy:8443";
 
-const FFMPEG_IMAGE = mediamtxImage(ROOT);
-const TONE = "mediastreaming-page-test-tone";
+const TONE_ROLE = "tone";
 
 // Distinct Channels per scenario, so that no scenario reads the leftovers of
 // another. cantonese/japanese/indonesian, occupied by the occupied-Channel
@@ -104,45 +103,51 @@ function toneWav(seconds: number): Buffer {
 	return wav;
 }
 
-async function startChromeContainer(name: string, hostPort: number, autoplayPolicy: string): Promise<void> {
-	await docker(["rm", "-f", name]);
-	const { status } = await docker([
-		"run",
-		"-d",
-		"--name",
-		name,
-		"--network",
-		COMPOSE_NETWORK,
-		"-p",
-		`${hostPort}:${DEBUG_PORT}`,
-		"--entrypoint",
-		CHROME_BIN,
-		BROWSER_IMAGE,
-		"--headless", // NOT --headless=new — see this file's header comment.
-		`--remote-debugging-port=${DEBUG_PORT}`,
-		"--remote-debugging-address=0.0.0.0",
-		"--no-sandbox",
-		"--disable-dev-shm-usage",
-		// The Interpreter origin is HTTPS with a certificate no browser
-		// trusts by default.
-		"--ignore-certificate-errors",
-		// A headless browser has no microphone and nobody to grant it.
-		"--use-fake-device-for-media-stream",
-		"--use-fake-ui-for-media-stream",
-		`--use-file-for-fake-audio-capture=${FAKE_MICROPHONE}`,
-		`--autoplay-policy=${autoplayPolicy}`,
-		"about:blank",
-	]);
-	if (status !== 0) throw new Error(`could not start the ${name} browser container`);
+async function startChromeContainer(role: string, autoplayPolicy: string): Promise<{ name: string; hostPort: number }> {
+	const name = stack.containerName(role);
+	await stack.removeContainer(name);
+	const { status, output } = await stack.runContainer(
+		role,
+		[
+			"-p",
+			`127.0.0.1:0:${DEBUG_PORT}`,
+			"--entrypoint",
+			CHROME_BIN,
+			BROWSER_IMAGE,
+			"--headless", // NOT --headless=new — see this file's header comment.
+			`--remote-debugging-port=${DEBUG_PORT}`,
+			"--remote-debugging-address=0.0.0.0",
+			"--no-sandbox",
+			"--disable-dev-shm-usage",
+			// The Interpreter origin is HTTPS with a certificate no browser
+			// trusts by default.
+			"--ignore-certificate-errors",
+			// A headless browser has no microphone and nobody to grant it.
+			"--use-fake-device-for-media-stream",
+			"--use-fake-ui-for-media-stream",
+			`--use-file-for-fake-audio-capture=${FAKE_MICROPHONE}`,
+			`--autoplay-policy=${autoplayPolicy}`,
+			"about:blank",
+		],
+		{ detach: true, attachNetwork: true },
+	);
+	if (status !== 0) throw new Error(`could not start the ${name} browser container:\n${output}`);
 
 	// Chrome opens the file when a page first asks for the microphone, which is
 	// after this copy.
 	const dir = mkdtempSync(join(tmpdir(), "fake-microphone-"));
-	// Chrome loops this file for as long as the microphone is open (it stops only
-	// when the path ends in `%noloop`), so two seconds serve any test length.
-	writeFileSync(join(dir, "fake-microphone.wav"), toneWav(2));
-	const copied = await docker(["cp", join(dir, "fake-microphone.wav"), `${name}:${FAKE_MICROPHONE}`]);
-	if (copied.status !== 0) throw new Error(`could not give the ${name} browser a fake microphone: ${copied.output}`);
+	try {
+		// Chrome loops this file for as long as the microphone is open (it stops only
+		// when the path ends in `%noloop`), so two seconds serve any test length.
+		writeFileSync(join(dir, "fake-microphone.wav"), toneWav(2));
+		const copied = await docker(["cp", join(dir, "fake-microphone.wav"), `${name}:${FAKE_MICROPHONE}`]);
+		if (copied.status !== 0) throw new Error(`could not give the ${name} browser a fake microphone: ${copied.output}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	const hostPort = await dockerPort(name, DEBUG_PORT);
+	return { name, hostPort };
 }
 
 async function webSocketDebuggerUrl(hostPort: number): Promise<string> {
@@ -300,35 +305,8 @@ async function servedPlaylist(url: string): Promise<boolean> {
 	return (await res.text()).includes("#EXTM3U");
 }
 
-function startTone(name: string, channel: string, seconds: number): Promise<{ output: string; status: number }> {
-	return docker([
-		"run",
-		"--rm",
-		"-d",
-		"--name",
-		name,
-		"--network",
-		COMPOSE_NETWORK,
-		"--entrypoint",
-		"ffmpeg",
-		FFMPEG_IMAGE,
-		"-re",
-		"-f",
-		"lavfi",
-		"-i",
-		"sine=frequency=440:sample_rate=48000",
-		"-ac",
-		"2",
-		"-c:a",
-		"libopus",
-		"-b:a",
-		"32k",
-		"-t",
-		String(seconds),
-		"-f",
-		"whip",
-		`http://mediamtx:8889/${channel}/whip`,
-	]);
+function startTone(role: string, channel: string, seconds: number): Promise<{ name: string; output: string; status: number }> {
+	return stack.startTestTone(role, channel, seconds);
 }
 
 let defaultWsUrl = "";
@@ -349,30 +327,34 @@ beforeAll(async () => {
 		}
 	});
 
-	await bringUpStack();
+	await stack.up();
 
-	await Promise.all([
-		startChromeContainer(DEFAULT_CHROME, DEFAULT_DEBUG_PORT, "no-user-gesture-required"),
-		startChromeContainer(STRICT_CHROME, STRICT_DEBUG_PORT, "user-gesture-required"),
+	const [defaultChrome, strictChrome] = await Promise.all([
+		startChromeContainer(DEFAULT_CHROME_ROLE, "no-user-gesture-required"),
+		startChromeContainer(STRICT_CHROME_ROLE, "user-gesture-required"),
 	]);
-	[defaultWsUrl, strictWsUrl] = await Promise.all([webSocketDebuggerUrl(DEFAULT_DEBUG_PORT), webSocketDebuggerUrl(STRICT_DEBUG_PORT)]);
+	[defaultWsUrl, strictWsUrl] = await Promise.all([
+		webSocketDebuggerUrl(defaultChrome.hostPort),
+		webSocketDebuggerUrl(strictChrome.hostPort),
+	]);
 
 	// The two Channels "a Listener picks a Channel and hears it", "...hedges
 	// on native HLS support", "...hedges and has no MediaSource", and "...
 	// opens the Listen Page with a Channel named in the address" all share,
 	// Live for the whole file's run so no scenario has to wait for its own
 	// AAC encoding to catch up.
-	await Promise.all([startTone(`${TONE}-heard`, HEARD_CHANNEL, 600), startTone(`${TONE}-other`, HEARD_OTHER_CHANNEL, 600)]);
+	await Promise.all([
+		startTone(`${TONE_ROLE}-heard`, HEARD_CHANNEL, 600),
+		startTone(`${TONE_ROLE}-other`, HEARD_OTHER_CHANNEL, 600),
+	]);
 	for (const ch of [HEARD_CHANNEL, HEARD_OTHER_CHANNEL]) {
-		const ok = await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${ch}-aac/index.m3u8`));
+		const ok = await pollUntil(60, () => servedPlaylist(`${stack.listenUrl}/hls/${ch}-aac/index.m3u8`));
 		if (!ok) throw new Error(`the test tone on ${ch} never reached its AAC encoding`);
 	}
 }, 300000);
 
 afterAll(async () => {
-	await docker(["rm", "-f", `${TONE}-heard`, `${TONE}-other`, TONE, `${TONE}-startstop`, `${TONE}-staletap`, `${TONE}-recover`]);
-	await docker(["rm", "-f", DEFAULT_CHROME, STRICT_CHROME]);
-	await tearDownStack();
+	await stack.down();
 }, 60000);
 
 // --- the controls an Interpreter is offered ---------------------------------
@@ -386,6 +368,12 @@ test(
 		try {
 			await openBroadcastPage(view);
 
+			await waitFor(
+				view,
+				"document.querySelectorAll('#input option').length > 0",
+				15000,
+				"the audio input dropdown to be populated",
+			);
 			const inputCount = await view.evaluate<number>("document.querySelectorAll('#input option').length");
 			expect(inputCount).toBeGreaterThanOrEqual(1);
 
@@ -690,10 +678,10 @@ test(
 				"the page to say the translation has not started",
 			);
 
-			await startTone(`${TONE}-startstop`, STARTS_AND_STOPS_CHANNEL, 300);
+			await startTone(`${TONE_ROLE}-startstop`, STARTS_AND_STOPS_CHANNEL, 300);
 			expect(await audioIsPlaying(view, PLAYLIST_APPEARS + PLAYLIST_GOES)).toBe(true);
 
-			await docker(["rm", "-f", `${TONE}-startstop`]);
+			await stack.removeContainer(stack.containerName(`${TONE_ROLE}-startstop`));
 			await waitFor(
 				view,
 				"document.querySelector('#status').dataset.state === 'notBroadcasting'",
@@ -730,7 +718,7 @@ test(
 				"the page to say the translation has not started",
 			);
 
-			await startTone(`${TONE}-staletap`, STALE_TAP_CHANNEL, 60);
+			await startTone(`${TONE_ROLE}-staletap`, STALE_TAP_CHANNEL, 60);
 			await waitFor(
 				view,
 				"document.querySelector('#status').dataset.state !== 'notBroadcasting'",
@@ -748,7 +736,7 @@ test(
 			await trustedTap(view, tileSelector(STALE_TAP_CHANNEL));
 			expect(await audioIsPlaying(view, 10000)).toBe(true);
 		} finally {
-			await docker(["rm", "-f", `${TONE}-staletap`]);
+			await stack.removeContainer(stack.containerName(`${TONE_ROLE}-staletap`));
 			view.close();
 		}
 	},
@@ -888,7 +876,6 @@ test(
 // silence for as long as the page was open. Needs a real player library and a
 // real media pipeline, so it lives here and not in page-ui.test.ts.
 const RECOVER_CHANNEL = STARTS_AND_STOPS_CHANNEL;
-const LISTEN_SERVER = "caddy-test";
 const OUTAGE_MS = 25000;
 
 // Whether the page claims Playing while the element's position does not move.
@@ -904,9 +891,10 @@ async function playingOverSilence(view: Bun.WebView): Promise<boolean> {
 test(
 	"the Listen origin goes away for 25 s and comes back: the audio resumes on its own, at the live moment",
 	async () => {
-		await docker(["rm", "-f", `${TONE}-recover`]);
-		await startTone(`${TONE}-recover`, RECOVER_CHANNEL, 300);
-		expect(await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${RECOVER_CHANNEL}-aac/index.m3u8`))).toBe(true);
+		const recoverTone = stack.containerName(`${TONE_ROLE}-recover`);
+		await stack.removeContainer(recoverTone);
+		await startTone(`${TONE_ROLE}-recover`, RECOVER_CHANNEL, 300);
+		expect(await pollUntil(60, () => servedPlaylist(`${stack.listenUrl}/hls/${RECOVER_CHANNEL}-aac/index.m3u8`))).toBe(true);
 
 		const view = newView(defaultWsUrl);
 		try {
@@ -915,14 +903,16 @@ test(
 			expect(await audioIsPlaying(view, PLAYLIST_APPEARS)).toBe(true);
 
 			try {
-				const stopped = await docker(["stop", "-t", "2", LISTEN_SERVER]);
+				const stopped = await stack.stopService("caddy", 2);
 				expect(stopped.status).toBe(0);
 				await waitFor(view, "document.querySelector('#offline') !== null", 60000, "the phone-offline strip to show");
 				// The outage itself is the scenario: hls.js must have given up.
 				await sleep(OUTAGE_MS);
 			} finally {
-				await docker(["start", LISTEN_SERVER]);
+				await stack.startService("caddy");
 			}
+			// Caddy's ephemeral host port was re-resolved on start and answers again.
+			expect(await pollUntil(30, async () => (await fetchWithTimeout(`${stack.listenUrl}/channels.json`, 2000))?.ok ?? false)).toBe(true);
 			await waitFor(view, "document.querySelector('#offline') === null", 60000, "the phone-offline strip to clear");
 
 			// From here on, the page never says Playing over silence...
@@ -946,7 +936,7 @@ test(
 			);
 			expect(behind).toBeLessThan(10);
 		} finally {
-			await docker(["rm", "-f", `${TONE}-recover`]);
+			await stack.removeContainer(recoverTone);
 			view.close();
 		}
 	},

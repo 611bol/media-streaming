@@ -377,10 +377,12 @@ Budget about 53 kilobits per second for each Listener.
 
    Use your own IP address in place of `192.168.1.50`. `certs/` is git-ignored, so every
    machine makes its own.
-3. Start the stack with the test overlay. It reads `test/test.env`, not your `.env`:
+3. Start the stack with the test overlay under a dedicated project name
+   (`-p mediastreaming-test`), so it never shares production's default project
+   or Let's Encrypt `caddy_data` volume. It reads `test/test.env`, not your `.env`:
 
    ```sh
-   docker compose --env-file test/test.env \
+   docker compose -p mediastreaming-test --env-file test/test.env \
      -f docker-compose.yml -f test/docker-compose.test.yml up -d
    ```
 
@@ -393,13 +395,13 @@ Budget about 53 kilobits per second for each Listener.
 and Caddy serves only that. To see a page edit, rebuild:
 
 ```sh
-docker compose --env-file test/test.env \
+docker compose -p mediastreaming-test --env-file test/test.env \
   -f docker-compose.yml -f test/docker-compose.test.yml up -d --force-recreate web-build caddy
 ```
 
 `Caddyfile` and `mediamtx.yml` are read at startup. After a change to `Caddyfile`, run
-`docker compose restart caddy`. After a change to `mediamtx.yml`, run
-`docker compose restart mediamtx`.
+`docker compose -p mediastreaming-test restart caddy`. After a change to `mediamtx.yml`, run
+`docker compose -p mediastreaming-test restart mediamtx`.
 
 To type-check without Docker Compose, run `bun install` and then `bun run typecheck`.
 
@@ -426,20 +428,37 @@ Run the full suite. It validates the config, then exercises the stack end to end
 bun test
 ```
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
-their container names. So they run beside a stack that is up for a service. `bun:test`
-runs every file serially in one process, so they never contend for those ports — never run
-this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
+Each automated test stack runs in its own isolated Docker Compose project with auto-named
+containers and OS-assigned ephemeral loopback ports (for both Caddy and Chrome DevTools),
+so the suite runs safely beside a stack that is up for a service, across concurrent
+worktrees, and under `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own
+`bun test` process because HappyDOM installs DOM globals). Manual local-preview runs with
+`test/docker-compose.test.yml` still default to host ports `18080` and `18443`.
 
-Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
-and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
-`test/stack.test.ts` reads playlists through Caddy, as a phone does. `test/page.test.ts`
-drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
-`test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see
-`docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md` for why the browser-driving
-seam is two files. Every seam needs Bun on the host now (`.bun-version` pins the exact
-version). `test/page.test.ts` also needs `certs/`, and the pinned browser image it starts
-once.
+Clean up orphaned Docker test containers, forgotten manual test-overlay stacks, or stale
+test Caddy images on demand:
+
+```sh
+bun run test:clean              # reap test stacks and containers whose owner PID is dead
+bun run test:clean --worktree   # also tear down all labeled test stacks in this worktree (including manual overlay runs)
+bun run test:clean --all        # tear down every mediastreaming.test=true stack, container, network, and volume
+bun run test:clean --images     # prune unused media-streaming-caddy:test-* tags (keeps this worktree's tag unless --all; never removes :cloudflare)
+```
+
+Flags combine (for example, `bun run test:clean --worktree --images` or `bun run test:clean --all --images`). Production containers, non-test volumes, and `media-streaming-caddy:cloudflare` are never touched; any Compose project that mixes test-labeled and unlabeled resources is refused with a warning.
+
+Seven files run, at seven seams, all `bun:test`, in `package.json` `"test"` order.
+`test/typecheck.test.ts` type-checks `web/`, `test/`, and `scripts/`.
+`test/config.test.ts` runs the media server against `mediamtx.yml`.
+`test/teardown.test.ts` verifies interrupt-safe signal handlers and crash-safe detached
+reaper teardown. `test/clean.test.ts` verifies `bun run test:clean` and its safety
+guarantees. `test/stack.test.ts` reads playlists through Caddy, as a phone does.
+`test/page.test.ts` drives a real browser, over `Bun.WebView`, for whatever needs real
+audio decode. `test/page-ui.test.ts` drives the same two pages over HappyDOM for
+everything else — see `docs/adr/0007-bun-webview-and-happydom-for-the-browser-seam.md`
+for why the browser-driving seam is two files. Every seam needs Bun on the host now
+(`.bun-version` pins the exact version). `test/page.test.ts` also needs `certs/`, and the
+pinned browser image it starts once.
 
 Validate a MediaMTX config change alone. The server exits at once on a bad config:
 

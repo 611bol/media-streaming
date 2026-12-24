@@ -114,12 +114,20 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   block from the file `$BROADCAST_TLS` names: `caddy/tls-acme.caddy` in production,
   `test/tls-selfsigned.caddy` in the test overlay. The Listen site stays `http://` and
   never asks for a certificate. The Cloudflare record must be "DNS only".
-- **The test stack never reads `.env`.** `COMPOSE_ARGS` in `test/helpers.ts` passes
-  `--env-file test/test.env`, and the overlay sets an empty `BROADCAST_HOST` (the site
-  answers on any name) and the self-signed `certs/` placeholder. `certs/` is git-ignored;
-  the test files make the placeholder with openssl when it is missing (`prepareStack()` in
-  `test/helpers.ts`, which also builds the images first, so the ~100 s xcaddy build never
-  runs inside a test hook's timer). Real Let's
+- **The test stack never reads `.env`, and never overwrites production's Caddy image tag.**
+  `COMPOSE_FILES` in `test/helpers.ts` passes `--env-file test/test.env`, and the overlay
+  sets an empty `BROADCAST_HOST` (the site answers on any name) and the self-signed
+  `certs/` placeholder. `certs/` is git-ignored; the test files make the placeholder with
+  openssl when it is missing (`prepareStack()` in `test/helpers.ts`). Production
+  `docker-compose.yml` builds and tags Caddy as `media-streaming-caddy:cloudflare`;
+  `test/docker-compose.test.yml` overrides `caddy.image` with
+  `${TEST_CADDY_IMAGE:-media-streaming-caddy:test}` so manual test-overlay runs default to
+  a dedicated test-only tag. Automated test preparation (`prepareStack()` /
+  `ensureTestCaddyImage()` in `test/helpers.ts`) hashes the files in `caddy/` to
+  `media-streaming-caddy:test-<sha256-12>`, passes it via `TEST_CADDY_IMAGE`, and skips
+  rebuilding when that tag already exists locally — so worktrees with an identical `caddy/`
+  share one cached test image without running the ~100 s xcaddy build inside a test hook's
+  timer, while branches that edit `caddy/` build into their own isolated tag. Real Let's
   Encrypt issuance is not tested; check it by hand on the production server.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added
@@ -167,13 +175,39 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
   itself. It fails as the same silent handshake timeout as a wrong `webrtcAdditionalHosts`,
   from a completely different cause.
-- **`bun test --shard`/`--parallel` is unsafe for this suite, today.** `test/stack.test.ts`,
-  `test/page.test.ts`, and `test/page-ui.test.ts` share one Docker Compose project
-  (`mediastreaming-test`), the same container names, and ports `18080`/`18443`. `bun:test`
-  runs every file serially in one process by default, which is what keeps those three from
-  colliding — sharding or parallelizing files could put two of them on the same ports at
-  once. Do not reach for either flag on this suite without first making the Compose
-  lifecycle shard-safe (a distinct project/ports per shard, at minimum).
+- **Each automated test stack runs in its own isolated Compose project on ephemeral loopback
+  ports, so concurrent worktrees and `--shard`/`--parallel` runs are Docker-safe.**
+  `test/docker-compose.test.yml` resets `container_name` so Compose auto-names every service
+  under its project prefix, parameterizes Caddy's published ports via
+  `TEST_LISTEN_BIND` / `TEST_BROADCAST_BIND` (defaulting to `18080` and `18443` so manual
+  local-preview runs work unchanged), and labels every test service, network, and volume
+  with `mediastreaming.test=true`, `mediastreaming.test.worktree`, and
+  `mediastreaming.test.pid` (empty owner PID for manual overlay runs). Automated tests use
+  `createTestStack()` in `test/helpers.ts`, which gives each stack a unique project
+  (`ms-test-<worktree-hash>-<pid>-<seq>`), binds Caddy and Chrome DevTools to
+  `127.0.0.1:0`, discovers (and re-resolves after Caddy recreate or stop/start) the assigned
+  ports at runtime, and tags every ad-hoc container (tones, Chrome, config checks, probes)
+  with the same metadata labels. Note that `test/page-ui.test.ts` still runs in its own
+  `bun test` invocation (as `package.json`'s `"test"` script does) because HappyDOM registers
+  browser globals on `globalThis`, not because of Docker contention.
+- **Test teardown is interrupt-safe (`SIGINT`/`SIGTERM`) and crash-safe (`SIGKILL` / agent
+  abort), via in-process signal handlers and a detached pipe-watching reaper.**
+  `TestLifecycle` in `test/lifecycle.ts` tracks every active `TestStack` and standalone test
+  container (`withRegisteredContainer()`, `withRegisteredStack()`, and
+  `removeAndUnregisterContainer()`, re-exported from `test/helpers.ts` and used by
+  `test/config.test.ts` and `test/clean.test.ts` as well as `TestStack.up()`, `down()`,
+  `trackContainer()`, and `runContainer()`). On the first active resource, it installs idempotent `SIGINT` and
+  `SIGTERM` handlers (which tear down every active container and Compose stack before
+  exiting with `130` / `143`) and lazily spawns a lightweight detached reaper process
+  (`test/reaper.ts`, `detached: true`, `unref()`ed) fed with flushed NDJSON
+  register/unregister events over its stdin pipe. On clean teardown, every resource is
+  unregistered before the pipe closes so the reaper sees EOF with an empty set and exits
+  immediately with zero lingering processes. On `SIGKILL`, crash, or aborted agent session,
+  kernel EOF wakes the reaper immediately to remove every remaining standalone/helper
+  container (`docker rm -f`), Compose project (`down -v --remove-orphans`), and any
+  leftover labeled container, network, or volume belonging strictly to that dead owner PID
+  (`mediastreaming.test.pid=<pid>`) — without ever disturbing sibling stacks/worktrees or
+  deleting the cached `media-streaming-caddy:test-<hash>` image.
 
 ## Working on this
 
@@ -192,17 +226,36 @@ bun test
 
 (`package.json`'s `"test"` script — `bun run test` works too.)
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443`, and suffix
-their container names, so they run beside a stack left up for a service. `bun:test` runs
-every file serially in one process by default, so they never contend for those ports —
-see the `--shard`/`--parallel` gotcha above before reaching for either flag on this suite.
+Automated test stacks run in isolated per-stack Compose projects (`ms-test-<hash>-<pid>-<seq>`)
+with auto-named containers, OS-assigned ephemeral loopback ports (`127.0.0.1:0` for both
+Caddy and Chrome DevTools), and `mediastreaming.test=true` metadata labels, so they run
+safely beside a live service stack, across concurrent git worktrees, and under
+`--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own `bun test` process for
+HappyDOM global isolation). Active test stacks and ad-hoc containers are torn down
+automatically on `SIGINT`/`SIGTERM` by in-process signal handlers and on `SIGKILL`/abort by
+the detached pipe-watching reaper (`test/reaper.ts`), while preserving the content-hashed
+test Caddy image. Manual `docker compose -p mediastreaming-test --env-file test/test.env -f docker-compose.yml -f test/docker-compose.test.yml up -d` preview
+runs use a dedicated project name (so they never share production's default project or
+Let's Encrypt `caddy_data` volume) and keep defaulting Caddy to host ports `18080` and `18443`.
 
-Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
+Clean up leaked Docker test resources, forgotten manual test-overlay stacks, or old
+content-hashed test Caddy images on demand with `bun run test:clean` (`scripts/test-clean.ts`):
+
+```sh
+bun run test:clean              # reap dead-PID test stacks/containers; leaves live runs & manual stacks untouched
+bun run test:clean --worktree   # also tear down all labeled test stacks in this worktree (including manual overlay runs)
+bun run test:clean --all        # tear down every mediastreaming.test=true stack, container, network, and volume
+bun run test:clean --images     # prune unused media-streaming-caddy:test-* tags (keeps this worktree's tag unless --all; never removes :cloudflare)
+```
+
+Seven seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
 
 | File | Seam | Asserts |
 |---|---|---|
 | `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
+| `teardown.test.ts` | `TestLifecycle` signal handlers and detached reaper (`test/reaper.ts`) | `SIGINT`, `SIGTERM`, `SIGKILL`, and clean-exit cleanup leave zero leftovers or lingering reapers while keeping sibling stacks and the cached test Caddy image untouched |
+| `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior |
@@ -380,8 +433,8 @@ Four things about it are worth knowing before changing it:
   recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
   and is not a management panel. One poll every two seconds reads all six playlists, and
   it keeps running while the Interpreter is Live, so a colleague's dropped Channel shows.
-  The banner is tested against a real `502`, by stopping `mediamtx-test` (and always
-  starting it again).
+  The banner is tested against a real `502`, by stopping the stack's `mediamtx` service
+  (and always starting it again).
 - **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
   `mediamtx.yml`, so MediaMTX refuses a second publisher outright. The page matches that:
   on an occupied Channel the go-live button is disabled and the page says *"Someone is
