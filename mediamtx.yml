@@ -90,14 +90,16 @@ hls: true
 hlsAddress: :8888
 hlsVariant: lowLatency
 
-# Latency dial (Q16: start conservative, measure on the real WiFi).
-# Client buffer target is PART-HOLD-BACK = 3 x hlsPartDuration. This only
-# helps a client that speaks LL-HLS (hls.js, Safari). A classic-HLS client
-# (VLC) ignores PART-HOLD-BACK and buffers whole segments instead, so its
-# delay scales with hlsSegmentDuration, not hlsPartDuration.
-# Lower these to cut latency; raise them if phones stutter on a busy AP.
-hlsPartDuration: 0.8s      # default 200ms
-hlsSegmentDuration: 2s     # default 1s
+# Latency dial (Q16 / #40).
+# Client buffer target is PART-HOLD-BACK = 2.5 x hlsPartDuration in MediaMTX.
+# This only helps a client that speaks LL-HLS (hls.js, Safari). A classic-HLS
+# client (VLC) ignores PART-HOLD-BACK and buffers whole segments instead, so
+# its delay scales with hlsSegmentDuration, not hlsPartDuration.
+# At 200ms / 1s (MediaMTX defaults), measured glass-to-glass AAC latency is
+# ~0.86s on LAN and ~1.19s under 50-Listener / 80ms-RTT load with 0 stalls.
+# Raise hlsPartDuration (e.g. 300ms) if phones stutter on a busy AP.
+hlsPartDuration: 200ms     # default 200ms
+hlsSegmentDuration: 1s     # default 1s
 
 hlsAllowOrigins: ['*']
 
@@ -192,8 +194,10 @@ paths:
     # See docs/research/codecs.md.
     runOnAvailable: >
       ffmpeg -nostdin -hide_banner -loglevel warning
+      -fflags +nobuffer -flags +low_delay -max_delay 0
       -rtsp_transport tcp -i rtsp://127.0.0.1:8554/$MTX_PATH
       -vn -c:a aac -profile:a aac_low -ac 1 -b:a 64k
+      -flush_packets 1 -max_delay 0
       -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/$MTX_PATH-aac
     runOnAvailableRestart: true
 
