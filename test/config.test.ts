@@ -15,9 +15,10 @@ import {
   createTestStack,
   docker,
   ensureTestCaddyImage,
+  isNotFoundError,
   mediamtxImage,
   parsePublishedPort,
-  registerTestContainer,
+  removeAndUnregisterContainer,
   ROOT,
   run,
   TEST_LABEL_KEY,
@@ -27,7 +28,7 @@ import {
   testLabelArgs,
   testLabels,
   uniqueContainerName,
-  unregisterTestContainer,
+  withRegisteredContainer,
   withWorktreeLock,
   worktreeHash,
 } from "./helpers";
@@ -44,33 +45,33 @@ beforeAll(async () => {
 
   // The server runs until killed, so give it a moment and then stop it. A bad
   // config exits on its own well inside that window.
-  registerTestContainer(CONTAINER);
-  try {
-    const proc = Bun.spawn(
-      [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        CONTAINER,
-        ...testLabelArgs(),
-        "-v",
-        `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`,
-        image,
-      ],
-      { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
-    );
+  await withRegisteredContainer(
+    CONTAINER,
+    async () => {
+      const proc = Bun.spawn(
+        [
+          "docker",
+          "run",
+          "--rm",
+          "--name",
+          CONTAINER,
+          ...testLabelArgs(),
+          "-v",
+          `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`,
+          image,
+        ],
+        { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+      );
 
-    await new Promise((resolve) => setTimeout(resolve, 4000));
-    await docker(["stop", "-t", "1", CONTAINER]);
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await docker(["stop", "-t", "1", CONTAINER]);
 
-    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    log = stdout + stderr;
-  } finally {
-    await docker(["rm", "-f", CONTAINER]);
-    unregisterTestContainer(CONTAINER);
-  }
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      await proc.exited;
+      log = stdout + stderr;
+    },
+    { removeOnExit: true },
+  );
 
   console.log(
     log
@@ -81,31 +82,32 @@ beforeAll(async () => {
 
   console.log("\n== checking the media server can run a transcode");
 
-  registerTestContainer(FFMPEG_CONTAINER);
-  try {
-    const result = await docker([
-      "run",
-      "--rm",
-      "--name",
-      FFMPEG_CONTAINER,
-      ...testLabelArgs(),
-      "--entrypoint",
-      "sh",
-      image,
-      "-c",
-      'ffmpeg -hide_banner -decoders 2>/dev/null | grep -w libopus; ffmpeg -hide_banner -encoders 2>/dev/null | grep -w aac',
-    ]);
-    ffmpeg = result.output;
-  } finally {
-    await docker(["rm", "-f", FFMPEG_CONTAINER]);
-    unregisterTestContainer(FFMPEG_CONTAINER);
-  }
+  await withRegisteredContainer(
+    FFMPEG_CONTAINER,
+    async () => {
+      const result = await docker([
+        "run",
+        "--rm",
+        "--name",
+        FFMPEG_CONTAINER,
+        ...testLabelArgs(),
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        'ffmpeg -hide_banner -decoders 2>/dev/null | grep -w libopus; ffmpeg -hide_banner -encoders 2>/dev/null | grep -w aac',
+      ]);
+      ffmpeg = result.output;
+    },
+    { removeOnExit: true },
+  );
 }, 30000);
 
 afterAll(async () => {
-  await docker(["rm", "-f", CONTAINER, FFMPEG_CONTAINER]);
-  unregisterTestContainer(CONTAINER);
-  unregisterTestContainer(FFMPEG_CONTAINER);
+  await Promise.all([
+    removeAndUnregisterContainer(CONTAINER),
+    removeAndUnregisterContainer(FFMPEG_CONTAINER),
+  ]);
 });
 
 test("the configuration loads", () => {
@@ -620,9 +622,107 @@ test("withWorktreeLock writes {pid, token}, steals only dead-PID locks, refuses 
     );
     expect(existsSync(lockDir)).toBe(true);
     expect(JSON.parse(readFileSync(ownerFile, "utf8")).token).toBe("someone-elses-token");
+
+    // 4. Stale `.reclaim` directory left by a crashed reclaimer is cleaned up safely.
+    const reclaimDir = `${lockDir}.reclaim`;
+    mkdirSync(reclaimDir);
+    writeFileSync(join(reclaimDir, "owner.json"), JSON.stringify({ pid: 9998, token: "dead-reclaimer" }));
+    let ranAfterStaleReclaim = false;
+    await withWorktreeLock(
+      key,
+      async () => {
+        ranAfterStaleReclaim = true;
+      },
+      2000,
+      {
+        lockRootDir: lockRoot,
+        isPidAlive: () => false,
+        now: () => Date.now() + 10_000,
+        pollMs: 10,
+      },
+    );
+    expect(ranAfterStaleReclaim).toBe(true);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(existsSync(reclaimDir)).toBe(false);
   } finally {
     rmSync(lockRoot, { recursive: true, force: true });
   }
+});
+
+test("R3: withWorktreeLock atomically reclaims a dead-PID lock under multi-process contention with zero dual holders or errors", async () => {
+  const lockRoot = mkdtempSync(join(tmpdir(), "ms-lock-race-"));
+  const key = "race-test";
+  const lockDir = join(lockRoot, `ms-test-lock-${worktreeHash()}-${key}`);
+  const ownerFile = join(lockDir, "owner.json");
+  const activeFile = join(lockRoot, "active");
+
+  const workerScript = `
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { withWorktreeLock } from "./test/worktree-lock.ts";
+const lockRoot = process.env.LOCK_ROOT!;
+const key = process.env.LOCK_KEY!;
+const activeFile = process.env.ACTIVE_FILE!;
+await withWorktreeLock(
+  key,
+  async () => {
+    if (existsSync(activeFile)) {
+      console.error("DUAL_HOLDER");
+      process.exit(42);
+    }
+    writeFileSync(activeFile, String(process.pid));
+    await new Promise((r) => setTimeout(r, 15));
+    rmSync(activeFile, { force: true });
+  },
+  10_000,
+  { lockRootDir: lockRoot, staleGraceMs: 0, pollMs: 5 },
+);
+`;
+
+  try {
+    // Spawn a real dead PID so `pidIsAlive` returns false genuinely.
+    const dead = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+    await dead.exited;
+    const deadPid = dead.pid;
+
+    for (let trial = 0; trial < 5; trial++) {
+      rmSync(lockDir, { recursive: true, force: true });
+      rmSync(`${lockDir}.reclaim`, { recursive: true, force: true });
+      rmSync(activeFile, { force: true });
+      mkdirSync(lockDir);
+      writeFileSync(ownerFile, JSON.stringify({ pid: deadPid, token: `dead-${trial}` }));
+
+      const procs = Array.from({ length: 6 }, () =>
+        Bun.spawn([process.execPath, "-e", workerScript], {
+          cwd: ROOT,
+          env: { ...process.env, LOCK_ROOT: lockRoot, LOCK_KEY: key, ACTIVE_FILE: activeFile },
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
+      );
+      const results = await Promise.all(
+        procs.map(async (p) => ({
+          status: await p.exited,
+          stderr: await new Response(p.stderr).text(),
+        })),
+      );
+      for (const res of results) {
+        expect(res.stderr).toBe("");
+        expect(res.status).toBe(0);
+      }
+      expect(existsSync(lockDir)).toBe(false);
+      expect(existsSync(`${lockDir}.reclaim`)).toBe(false);
+    }
+  } finally {
+    rmSync(lockRoot, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("R4: isNotFoundError matches Docker 29+ network not found messages as well as No such <resource>", () => {
+  expect(isNotFoundError("Error response from daemon: network ms-test-foo_default not found", "network")).toBe(true);
+  expect(isNotFoundError("Error response from daemon: No such network: ms-test-foo_default", "network")).toBe(true);
+  expect(isNotFoundError("Error response from daemon: network ms-test-foo_default not found", "container")).toBe(false);
+  expect(isNotFoundError("Error response from daemon: No such container: foo", "container")).toBe(true);
+  expect(isNotFoundError("Error response from daemon: permission denied", "network")).toBe(false);
 });
 
 test("ensureTestCaddyImage throws when docker compose build fails", async () => {

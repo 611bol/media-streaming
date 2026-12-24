@@ -13,14 +13,17 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
+	type DockerOutputResult,
 	type DockerRunner,
 	type DockerStreamResult,
 	isNotFoundError,
 	nonEmptyLines,
 	pidIsAlive,
 	ROOT,
+	runDocker,
 	runDockerStreams,
 	runStreams,
+	type SimpleDockerRunner,
 	TEST_CADDY_IMAGE_DEFAULT,
 	TEST_CADDY_IMAGE_PREFIX,
 	TEST_LABEL_FILTER,
@@ -35,11 +38,17 @@ import {
 	type ReaperHandle,
 	type RegisteredStack,
 	registerTestContainer,
+	removeAndUnregisterContainer,
+	type RemoveContainerOptions,
 	type SignalTarget,
 	spawnDetachedReaper,
 	TestLifecycle,
 	type TestLifecycleOptions,
 	unregisterTestContainer,
+	withRegisteredContainer,
+	type WithRegisteredContainerOptions,
+	withRegisteredStack,
+	type WithRegisteredStackOptions,
 } from "./lifecycle";
 import { withWorktreeLock, type WorktreeLockOptions } from "./worktree-lock";
 
@@ -49,6 +58,7 @@ export {
 	nonEmptyLines,
 	pidIsAlive,
 	ROOT,
+	removeAndUnregisterContainer,
 	runStreams,
 	spawnDetachedReaper,
 	TEST_CADDY_IMAGE_DEFAULT,
@@ -61,14 +71,21 @@ export {
 	TestLifecycle,
 	registerTestContainer,
 	unregisterTestContainer,
+	withRegisteredContainer,
+	withRegisteredStack,
 	withWorktreeLock,
 	worktreeHash,
+	type DockerOutputResult,
 	type DockerRunner,
 	type DockerStreamResult,
 	type ReaperHandle,
 	type RegisteredStack,
+	type RemoveContainerOptions,
 	type SignalTarget,
+	type SimpleDockerRunner,
 	type TestLifecycleOptions,
+	type WithRegisteredContainerOptions,
+	type WithRegisteredStackOptions,
 	type WorktreeLockOptions,
 };
 
@@ -223,8 +240,8 @@ export async function run(
 export function docker(
 	args: string[],
 	env?: Record<string, string | undefined>,
-): Promise<{ output: string; status: number }> {
-	return run("docker", args, env);
+): Promise<DockerOutputResult> {
+	return runDocker(args, env);
 }
 
 export function dockerStreams(
@@ -473,22 +490,21 @@ export class TestStack {
 	}
 
 	async up(): Promise<void> {
-		this.#lifecycle?.registerStack(this);
-		this.#lifecycle?.beginStackCreate(this.project);
-		try {
-			const { output, status } = await this.compose(["up", "-d"]);
-			if (this.#lifecycle?.teardownStarted) {
-				await this.compose(["down", "-v", "--remove-orphans"]).catch(() => {});
-				throw new Error(`stack ${this.project} startup interrupted by teardown`);
-			}
-			if (status !== 0) {
-				throw new Error(`could not start stack ${this.project}:\n${output}`);
-			}
-			await this.resolvePorts();
-			await this.waitReady(30);
-		} finally {
-			this.#lifecycle?.endStackCreate(this.project);
-		}
+		await withRegisteredStack(
+			this,
+			async () => {
+				const { output, status } = await this.compose(["up", "-d"]);
+				if (this.#lifecycle?.teardownStarted) {
+					throw new Error(`stack ${this.project} startup interrupted by teardown`);
+				}
+				if (status !== 0) {
+					throw new Error(`could not start stack ${this.project}:\n${output}`);
+				}
+				await this.resolvePorts();
+				await this.waitReady(30);
+			},
+			{ lifecycle: this.#lifecycle },
+		);
 	}
 
 	// Recreates Caddy alone (e.g. to swap TEST_BRANDING_DIR), re-resolving its
@@ -523,12 +539,12 @@ export class TestStack {
 	}
 
 	async removeContainer(name: string): Promise<void> {
-		const res = await this.#runDocker(["rm", "-f", name]);
-		if (res.status === 0 || isNotFoundError(res.output, "container")) {
-			this.untrackContainer(name);
-			return;
-		}
-		throw new Error(`docker rm -f ${name} failed (status ${res.status}):\n${res.output}`);
+		await removeAndUnregisterContainer(name, {
+			runDocker: this.#runDocker,
+			lifecycle: this.#lifecycle,
+			onRemoved: (n) => this.#trackedContainers.delete(n),
+			throwOnError: true,
+		});
 	}
 
 	// Runs an ad-hoc container scoped to this stack with consistent test
@@ -547,38 +563,33 @@ export class TestStack {
 		if (options.attachNetwork) runArgs.push("--network", this.network);
 		runArgs.push(...args);
 
-		this.trackContainer(name);
-		this.#lifecycle?.beginContainerCreate(name);
-		try {
-			const result = await this.#runDocker(runArgs);
-			if (this.#lifecycle?.teardownStarted) {
-				await this.#runDocker(["rm", "-f", name]).catch(() => {});
-				return { name, ...result };
-			}
-			if (result.status !== 0 || !options.detach) {
-				if (result.status !== 0 || !options.removeOnExit) {
-					const rm = await this.#runDocker(["rm", "-f", name]);
-					if (rm.status === 0 || isNotFoundError(rm.output, "container")) {
+		return withRegisteredContainer(
+			name,
+			async () => {
+				const result = await this.#runDocker(runArgs);
+				if (this.#lifecycle?.teardownStarted) {
+					return { name, ...result };
+				}
+				if (result.status !== 0 || !options.detach) {
+					if (result.status !== 0 || !options.removeOnExit) {
+						await removeAndUnregisterContainer(name, {
+							runDocker: this.#runDocker,
+							lifecycle: this.#lifecycle,
+							onRemoved: (n) => this.#trackedContainers.delete(n),
+						});
+					} else {
 						this.untrackContainer(name);
 					}
-				} else {
-					this.untrackContainer(name);
 				}
-			}
-			return { name, ...result };
-		} catch (err) {
-			if (this.#lifecycle?.teardownStarted) {
-				await this.#runDocker(["rm", "-f", name]).catch(() => {});
-			} else {
-				const rm = await this.#runDocker(["rm", "-f", name]).catch(() => null);
-				if (rm && (rm.status === 0 || isNotFoundError(rm.output, "container"))) {
-					this.untrackContainer(name);
-				}
-			}
-			throw err;
-		} finally {
-			this.#lifecycle?.endContainerCreate(name);
-		}
+				return { name, ...result };
+			},
+			{
+				lifecycle: this.#lifecycle,
+				runDocker: this.#runDocker,
+				onRegister: (n) => this.#trackedContainers.add(n),
+				onRemoved: (n) => this.#trackedContainers.delete(n),
+			},
+		);
 	}
 
 	// Starts a detached stereo 440 Hz Opus WHIP test tone publishing to a
@@ -618,16 +629,13 @@ export class TestStack {
 	async #removeContainersBestEffort(names: string[]): Promise<void> {
 		if (names.length === 0) return;
 		await Promise.all(
-			names.map(async (name) => {
-				try {
-					const res = await this.#runDocker(["rm", "-f", name]);
-					if (res.status === 0 || isNotFoundError(res.output, "container")) {
-						this.untrackContainer(name);
-					}
-				} catch {
-					// Keep container tracked and registered with the reaper on error.
-				}
-			}),
+			names.map((name) =>
+				removeAndUnregisterContainer(name, {
+					runDocker: this.#runDocker,
+					lifecycle: this.#lifecycle,
+					onRemoved: (n) => this.#trackedContainers.delete(n),
+				}),
+			),
 		);
 	}
 

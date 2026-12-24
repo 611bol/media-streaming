@@ -4,8 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	cleanTestResources,
-	defaultIsPidAlive,
-	type DockerResult,
 	formatCleanReport,
 	parseCleanArgs,
 	type RunDocker,
@@ -15,12 +13,14 @@ import {
 	composeEnv,
 	defaultLifecycle,
 	docker,
+	type DockerStreamResult,
 	ensureTestCaddyImage,
-	isNotFoundError,
 	mediamtxImage,
 	nextStackProject,
 	nonEmptyLines,
-	registerTestContainer,
+	pidIsAlive,
+	type RegisteredStack,
+	removeAndUnregisterContainer,
 	ROOT,
 	run,
 	TEST_CADDY_IMAGE_PREFIX,
@@ -32,6 +32,8 @@ import {
 	testLabelArgs,
 	uniqueContainerName,
 	unregisterTestContainer,
+	withRegisteredContainer,
+	withRegisteredStack,
 } from "./helpers";
 
 interface FakeContainer {
@@ -89,7 +91,7 @@ function createFakeDocker(initial: FakeDockerState): {
 	const images = [...(initial.images ?? [])];
 	const calls: string[][] = [];
 
-	const ok = (stdout = ""): DockerResult => ({ stdout, stderr: "", status: 0 });
+	const ok = (stdout = ""): DockerStreamResult => ({ stdout, stderr: "", status: 0 });
 
 	const filterByProject = <T extends { project?: string }>(items: T[], args: string[]): T[] => {
 		const prefix = "label=com.docker.compose.project=";
@@ -883,7 +885,7 @@ describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and
 async function makeDeadPid(): Promise<string> {
 	const proc = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
 	await proc.exited;
-	if (defaultIsPidAlive(proc.pid)) {
+	if (pidIsAlive(proc.pid)) {
 		throw new Error(`expected exited child PID ${proc.pid} to be dead`);
 	}
 	return String(proc.pid);
@@ -911,9 +913,9 @@ async function projectContainerIds(project: string): Promise<string[]> {
 	return nonEmptyLines(res.output);
 }
 
-function registerCleanProject(project: string): void {
+function createCleanStack(project: string): RegisteredStack {
 	const composeArgs = ["compose", "-p", project];
-	defaultLifecycle.registerStack({
+	return {
 		project,
 		composeArgs,
 		reaperEnv: () => ({}),
@@ -924,21 +926,11 @@ function registerCleanProject(project: string): void {
 			}
 			defaultLifecycle.unregisterStack(project);
 		},
-	});
+	};
 }
 
-async function teardownCleanProject(project: string): Promise<void> {
-	const res = await docker(["compose", "-p", project, "down", "-v", "--remove-orphans"]);
-	if (res.status === 0) {
-		defaultLifecycle.unregisterStack(project);
-	}
-}
-
-async function teardownCleanContainer(name: string): Promise<void> {
-	const res = await docker(["rm", "-f", name]);
-	if (res.status === 0 || isNotFoundError(res.output, "container")) {
-		unregisterTestContainer(name);
-	}
+async function teardownCleanStack(stack: RegisteredStack): Promise<void> {
+	await stack.down().catch(() => {});
 }
 
 describe("bun run test:clean — CLI and real Docker integration", () => {
@@ -965,54 +957,61 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 		const deadProject = `${runPrefix}dead`;
 		const liveProject = `${runPrefix}live`;
 		const manualProject = `${runPrefix}manual`;
+		const deadStack = createCleanStack(deadProject);
+		const liveStack = createCleanStack(liveProject);
+		const manualStack = createCleanStack(manualProject);
 		const deadStandalone = uniqueContainerName("clean-dead-standalone", `${runPrefix}ctr`);
 
 		try {
-			// Register every real fixture with defaultLifecycle BEFORE creation so
-			// SIGINT/SIGKILL always cleans up even manual (empty-PID) fixtures (H5).
-			registerCleanProject(deadProject);
+			// Register every real fixture with defaultLifecycle BEFORE creation and
+			// bracket creation so SIGINT/SIGKILL always cleans up even manual fixtures (H5/R2).
 			const deadEnv = composeEnv({ TEST_OWNER_PID: deadPid });
-			const upDead = await docker(
-				["compose", "-p", deadProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
-				deadEnv,
-			);
-			expect(upDead.status).toBe(0);
-			const createDeadCaddy = await docker(
-				["compose", "-p", deadProject, ...COMPOSE_FILES, "up", "--no-start", "--no-deps", "caddy"],
-				deadEnv,
-			);
-			expect(createDeadCaddy.status).toBe(0);
+			await withRegisteredStack(deadStack, async () => {
+				const upDead = await docker(
+					["compose", "-p", deadProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
+					deadEnv,
+				);
+				expect(upDead.status).toBe(0);
+				const createDeadCaddy = await docker(
+					["compose", "-p", deadProject, ...COMPOSE_FILES, "up", "--no-start", "--no-deps", "caddy"],
+					deadEnv,
+				);
+				expect(createDeadCaddy.status).toBe(0);
+			});
 
-			registerTestContainer(deadStandalone);
-			const runDeadStandalone = await docker([
-				"run",
-				"-d",
-				"--name",
-				deadStandalone,
-				"--network",
-				`${deadProject}_default`,
-				...testLabelArgs({ ownerPid: deadPid }),
-				"--entrypoint",
-				"sh",
-				mediaImg,
-				"-c",
-				"trap 'exit 0' TERM INT; sleep 120 & wait",
-			]);
+			const runDeadStandalone = await withRegisteredContainer(deadStandalone, () =>
+				docker([
+					"run",
+					"-d",
+					"--name",
+					deadStandalone,
+					"--network",
+					`${deadProject}_default`,
+					...testLabelArgs({ ownerPid: deadPid }),
+					"--entrypoint",
+					"sh",
+					mediaImg,
+					"-c",
+					"trap 'exit 0' TERM INT; sleep 120 & wait",
+				]),
+			);
 			expect(runDeadStandalone.status).toBe(0);
 
 			// 2. Live-PID Compose stack (must remain untouched)
-			registerCleanProject(liveProject);
-			const upLive = await docker(
-				["compose", "-p", liveProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
-				composeEnv({ TEST_OWNER_PID: livePid }),
+			const upLive = await withRegisteredStack(liveStack, () =>
+				docker(
+					["compose", "-p", liveProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
+					composeEnv({ TEST_OWNER_PID: livePid }),
+				),
 			);
 			expect(upLive.status).toBe(0);
 
 			// 3. Manual test-overlay stack (empty worktree & empty owner PID — must remain untouched)
-			registerCleanProject(manualProject);
-			const upManual = await docker(
-				["compose", "-p", manualProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
-				composeEnv({ TEST_WORKTREE: "", TEST_OWNER_PID: "" }),
+			const upManual = await withRegisteredStack(manualStack, () =>
+				docker(
+					["compose", "-p", manualProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
+					composeEnv({ TEST_WORKTREE: "", TEST_OWNER_PID: "" }),
+				),
 			);
 			expect(upManual.status).toBe(0);
 
@@ -1045,10 +1044,10 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect((await projectContainerIds(manualProject)).length).toBeGreaterThanOrEqual(1);
 			expect(await networkExists(`${manualProject}_default`)).toBe(true);
 		} finally {
-			await teardownCleanContainer(deadStandalone);
-			await teardownCleanProject(deadProject);
-			await teardownCleanProject(liveProject);
-			await teardownCleanProject(manualProject);
+			await removeAndUnregisterContainer(deadStandalone);
+			await teardownCleanStack(deadStack);
+			await teardownCleanStack(liveStack);
+			await teardownCleanStack(manualStack);
 		}
 	}, 60_000);
 
@@ -1059,6 +1058,8 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 		const runPrefix = `${nextStackProject()}-`;
 		const manualProject = `${runPrefix}wt-manual`;
 		const liveProject = `${runPrefix}wt-live`;
+		const manualStack = createCleanStack(manualProject);
+		const liveStack = createCleanStack(liveProject);
 		const otherWtContainer = uniqueContainerName("clean-other-wt", `${runPrefix}ctr`);
 
 		const composeFile = join(tempWt, "docker-compose.yml");
@@ -1088,35 +1089,38 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 
 		try {
 			// Manual stack in tempWt (empty TEST_WORKTREE & TEST_OWNER_PID; matched via Compose working_dir)
-			registerCleanProject(manualProject);
-			const upManual = await docker(
-				["compose", "-p", manualProject, "-f", composeFile, "up", "-d"],
-				{ ...process.env, TEST_WORKTREE: "", TEST_OWNER_PID: "" },
+			const upManual = await withRegisteredStack(manualStack, () =>
+				docker(
+					["compose", "-p", manualProject, "-f", composeFile, "up", "-d"],
+					{ ...process.env, TEST_WORKTREE: "", TEST_OWNER_PID: "" },
+				),
 			);
 			expect(upManual.status).toBe(0);
 
 			// Live automated stack in tempWt
-			registerCleanProject(liveProject);
-			const upLive = await docker(
-				["compose", "-p", liveProject, "-f", composeFile, "up", "-d"],
-				{ ...process.env, TEST_WORKTREE: tempWt, TEST_OWNER_PID: livePid },
+			const upLive = await withRegisteredStack(liveStack, () =>
+				docker(
+					["compose", "-p", liveProject, "-f", composeFile, "up", "-d"],
+					{ ...process.env, TEST_WORKTREE: tempWt, TEST_OWNER_PID: livePid },
+				),
 			);
 			expect(upLive.status).toBe(0);
 
 			// Synthetic live container belonging to a different worktree (must NOT be touched)
-			registerTestContainer(otherWtContainer);
-			const runOther = await docker([
-				"run",
-				"-d",
-				"--name",
-				otherWtContainer,
-				...testLabelArgs({ worktree: `${ROOT}-different-worktree-fixture`, ownerPid: livePid }),
-				"--entrypoint",
-				"sh",
-				mediaImg,
-				"-c",
-				"trap 'exit 0' TERM INT; sleep 120 & wait",
-			]);
+			const runOther = await withRegisteredContainer(otherWtContainer, () =>
+				docker([
+					"run",
+					"-d",
+					"--name",
+					otherWtContainer,
+					...testLabelArgs({ worktree: `${ROOT}-different-worktree-fixture`, ownerPid: livePid }),
+					"--entrypoint",
+					"sh",
+					mediaImg,
+					"-c",
+					"trap 'exit 0' TERM INT; sleep 120 & wait",
+				]),
+			);
 			expect(runOther.status).toBe(0);
 
 			const report = await cleanTestResources(
@@ -1144,9 +1148,9 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			// Different-worktree live container was NOT touched.
 			expect(await containerExists(otherWtContainer)).toBe(true);
 		} finally {
-			await teardownCleanContainer(otherWtContainer);
-			await teardownCleanProject(manualProject);
-			await teardownCleanProject(liveProject);
+			await removeAndUnregisterContainer(otherWtContainer);
+			await teardownCleanStack(manualStack);
+			await teardownCleanStack(liveStack);
 			rmSync(tempWt, { recursive: true, force: true });
 		}
 	}, 60_000);
@@ -1168,14 +1172,15 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect((await docker(["tag", currentImage, inUseTag])).status).toBe(0);
 
 			// Create a live-PID container referencing inUseTag so it counts as in-use.
-			registerTestContainer(holderContainer);
-			const created = await docker([
-				"create",
-				"--name",
-				holderContainer,
-				...testLabelArgs({ ownerPid: String(process.pid) }),
-				inUseTag,
-			]);
+			const created = await withRegisteredContainer(holderContainer, () =>
+				docker([
+					"create",
+					"--name",
+					holderContainer,
+					...testLabelArgs({ ownerPid: String(process.pid) }),
+					inUseTag,
+				]),
+			);
 			expect(created.status).toBe(0);
 
 			expect(await imageExists(unusedTag)).toBe(true);
@@ -1203,7 +1208,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 				expect(await imageExists("media-streaming-caddy:cloudflare")).toBe(true);
 			}
 		} finally {
-			await teardownCleanContainer(holderContainer);
+			await removeAndUnregisterContainer(holderContainer);
 			await docker(["rmi", inUseTag]);
 			await docker(["rmi", unusedTag]);
 		}

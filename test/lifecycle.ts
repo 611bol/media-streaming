@@ -3,23 +3,12 @@
 // current process.
 
 import { fileURLToPath } from "node:url";
-import { isNotFoundError, ROOT, runDockerStreams } from "./docker-utils";
+import { isNotFoundError, ROOT, runDocker, type SimpleDockerRunner } from "./docker-utils";
 import type { ReaperMessage } from "./reaper";
 
+export type { SimpleDockerRunner };
+
 const REAPER_SCRIPT = fileURLToPath(new URL("./reaper.ts", import.meta.url));
-
-export type SimpleDockerRunner = (
-	args: string[],
-	env?: Record<string, string | undefined>,
-) => Promise<{ output: string; status: number }>;
-
-async function defaultSimpleDocker(
-	args: string[],
-	env?: Record<string, string | undefined>,
-): Promise<{ output: string; status: number }> {
-	const { stdout, stderr, status } = await runDockerStreams(args, env);
-	return { output: stdout + stderr, status };
-}
 
 export interface ReaperHandle {
 	readonly pid: number;
@@ -115,7 +104,7 @@ export class TestLifecycle {
 
 	constructor(options: TestLifecycleOptions = {}) {
 		this.#spawnReaper = options.spawnReaper ?? (() => spawnDetachedReaper());
-		this.#runDocker = options.runDocker ?? defaultSimpleDocker;
+		this.#runDocker = options.runDocker ?? runDocker;
 		this.#signalTarget = options.signalTarget ?? process;
 		this.#exit = options.exit ?? ((code) => process.exit(code));
 	}
@@ -251,20 +240,12 @@ export class TestLifecycle {
 				const containers = Array.from(this.#containers);
 				if (containers.length > 0) {
 					await Promise.all(
-						containers.map(async (name) => {
-							try {
-								const res = await this.#runDocker(["rm", "-f", name]);
-								if (
-									(res.status === 0 || isNotFoundError(res.output, "container")) &&
-									!this.isContainerArmed(name)
-								) {
-									this.#containers.delete(name);
-									this.#reaper?.send({ op: "unregister-container", name });
-								}
-							} catch {
-								// Keep container registered with the reaper on error.
-							}
-						}),
+						containers.map((name) =>
+							removeAndUnregisterContainer(name, {
+								runDocker: this.#runDocker,
+								lifecycle: this,
+							}),
+						),
 					);
 				}
 				const stacks = Array.from(this.#stacks.values());
@@ -308,4 +289,117 @@ export function registerTestContainer(name: string): void {
 
 export function unregisterTestContainer(name: string): void {
 	defaultLifecycle.unregisterContainer(name);
+}
+
+export interface RemoveContainerOptions {
+	runDocker?: SimpleDockerRunner;
+	lifecycle?: TestLifecycle | null;
+	onRemoved?: (name: string) => void;
+	throwOnError?: boolean;
+}
+
+// Removes a container with `docker rm -f` and unregisters it from the lifecycle
+// ONLY when Docker confirms removal (`status === 0`) or absence ("No such
+// container"), while preserving keep-armed registrations if a signal arrived
+// while the container was being created.
+export async function removeAndUnregisterContainer(
+	name: string,
+	options: RemoveContainerOptions = {},
+): Promise<boolean> {
+	const execDocker = options.runDocker ?? runDocker;
+	const lifecycle = options.lifecycle === undefined ? defaultLifecycle : options.lifecycle;
+	try {
+		const res = await execDocker(["rm", "-f", name]);
+		if (res.status === 0 || isNotFoundError(res.output, "container")) {
+			if (!lifecycle?.isContainerArmed(name)) {
+				options.onRemoved?.(name);
+				lifecycle?.unregisterContainer(name);
+			}
+			return true;
+		}
+		if (options.throwOnError) {
+			throw new Error(`docker rm -f ${name} failed (status ${res.status}):\n${res.output}`);
+		}
+		return false;
+	} catch (err) {
+		if (options.throwOnError) throw err;
+		return false;
+	}
+}
+
+export interface WithRegisteredContainerOptions {
+	lifecycle?: TestLifecycle | null;
+	runDocker?: SimpleDockerRunner;
+	removeOnExit?: boolean;
+	onRegister?: (name: string) => void;
+	onRemoved?: (name: string) => void;
+}
+
+// Registers a container BEFORE creation and brackets `createFn` with
+// `beginContainerCreate` / `endContainerCreate` so any signal mid-`docker run`
+// keeps the reaper armed for its settle sweep. When `removeOnExit` is true, or
+// when `createFn` throws or finishes after teardown began, removes the
+// container via `removeAndUnregisterContainer`.
+export async function withRegisteredContainer<T>(
+	name: string,
+	createFn: () => Promise<T>,
+	options: WithRegisteredContainerOptions = {},
+): Promise<T> {
+	const lifecycle = options.lifecycle === undefined ? defaultLifecycle : options.lifecycle;
+	const execDocker = options.runDocker ?? runDocker;
+	options.onRegister?.(name);
+	lifecycle?.registerContainer(name);
+	lifecycle?.beginContainerCreate(name);
+	let removeNeeded = Boolean(options.removeOnExit);
+	try {
+		const result = await createFn();
+		if (lifecycle?.teardownStarted) {
+			removeNeeded = true;
+		}
+		return result;
+	} catch (err) {
+		removeNeeded = true;
+		throw err;
+	} finally {
+		if (removeNeeded) {
+			await removeAndUnregisterContainer(name, {
+				runDocker: execDocker,
+				lifecycle,
+				onRemoved: options.onRemoved,
+			});
+		}
+		lifecycle?.endContainerCreate(name);
+	}
+}
+
+export interface WithRegisteredStackOptions {
+	lifecycle?: TestLifecycle | null;
+}
+
+// Registers a Compose stack BEFORE creation and brackets `createFn` with
+// `beginStackCreate` / `endStackCreate` so any signal mid-`compose up` keeps
+// the stack armed on the reaper and cleans up if `createFn` finishes after
+// teardown began.
+export async function withRegisteredStack<T>(
+	stack: RegisteredStack,
+	createFn: () => Promise<T>,
+	options: WithRegisteredStackOptions = {},
+): Promise<T> {
+	const lifecycle = options.lifecycle === undefined ? defaultLifecycle : options.lifecycle;
+	lifecycle?.registerStack(stack);
+	lifecycle?.beginStackCreate(stack.project);
+	try {
+		const result = await createFn();
+		if (lifecycle?.teardownStarted) {
+			await stack.down().catch(() => {});
+		}
+		return result;
+	} catch (err) {
+		if (lifecycle?.teardownStarted) {
+			await stack.down().catch(() => {});
+		}
+		throw err;
+	} finally {
+		lifecycle?.endStackCreate(stack.project);
+	}
 }

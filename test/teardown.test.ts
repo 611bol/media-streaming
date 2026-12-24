@@ -14,11 +14,13 @@ import {
 	nonEmptyLines,
 	pollUntil,
 	prepareStack,
+	removeAndUnregisterContainer,
 	ROOT,
 	TEST_LABEL_KEY,
 	TEST_OWNER_PID_LABEL,
 	testCaddyImage,
 	TestLifecycle,
+	withRegisteredContainer,
 	type ReaperHandle,
 } from "./helpers";
 import {
@@ -71,18 +73,21 @@ describe("reaper protocol and state", () => {
 		expect(parseReaperMessage(JSON.stringify({ op: "unknown" }))).toBeNull();
 	});
 
-	test("reapState does zero Docker work when all resources were cleanly unregistered", async () => {
+	test("reapState does zero Docker work and zero settle delay when all resources were cleanly unregistered", async () => {
 		const state = createReaperState();
 		const calls: string[][] = [];
+		const startedAt = Date.now();
 		await reapState(state, {
 			ownerPid: 999999,
 			isPidAlive: () => false,
+			settleDelaysMs: [5_000],
 			runDocker: async (args) => {
 				calls.push(args);
 				return { stdout: "", stderr: "", status: 0 };
 			},
 		});
 		expect(calls).toEqual([]);
+		expect(Date.now() - startedAt).toBeLessThan(200);
 	});
 
 	test("reapState removes containers before Compose down, sweeps only the dead owner PID, and never deletes images", async () => {
@@ -102,6 +107,7 @@ describe("reaper protocol and state", () => {
 		await reapState(state, {
 			ownerPid: 4242,
 			isPidAlive: () => false,
+			settleDelaysMs: [],
 			runDocker: async (args, env) => {
 				calls.push({ args, env });
 				if (args[0] === "ps") return { stdout: "orphan-cid\n", stderr: "", status: 0 };
@@ -145,6 +151,58 @@ describe("reaper protocol and state", () => {
 			expect(call.args[0]).not.toBe("rmi");
 			expect(call.args[0]).not.toBe("image");
 		}
+	});
+
+	test("R1: reapState runs settle passes to catch late-arriving containers and project resources created asynchronously by Docker", async () => {
+		const state = createReaperState();
+		applyReaperMessage(state, {
+			op: "register-stack",
+			project: "ms-test-late-4242-1",
+			composeArgs: ["compose", "-p", "ms-test-late-4242-1"],
+			env: { TEST_OWNER_PID: "4242" },
+		});
+		applyReaperMessage(state, {
+			op: "register-container",
+			name: "ms-test-late-4242-standalone",
+		});
+
+		const calls: string[][] = [];
+		let projectPsCalls = 0;
+		let pidPsCalls = 0;
+		await reapState(state, {
+			ownerPid: 4242,
+			isPidAlive: () => false,
+			settleDelaysMs: [10, 10],
+			runDocker: async (args) => {
+				calls.push(args);
+				if (args[0] === "ps" && args.includes("label=com.docker.compose.project=ms-test-late-4242-1")) {
+					projectPsCalls += 1;
+					// Late project container appears only on the 2nd settle pass.
+					return { stdout: projectPsCalls === 2 ? "late-proj-cid\n" : "", stderr: "", status: 0 };
+				}
+				if (args[0] === "ps" && args.includes("label=mediastreaming.test.pid=4242")) {
+					pidPsCalls += 1;
+					// Late PID-labeled container appears on the 1st settle pass (2nd overall ps call).
+					return { stdout: pidPsCalls === 2 ? "late-pid-cid\n" : "", stderr: "", status: 0 };
+				}
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		// Registered container `rm -f` runs on immediate pass + both settle passes (3 times).
+		const standaloneRmCalls = calls.filter(
+			(args) => args[0] === "rm" && args.includes("ms-test-late-4242-standalone"),
+		);
+		expect(standaloneRmCalls).toHaveLength(3);
+
+		// `compose down` ran on immediate pass AND again on settle pass 2 when late-proj-cid appeared (not on settle pass 1).
+		const downCalls = calls.filter(
+			(args) => args[0] === "compose" && args.includes("ms-test-late-4242-1") && args.includes("down"),
+		);
+		expect(downCalls).toHaveLength(2);
+
+		// Late PID-labeled container was caught and force-removed during the settle sweep.
+		expect(calls.some((args) => args[0] === "rm" && args.includes("late-pid-cid"))).toBe(true);
 	});
 });
 
@@ -591,6 +649,80 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(lastInstance.messages.some((m) => m.op === "unregister-container" && m.name === res2.name)).toBe(false);
 		expect(lastInstance.closed).toBe(false);
 	});
+
+	test("R2: withRegisteredContainer brackets creation and keeps reaper armed on SIGINT, while removeAndUnregisterContainer unregisters only when gone", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const rmCalls: string[][] = [];
+		let resolveExit!: () => void;
+		const exited = new Promise<void>((r) => {
+			resolveExit = r;
+		});
+		let runStarted!: () => void;
+		const inFlight = new Promise<void>((r) => {
+			runStarted = r;
+		});
+		let releaseRun!: () => void;
+
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			runDocker: async (args) => {
+				if (args[0] === "rm") rmCalls.push(args);
+				return { output: "", status: 0 };
+			},
+			exit: () => resolveExit(),
+		});
+
+		// Case 1: removeAndUnregisterContainer keeps registered on failure, unregisters on No such container.
+		lifecycle.registerContainer("ms-test-helper-rm");
+		const failedRm = await removeAndUnregisterContainer("ms-test-helper-rm", {
+			lifecycle,
+			runDocker: async () => ({ output: "daemon busy", status: 1 }),
+		});
+		expect(failedRm).toBe(false);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container")).toBe(false);
+
+		const notFoundRm = await removeAndUnregisterContainer("ms-test-helper-rm", {
+			lifecycle,
+			runDocker: async () => ({ output: "Error response from daemon: No such container: ms-test-helper-rm", status: 1 }),
+		});
+		expect(notFoundRm).toBe(true);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container" && m.name === "ms-test-helper-rm")).toBe(true);
+		expect(instances[0]?.closed).toBe(true);
+
+		// Case 2: SIGINT mid-withRegisteredContainer keeps the container armed on the reaper.
+		const pending = withRegisteredContainer(
+			"ms-test-standalone-inflight",
+			async () => {
+				runStarted();
+				await new Promise<void>((r) => {
+					releaseRun = r;
+				});
+			},
+			{
+				lifecycle,
+				removeOnExit: true,
+				runDocker: async (args) => {
+					if (args[0] === "rm") rmCalls.push(args);
+					return { output: "", status: 0 };
+				},
+			},
+		);
+		await inFlight;
+		signals.emit("SIGINT");
+		await exited;
+
+		const reaper = instances[1]!;
+		expect(reaper.messages.some((m) => m.op === "register-container" && m.name === "ms-test-standalone-inflight")).toBe(true);
+		expect(reaper.messages.some((m) => m.op === "unregister-container" && m.name === "ms-test-standalone-inflight")).toBe(false);
+		expect(reaper.closed).toBe(false);
+
+		releaseRun();
+		await pending;
+		expect(reaper.messages.some((m) => m.op === "unregister-container" && m.name === "ms-test-standalone-inflight")).toBe(false);
+		expect(reaper.closed).toBe(false);
+	});
 });
 
 interface ChildRunInfo {
@@ -661,10 +793,10 @@ import {
 	defaultLifecycle,
 	docker,
 	mediamtxImage,
-	registerTestContainer,
+	removeAndUnregisterContainer,
 	testLabelArgs,
 	uniqueContainerName,
-	unregisterTestContainer,
+	withRegisteredContainer,
 } from "./test/helpers.ts";
 
 const stack = createTestStack();
@@ -681,20 +813,21 @@ if (helper.status !== 0) {
 }
 
 const standalone = uniqueContainerName("teardown-standalone");
-registerTestContainer(standalone);
-const standaloneStart = await docker([
-	"run",
-	"-d",
-	"--rm",
-	"--name",
-	standalone,
-	...testLabelArgs(),
-	"--entrypoint",
-	"sh",
-	image,
-	"-c",
-	"sleep 300",
-]);
+const standaloneStart = await withRegisteredContainer(standalone, () =>
+	docker([
+		"run",
+		"-d",
+		"--rm",
+		"--name",
+		standalone,
+		...testLabelArgs(),
+		"--entrypoint",
+		"sh",
+		image,
+		"-c",
+		"sleep 300",
+	]),
+);
 if (standaloneStart.status !== 0) {
 	throw new Error("failed to start standalone container: " + standaloneStart.output);
 }
@@ -709,8 +842,7 @@ const info = {
 };
 
 if (${JSON.stringify(mode)} === "clean-exit") {
-	await docker(["rm", "-f", standalone]);
-	unregisterTestContainer(standalone);
+	await removeAndUnregisterContainer(standalone);
 	await stack.down();
 	console.log("READY:" + JSON.stringify(info));
 	process.exit(0);

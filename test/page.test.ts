@@ -368,6 +368,12 @@ test(
 		try {
 			await openBroadcastPage(view);
 
+			await waitFor(
+				view,
+				"document.querySelectorAll('#input option').length > 0",
+				15000,
+				"the audio input dropdown to be populated",
+			);
 			const inputCount = await view.evaluate<number>("document.querySelectorAll('#input option').length");
 			expect(inputCount).toBeGreaterThanOrEqual(1);
 

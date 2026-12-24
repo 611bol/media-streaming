@@ -21,10 +21,20 @@ export interface DockerStreamResult {
 	status: number;
 }
 
+export interface DockerOutputResult {
+	output: string;
+	status: number;
+}
+
 export type DockerRunner = (
 	args: string[],
 	env?: Record<string, string | undefined>,
 ) => Promise<DockerStreamResult>;
+
+export type SimpleDockerRunner = (
+	args: string[],
+	env?: Record<string, string | undefined>,
+) => Promise<DockerOutputResult>;
 
 export function pidIsAlive(pid: number): boolean {
 	try {
@@ -46,7 +56,9 @@ export function isNotFoundError(
 	text: string,
 	resource: "container" | "network" | "volume" | "image",
 ): boolean {
-	return new RegExp(`no such ${resource}`, "i").test(text);
+	if (new RegExp(`no such ${resource}`, "i").test(text)) return true;
+	if (resource === "network" && /network .* not found/i.test(text)) return true;
+	return false;
 }
 
 // Short deterministic hash of a worktree's absolute path, used to namespace
@@ -81,4 +93,13 @@ export function runDockerStreams(
 	cwd: string = ROOT,
 ): Promise<DockerStreamResult> {
 	return runStreams("docker", args, env, cwd);
+}
+
+export async function runDocker(
+	args: string[],
+	env?: Record<string, string | undefined>,
+	cwd: string = ROOT,
+): Promise<DockerOutputResult> {
+	const { stdout, stderr, status } = await runDockerStreams(args, env, cwd);
+	return { output: stdout + stderr, status };
 }

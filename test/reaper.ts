@@ -1,6 +1,6 @@
 // Detached pipe-watching Docker reaper for test processes (#60).
 //
-// Spawned lazily by TestLifecycle in test/helpers.ts with `detached: true`
+// Spawned lazily by TestLifecycle in test/lifecycle.ts with `detached: true`
 // and `stdin: "pipe"`. The parent streams NDJSON register/unregister messages
 // over stdin. On clean teardown all resources are unregistered before stdin
 // closes, so the reaper sees EOF with empty sets and exits immediately with
@@ -127,24 +127,51 @@ export function applyReaperMessage(state: ReaperState, msg: ReaperMessage): void
 	}
 }
 
-export type ReaperDockerRunner = DockerRunner;
+export const DEFAULT_SETTLE_DELAYS_MS: readonly number[] = [400, 1000, 1500];
 
 export interface ReapOptions {
 	ownerPid: number | null;
 	cwd?: string;
-	runDocker?: ReaperDockerRunner;
+	runDocker?: DockerRunner;
 	isPidAlive?: (pid: number) => boolean;
 	waitOwnerExitMs?: number;
+	settleDelaysMs?: readonly number[];
+}
+
+function buildStackEnv(stack: ReaperStackRegistration): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [k, v] of Object.entries(process.env)) {
+		if (v !== undefined) env[k] = v;
+	}
+	for (const [k, v] of Object.entries(stack.env)) {
+		env[k] = v;
+	}
+	return env;
+}
+
+async function projectHasResources(project: string, execDocker: DockerRunner): Promise<boolean> {
+	const filter = `label=com.docker.compose.project=${project}`;
+	const [ps, nets, vols] = await Promise.all([
+		execDocker(["ps", "-aq", "--filter", filter]),
+		execDocker(["network", "ls", "-q", "--filter", filter]),
+		execDocker(["volume", "ls", "-q", "--filter", filter]),
+	]);
+	return (
+		nonEmptyLines(ps.stdout).length > 0 ||
+		nonEmptyLines(nets.stdout).length > 0 ||
+		nonEmptyLines(vols.stdout).length > 0
+	);
 }
 
 export async function reapState(state: ReaperState, options: ReapOptions): Promise<void> {
 	if (state.stacks.size === 0 && state.containers.size === 0) return;
 
 	const cwd = options.cwd ?? DEFAULT_ROOT;
-	const execDocker: ReaperDockerRunner =
+	const execDocker: DockerRunner =
 		options.runDocker ?? ((args, env) => runDockerStreams(args, env, cwd));
 	const checkAlive = options.isPidAlive ?? pidIsAlive;
 	const waitOwnerExitMs = options.waitOwnerExitMs ?? 2000;
+	const settleDelaysMs = options.settleDelaysMs ?? DEFAULT_SETTLE_DELAYS_MS;
 
 	// If stdin closed right before the kernel finished reaping ownerPid, wait
 	// briefly for the dead process to disappear before sweeping by PID.
@@ -155,29 +182,8 @@ export async function reapState(state: ReaperState, options: ReapOptions): Promi
 		}
 	}
 
-	// 1. Remove registered helper/standalone containers FIRST so any container
-	//    attached to a Compose stack's network is detached before `compose down`.
-	const containers = Array.from(state.containers);
-	if (containers.length > 0) {
-		await execDocker(["rm", "-f", ...containers]);
-	}
-
-	// 2. Tear down every registered Compose project with `-v --remove-orphans`
-	//    (never `--rmi`, so the content-hashed test Caddy image is preserved).
-	for (const stack of state.stacks.values()) {
-		const env: Record<string, string> = {};
-		for (const [k, v] of Object.entries(process.env)) {
-			if (v !== undefined) env[k] = v;
-		}
-		for (const [k, v] of Object.entries(stack.env)) {
-			env[k] = v;
-		}
-		await execDocker([...stack.composeArgs, "down", "-v", "--remove-orphans"], env);
-	}
-
-	// 3. Belt-and-suspenders sweep scoped strictly to this dead owner PID's
-	//    labeled containers, networks, and volumes (never images, never other PIDs).
-	if (options.ownerPid !== null && !checkAlive(options.ownerPid)) {
+	const sweepDeadOwnerPid = async (): Promise<void> => {
+		if (options.ownerPid === null || checkAlive(options.ownerPid)) return;
 		const pidFilter = `label=${OWNER_PID_LABEL_KEY}=${options.ownerPid}`;
 
 		const leftoverContainers = await execDocker([
@@ -220,6 +226,44 @@ export async function reapState(state: ReaperState, options: ReapOptions): Promi
 		if (volumeNames.length > 0) {
 			await execDocker(["volume", "rm", "-f", ...volumeNames]);
 		}
+	};
+
+	// 1. Remove registered helper/standalone containers FIRST so any container
+	//    attached to a Compose stack's network is detached before `compose down`.
+	const containers = Array.from(state.containers);
+	if (containers.length > 0) {
+		await execDocker(["rm", "-f", ...containers]);
+	}
+
+	// 2. Tear down every registered Compose project with `-v --remove-orphans`
+	//    (never `--rmi`, so the content-hashed test Caddy image is preserved).
+	for (const stack of state.stacks.values()) {
+		await execDocker([...stack.composeArgs, "down", "-v", "--remove-orphans"], buildStackEnv(stack));
+	}
+
+	// 3. Belt-and-suspenders sweep scoped strictly to this dead owner PID's
+	//    labeled containers, networks, and volumes (never images, never other PIDs).
+	await sweepDeadOwnerPid();
+
+	// 4. Brief settle sweep: if the owner died mid-`docker run` or mid-`compose up`,
+	//    the Docker daemon may finish creating a container asynchronously after
+	//    the initial pass. Re-check and clean any late-arriving resources.
+	for (const delayMs of settleDelaysMs) {
+		if (delayMs > 0) {
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		}
+		if (containers.length > 0) {
+			await execDocker(["rm", "-f", ...containers]);
+		}
+		for (const stack of state.stacks.values()) {
+			if (await projectHasResources(stack.project, execDocker)) {
+				await execDocker(
+					[...stack.composeArgs, "down", "-v", "--remove-orphans"],
+					buildStackEnv(stack),
+				);
+			}
+		}
+		await sweepDeadOwnerPid();
 	}
 }
 

@@ -34,9 +34,7 @@ export interface ParsedCleanArgs extends CleanOptions {
 	help: boolean;
 }
 
-export type DockerResult = DockerStreamResult;
-
-export type RunDocker = (args: string[]) => Promise<DockerResult>;
+export type RunDocker = (args: string[]) => Promise<DockerStreamResult>;
 
 // Internal test-only scope filter used by test/clean.test.ts so real-Docker
 // integration tests never inspect, reap, or prune resources outside their own
@@ -165,8 +163,6 @@ export function parseCleanArgs(argv: string[]): ParsedCleanArgs {
 
 	return { help, worktree, all, images };
 }
-
-export const defaultIsPidAlive = pidIsAlive;
 
 export function defaultNormalizePath(rawPath: string): string {
 	const trimmed = rawPath.trim();
@@ -340,7 +336,7 @@ export async function cleanTestResources(
 	deps: CleanDeps = {},
 ): Promise<CleanReport> {
 	const runDocker: RunDocker = deps.runDocker ?? ((args) => runDockerStreams(args));
-	const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
+	const isPidAlive = deps.isPidAlive ?? pidIsAlive;
 	const normalize = deps.normalizePath ?? defaultNormalizePath;
 	const currentWorktree = normalize(deps.currentWorktree ?? ROOT);
 	const scope = deps.scope;

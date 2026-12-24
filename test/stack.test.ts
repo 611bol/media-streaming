@@ -21,6 +21,7 @@ import {
   docker,
   fetchWithTimeout,
   mediamtxImage,
+  nonEmptyLines,
   pollUntil,
   prepareStack,
   ROOT,
@@ -610,14 +611,14 @@ describe("the transcode recovers from a fault", () => {
     let faultLog: string;
 
     beforeAll(async () => {
-      // What the encoding was serving before the fault, and where the log
-      // had got to.
-      const beforeFault = await newestSegment(`${stack.listenUrl}/hls/${AAC}`);
+      // Where the log had got to, and what the encoding was serving right
+      // before the fault. Reading the playlist immediately before pkill both
+      // prevents a stale baseline when `docker compose logs` is slow under load
+      // and leaves an HLS session attached on this encoding.
       const logsBefore = await stack.compose(["logs", "--no-color", "mediamtx"]);
-      const logLinesBefore = logsBefore.output.split("\n").length;
+      const logLinesBefore = nonEmptyLines(logsBefore.output).length;
+      const beforeFault = await newestSegment(`${stack.listenUrl}/hls/${AAC}`);
 
-      // The reads above left an HLS session on this encoding, which is what
-      // "attached" means here.
       await stack.compose(["exec", "-T", "mediamtx", "pkill", "-f", AAC]);
       const killedAt = Date.now();
 
@@ -626,10 +627,14 @@ describe("the transcode recovers from a fault", () => {
         console.log(`     | recovered in ${Math.round((Date.now() - killedAt) / 1000)}s`);
       }
 
-      const logsAfter = await stack.compose(["logs", "--no-color", "mediamtx"]);
-      const newLines = logsAfter.output.split("\n").slice(logLinesBefore);
-      faultLog = newLines.filter((l) => l.includes("command exited")).join("\n");
-    }, (RECOVERY_WINDOW + 20) * 1000);
+      faultLog = "";
+      await pollUntil(5, async () => {
+        const logsAfter = await stack.compose(["logs", "--no-color", "mediamtx"]);
+        const newLines = nonEmptyLines(logsAfter.output).slice(logLinesBefore);
+        faultLog = newLines.filter((l) => l.includes("command exited")).join("\n");
+        return faultLog.includes(`[path ${CHANNEL}]`);
+      });
+    }, (RECOVERY_WINDOW + 25) * 1000);
 
     test("killing the transcode: the AAC encoding serves audio again, with nobody intervening", () => {
       expect(recovered).toBe(true);

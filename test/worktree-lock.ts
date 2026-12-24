@@ -3,7 +3,7 @@
 // `certs/`) across concurrent test processes in the same worktree.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pidIsAlive, worktreeHash } from "./docker-utils";
@@ -13,6 +13,7 @@ export interface WorktreeLockOptions {
 	isPidAlive?: (pid: number) => boolean;
 	now?: () => number;
 	staleGraceMs?: number;
+	reclaimStaleMs?: number;
 	pollMs?: number;
 }
 
@@ -22,7 +23,6 @@ interface LockOwner {
 }
 
 function readLockOwner(ownerFile: string): LockOwner | null {
-	if (!existsSync(ownerFile)) return null;
 	try {
 		const raw = readFileSync(ownerFile, "utf8").trim();
 		const parsed = JSON.parse(raw) as unknown;
@@ -46,6 +46,128 @@ function readLockOwner(ownerFile: string): LockOwner | null {
 	}
 }
 
+function writeLockOwnerAtomic(dir: string, ownerFile: string, token: string): void {
+	const tmpFile = join(dir, `owner.${process.pid}.${token}.tmp`);
+	try {
+		writeFileSync(tmpFile, JSON.stringify({ pid: process.pid, token }));
+		renameSync(tmpFile, ownerFile);
+	} catch (err) {
+		try {
+			rmSync(tmpFile, { force: true });
+		} catch {
+			// Ignore temp cleanup errors.
+		}
+		throw err;
+	}
+}
+
+function isTransientLockRaceError(err: unknown): boolean {
+	const code = (err as NodeJS.ErrnoException | null)?.code;
+	return code === "ENOENT" || code === "EINVAL" || code === "ENOTDIR";
+}
+
+// Reclaims a stale lock directory only while holding an exclusive sibling
+// `${lockDir}.reclaim` directory, re-reading `owner.json` inside that lock so
+// two contenders can never both decide to remove `lockDir` and delete a new
+// winner's freshly acquired lock.
+function tryReclaimStaleLock(params: {
+	lockDir: string;
+	reclaimDir: string;
+	ownerFile: string;
+	checkAlive: (pid: number) => boolean;
+	now: () => number;
+	staleGraceMs: number;
+	reclaimStaleMs: number;
+}): boolean {
+	const { lockDir, reclaimDir, ownerFile, checkAlive, now, staleGraceMs, reclaimStaleMs } = params;
+
+	let initialStat;
+	try {
+		initialStat = statSync(lockDir);
+	} catch {
+		return true; // Lock disappeared concurrently; retry acquire immediately.
+	}
+	if (now() - initialStat.mtimeMs <= staleGraceMs) {
+		return false;
+	}
+
+	const reclaimOwnerFile = join(reclaimDir, "owner.json");
+	const reclaimToken = randomUUID();
+	let reclaimAcquired = false;
+	try {
+		mkdirSync(reclaimDir);
+		reclaimAcquired = true;
+		writeLockOwnerAtomic(reclaimDir, reclaimOwnerFile, reclaimToken);
+	} catch (err) {
+		if (reclaimAcquired) {
+			try {
+				const current = readLockOwner(reclaimOwnerFile);
+				if (current === null || current.token === reclaimToken) {
+					rmSync(reclaimDir, { recursive: true, force: true });
+				}
+			} catch {
+				// Ignore cleanup race.
+			}
+			return false;
+		}
+		if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+			// If a process died while holding `.reclaim` past reclaimStaleMs, remove it.
+			try {
+				const reclaimAgeMs = now() - statSync(reclaimDir).mtimeMs;
+				if (reclaimAgeMs > reclaimStaleMs) {
+					const reclaimOwner = readLockOwner(reclaimOwnerFile);
+					if (reclaimOwner === null || !checkAlive(reclaimOwner.pid)) {
+						rmSync(reclaimDir, { recursive: true, force: true });
+					}
+				}
+			} catch {
+				// Disappeared concurrently.
+			}
+		}
+		return false;
+	}
+
+	try {
+		// Re-stat and re-read owner.json INSIDE the exclusive reclaim lock.
+		let lockStat;
+		try {
+			lockStat = statSync(lockDir);
+		} catch {
+			return true;
+		}
+		const ageMs = now() - lockStat.mtimeMs;
+		if (ageMs <= staleGraceMs) {
+			return false;
+		}
+		const owner = readLockOwner(ownerFile);
+		if (owner !== null) {
+			if (!checkAlive(owner.pid)) {
+				rmSync(lockDir, { recursive: true, force: true });
+				return true;
+			}
+			return false;
+		}
+		if (ageMs > reclaimStaleMs) {
+			// Lock directory exists past grace period without a valid owner
+			// record (e.g. holder died between mkdirSync and atomic renameSync).
+			rmSync(lockDir, { recursive: true, force: true });
+			return true;
+		}
+		return false;
+	} catch {
+		return false;
+	} finally {
+		try {
+			const current = readLockOwner(reclaimOwnerFile);
+			if (current === null || current.token === reclaimToken) {
+				rmSync(reclaimDir, { recursive: true, force: true });
+			}
+		} catch {
+			// Ignore if already removed.
+		}
+	}
+}
+
 export async function withWorktreeLock<T>(
 	name: string,
 	fn: () => Promise<T>,
@@ -57,44 +179,67 @@ export async function withWorktreeLock<T>(
 	const checkAlive = options.isPidAlive ?? pidIsAlive;
 	const now = options.now ?? (() => Date.now());
 	const staleGraceMs = options.staleGraceMs ?? 500;
+	const reclaimStaleMs = options.reclaimStaleMs ?? 5_000;
 	const pollMs = options.pollMs ?? 50;
 
 	const lockDir = join(lockRoot, `ms-test-lock-${worktreeHash()}-${safeName}`);
+	const reclaimDir = `${lockDir}.reclaim`;
 	const ownerFile = join(lockDir, "owner.json");
 	const token = randomUUID();
 	const deadline = now() + timeoutMs;
 
 	while (true) {
+		let acquired = false;
 		try {
 			mkdirSync(lockDir);
-			writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token }));
+			acquired = true;
+			writeLockOwnerAtomic(lockDir, ownerFile, token);
 			break;
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-			// Reclaim locks left behind by a crashed/SIGKILL'd holder, but never
-			// steal a lock whose holder PID is still alive.
-			try {
-				const ageMs = now() - statSync(lockDir).mtimeMs;
-				if (ageMs > staleGraceMs) {
-					const owner = readLockOwner(ownerFile);
-					if (owner !== null) {
-						if (!checkAlive(owner.pid)) {
-							rmSync(lockDir, { recursive: true, force: true });
-							continue;
-						}
-					} else if (ageMs > 5_000) {
-						// Lock directory exists past grace period without a valid owner
-						// record (e.g. holder died between mkdirSync and writeFileSync).
+			if (acquired) {
+				try {
+					const current = readLockOwner(ownerFile);
+					if (current === null || current.token === token) {
 						rmSync(lockDir, { recursive: true, force: true });
-						continue;
 					}
+				} catch {
+					// Already gone.
 				}
-			} catch {
-				// Lock disappeared between EEXIST and stat; retry immediately.
-				continue;
+				if (isTransientLockRaceError(err)) {
+					if (now() >= deadline) {
+						throw new Error(`timed out waiting for worktree lock ${lockDir}`);
+					}
+					await new Promise((resolve) => setTimeout(resolve, pollMs));
+					continue;
+				}
+				throw err;
 			}
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "EEXIST") {
+				if (isTransientLockRaceError(err) && existsSync(lockRoot)) {
+					if (now() >= deadline) {
+						throw new Error(`timed out waiting for worktree lock ${lockDir}`);
+					}
+					await new Promise((resolve) => setTimeout(resolve, pollMs));
+					continue;
+				}
+				throw err;
+			}
+
+			const reclaimed = tryReclaimStaleLock({
+				lockDir,
+				reclaimDir,
+				ownerFile,
+				checkAlive,
+				now,
+				staleGraceMs,
+				reclaimStaleMs,
+			});
 			if (now() >= deadline) {
 				throw new Error(`timed out waiting for worktree lock ${lockDir}`);
+			}
+			if (reclaimed) {
+				continue;
 			}
 			await new Promise((resolve) => setTimeout(resolve, pollMs));
 		}
@@ -104,9 +249,13 @@ export async function withWorktreeLock<T>(
 		return await fn();
 	} finally {
 		// Only remove the lock directory if our own token is still the owner.
-		const currentOwner = readLockOwner(ownerFile);
-		if (currentOwner?.token === token) {
-			rmSync(lockDir, { recursive: true, force: true });
+		try {
+			const currentOwner = readLockOwner(ownerFile);
+			if (currentOwner?.token === token) {
+				rmSync(lockDir, { recursive: true, force: true });
+			}
+		} catch {
+			// Lock was already removed or cannot be inspected.
 		}
 	}
 }

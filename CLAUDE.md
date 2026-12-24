@@ -192,10 +192,11 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   browser globals on `globalThis`, not because of Docker contention.
 - **Test teardown is interrupt-safe (`SIGINT`/`SIGTERM`) and crash-safe (`SIGKILL` / agent
   abort), via in-process signal handlers and a detached pipe-watching reaper.**
-  `TestLifecycle` in `test/helpers.ts` tracks every active `TestStack` and standalone test
-  container (`registerTestContainer()` / `unregisterTestContainer()`, used by
-  `test/config.test.ts` as well as `TestStack.up()`, `down()`, `trackContainer()`, and
-  `runContainer()`). On the first active resource, it installs idempotent `SIGINT` and
+  `TestLifecycle` in `test/lifecycle.ts` tracks every active `TestStack` and standalone test
+  container (`withRegisteredContainer()`, `withRegisteredStack()`, and
+  `removeAndUnregisterContainer()`, re-exported from `test/helpers.ts` and used by
+  `test/config.test.ts` and `test/clean.test.ts` as well as `TestStack.up()`, `down()`,
+  `trackContainer()`, and `runContainer()`). On the first active resource, it installs idempotent `SIGINT` and
   `SIGTERM` handlers (which tear down every active container and Compose stack before
   exiting with `130` / `143`) and lazily spawns a lightweight detached reaper process
   (`test/reaper.ts`, `detached: true`, `unref()`ed) fed with flushed NDJSON
