@@ -166,31 +166,7 @@ async function hostCanReachRtsp(): Promise<boolean> {
 }
 
 async function publishTone(role: string, channel: string, seconds: number): Promise<void> {
-  await stack.runContainer(
-    role,
-    [
-      "--entrypoint",
-      "ffmpeg",
-      FFMPEG_IMAGE,
-      "-re",
-      "-f",
-      "lavfi",
-      "-i",
-      "sine=frequency=440:sample_rate=48000",
-      "-ac",
-      "2",
-      "-c:a",
-      "libopus",
-      "-b:a",
-      "32k",
-      "-t",
-      String(seconds),
-      "-f",
-      "whip",
-      `http://mediamtx:8889/${channel}/whip`,
-    ],
-    { detach: true, removeOnExit: true, attachNetwork: true },
-  );
+  await stack.startTestTone(role, channel, seconds);
 }
 
 async function bodyOf(url: string, timeoutMs: number): Promise<string> {

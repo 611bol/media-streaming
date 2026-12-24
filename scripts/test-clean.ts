@@ -9,15 +9,20 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-	dockerStreams,
+	type DockerStreamResult,
+	isNotFoundError,
+	nonEmptyLines,
+	pidIsAlive,
 	ROOT,
+	runDockerStreams,
 	TEST_CADDY_IMAGE_PREFIX,
+	TEST_LABEL_FILTER,
 	TEST_LABEL_KEY,
 	TEST_LABEL_VALUE,
 	TEST_OWNER_PID_LABEL,
 	TEST_WORKTREE_LABEL,
-	testCaddyImage,
-} from "../test/helpers";
+} from "../test/docker-utils";
+import { testCaddyImage } from "../test/helpers";
 
 export interface CleanOptions {
 	worktree: boolean;
@@ -29,13 +34,18 @@ export interface ParsedCleanArgs extends CleanOptions {
 	help: boolean;
 }
 
-export interface DockerResult {
-	stdout: string;
-	stderr: string;
-	status: number;
-}
+export type DockerResult = DockerStreamResult;
 
 export type RunDocker = (args: string[]) => Promise<DockerResult>;
+
+// Internal test-only scope filter used by test/clean.test.ts so real-Docker
+// integration tests never inspect, reap, or prune resources outside their own
+// unique per-test prefix (not exposed as a public CLI flag).
+export interface CleanScope {
+	projectPrefix?: string;
+	containerPrefix?: string;
+	imagePrefix?: string;
+}
 
 export interface CleanDeps {
 	runDocker?: RunDocker;
@@ -43,6 +53,7 @@ export interface CleanDeps {
 	currentWorktree?: string;
 	currentCaddyImage?: string;
 	normalizePath?: (path: string) => string;
+	scope?: CleanScope;
 }
 
 export interface CleanReport {
@@ -54,6 +65,7 @@ export interface CleanReport {
 	skippedProjects: string[];
 	skippedContainers: string[];
 	skippedImages: string[];
+	warnings: string[];
 	errors: string[];
 }
 
@@ -67,19 +79,15 @@ interface ContainerInfo {
 	ownerPid: string;
 }
 
-interface NetworkInfo {
-	id: string;
+interface LabeledResourceInfo {
 	name: string;
 	project: string;
 	worktree: string;
 	ownerPid: string;
 }
 
-interface VolumeInfo {
-	name: string;
-	project: string;
-	worktree: string;
-	ownerPid: string;
+interface TestLabelProbe {
+	testLabel: string;
 }
 
 interface ImageInfo {
@@ -88,7 +96,6 @@ interface ImageInfo {
 	tag: string;
 }
 
-const TEST_LABEL_FILTER = `label=${TEST_LABEL_KEY}=${TEST_LABEL_VALUE}`;
 const CADDY_IMAGE_REPO = "media-streaming-caddy";
 const PRODUCTION_CADDY_IMAGE = `${CADDY_IMAGE_REPO}:cloudflare`;
 
@@ -111,6 +118,8 @@ const VOLUME_FORMAT =
 	`"worktree":{{json (.Label "${TEST_WORKTREE_LABEL}")}},` +
 	`"ownerPid":{{json (.Label "${TEST_OWNER_PID_LABEL}")}}}`;
 
+const TEST_LABEL_PROBE_FORMAT = `{"testLabel":{{json (.Label "${TEST_LABEL_KEY}")}}}`;
+
 const IMAGE_FORMAT = `{"id":{{json .ID}},"repository":{{json .Repository}},"tag":{{json .Tag}}}`;
 
 export const USAGE = [
@@ -119,7 +128,7 @@ export const USAGE = [
 	"  (default)   Reap mediastreaming.test=true stacks and containers whose owner PID is dead.",
 	"              Leaves live automated runs and manual test-overlay stacks untouched.",
 	"  --worktree  Also tear down all labeled test stacks and containers belonging to this worktree,",
-	"              including manual docker compose ... -f test/docker-compose.test.yml runs.",
+	"              including manual docker compose -p mediastreaming-test ... runs.",
 	"  --all       Tear down every mediastreaming.test=true stack, container, network, and volume",
 	"              across all worktrees regardless of owner PID.",
 	"  --images    Prune unused media-streaming-caddy:test-* image tags not referenced by any",
@@ -157,14 +166,7 @@ export function parseCleanArgs(argv: string[]): ParsedCleanArgs {
 	return { help, worktree, all, images };
 }
 
-export function defaultIsPidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
+export const defaultIsPidAlive = pidIsAlive;
 
 export function defaultNormalizePath(rawPath: string): string {
 	const trimmed = rawPath.trim();
@@ -185,11 +187,7 @@ function parseOwnerPid(raw: string): number | null {
 }
 
 function parseJsonLines<T>(stdout: string): T[] {
-	return stdout
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0)
-		.map((line) => JSON.parse(line) as T);
+	return nonEmptyLines(stdout).map((line) => JSON.parse(line) as T);
 }
 
 function isImageReferencedByContainer(
@@ -214,17 +212,123 @@ function isImageReferencedByContainer(
 	return false;
 }
 
+// Verifies that EVERY container, network, and volume belonging to a Compose
+// project carries `mediastreaming.test=true`. Running `compose down -v` on a
+// mixed project (for example a manual overlay accidentally launched under the
+// default `media-streaming` project name alongside production) would delete
+// production containers and Let's Encrypt's `caddy_data` volume.
+async function checkProjectTestOnly(
+	project: string,
+	runDocker: RunDocker,
+): Promise<{ safe: true } | { safe: false; kind: "mixed" | "error"; detail: string }> {
+	const projectFilter = `label=com.docker.compose.project=${project}`;
+	const checks: Array<{ label: string; args: string[] }> = [
+		{
+			label: "containers",
+			args: ["ps", "-a", "--no-trunc", "--filter", projectFilter, "--format", TEST_LABEL_PROBE_FORMAT],
+		},
+		{
+			label: "networks",
+			args: ["network", "ls", "--filter", projectFilter, "--format", TEST_LABEL_PROBE_FORMAT],
+		},
+		{
+			label: "volumes",
+			args: ["volume", "ls", "--filter", projectFilter, "--format", TEST_LABEL_PROBE_FORMAT],
+		},
+	];
+
+	for (const check of checks) {
+		const res = await runDocker(check.args);
+		if (res.status !== 0) {
+			return {
+				safe: false,
+				kind: "error",
+				detail: `failed to inspect ${check.label} for project ${project}: ${res.stderr.trim() || res.stdout.trim()}`,
+			};
+		}
+		const probes = parseJsonLines<TestLabelProbe>(res.stdout);
+		if (probes.some((probe) => probe.testLabel !== TEST_LABEL_VALUE)) {
+			return {
+				safe: false,
+				kind: "mixed",
+				detail: `mixed project: contains non-test ${check.label}`,
+			};
+		}
+	}
+	return { safe: true };
+}
+
+async function cleanLabeledResources(params: {
+	resource: "network" | "volume";
+	format: string;
+	options: CleanOptions;
+	scope?: CleanScope;
+	keptProjects: ReadonlySet<string>;
+	removedProjects: ReadonlySet<string>;
+	isPidAlive: (pid: number) => boolean;
+	matchesCurrentWorktree: (worktree: string) => boolean;
+	runDocker: RunDocker;
+	removedList: string[];
+	errors: string[];
+}): Promise<void> {
+	const {
+		resource,
+		format,
+		options,
+		scope,
+		keptProjects,
+		removedProjects,
+		isPidAlive: checkAlive,
+		matchesCurrentWorktree,
+		runDocker,
+		removedList,
+		errors,
+	} = params;
+
+	const lsResult = await runDocker([resource, "ls", "--filter", TEST_LABEL_FILTER, "--format", format]);
+	if (lsResult.status !== 0) {
+		throw new Error(`docker ${resource} ls failed:\n${lsResult.stdout}${lsResult.stderr}`);
+	}
+
+	for (const item of parseJsonLines<LabeledResourceInfo>(lsResult.stdout)) {
+		if (scope?.projectPrefix) {
+			const matchesScope = item.project
+				? item.project.startsWith(scope.projectPrefix)
+				: item.name.startsWith(scope.projectPrefix);
+			if (!matchesScope) continue;
+		}
+		if (item.project && keptProjects.has(item.project)) continue;
+		const pid = parseOwnerPid(item.ownerPid);
+		const isDead = pid !== null && !checkAlive(pid);
+		const fromRemovedProject = Boolean(item.project && removedProjects.has(item.project));
+		const inCurrentWorktree = matchesCurrentWorktree(item.worktree);
+		const shouldRemove =
+			options.all || fromRemovedProject || isDead || (options.worktree && inCurrentWorktree);
+		if (!shouldRemove) continue;
+
+		const res = await runDocker([resource, "rm", item.name]);
+		if (res.status === 0) {
+			removedList.push(item.name);
+		} else if (!isNotFoundError(res.stderr, resource)) {
+			errors.push(`docker ${resource} rm ${item.name}: ${res.stderr.trim() || res.stdout.trim()}`);
+		}
+	}
+}
+
 export function formatCleanReport(report: CleanReport): string {
 	const lines: string[] = [];
-	const pushSection = (label: string, items: string[]): void => {
+	const pushSection = (verb: string, label: string, items: string[]): void => {
 		if (items.length === 0) return;
-		lines.push(`removed ${label} (${items.length}): ${items.join(", ")}`);
+		lines.push(`${verb} ${label} (${items.length}): ${items.join(", ")}`);
 	};
-	pushSection("compose projects", report.removedProjects);
-	pushSection("containers", report.removedContainers);
-	pushSection("networks", report.removedNetworks);
-	pushSection("volumes", report.removedVolumes);
-	pushSection("images", report.removedImages);
+	pushSection("removed", "compose projects", report.removedProjects);
+	pushSection("removed", "containers", report.removedContainers);
+	pushSection("removed", "networks", report.removedNetworks);
+	pushSection("removed", "volumes", report.removedVolumes);
+	pushSection("removed", "images", report.removedImages);
+	pushSection("skipped", "compose projects", report.skippedProjects);
+	pushSection("skipped", "containers", report.skippedContainers);
+	pushSection("skipped", "images", report.skippedImages);
 	if (lines.length === 0 && report.errors.length === 0) {
 		lines.push("nothing to clean");
 	}
@@ -235,10 +339,11 @@ export async function cleanTestResources(
 	options: CleanOptions,
 	deps: CleanDeps = {},
 ): Promise<CleanReport> {
-	const runDocker: RunDocker = deps.runDocker ?? ((args) => dockerStreams(args));
+	const runDocker: RunDocker = deps.runDocker ?? ((args) => runDockerStreams(args));
 	const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
 	const normalize = deps.normalizePath ?? defaultNormalizePath;
 	const currentWorktree = normalize(deps.currentWorktree ?? ROOT);
+	const scope = deps.scope;
 
 	const matchesCurrentWorktree = (worktreeLabel: string, workingDirLabel = ""): boolean => {
 		if (worktreeLabel && normalize(worktreeLabel) === currentWorktree) return true;
@@ -255,6 +360,7 @@ export async function cleanTestResources(
 		skippedProjects: [],
 		skippedContainers: [],
 		skippedImages: [],
+		warnings: [],
 		errors: [],
 	};
 
@@ -277,10 +383,13 @@ export async function cleanTestResources(
 
 	for (const container of containers) {
 		if (container.project) {
+			if (scope?.projectPrefix && !container.project.startsWith(scope.projectPrefix)) continue;
 			const group = projects.get(container.project) ?? [];
 			group.push(container);
 			projects.set(container.project, group);
 		} else {
+			const label = container.name || container.id;
+			if (scope?.containerPrefix && !label.startsWith(scope.containerPrefix)) continue;
 			standalone.push(container);
 		}
 	}
@@ -327,77 +436,62 @@ export async function cleanTestResources(
 		const res = await runDocker(["rm", "-f", container.id]);
 		if (res.status === 0) {
 			report.removedContainers.push(label);
-		} else if (!/no such container/i.test(res.stderr)) {
+		} else if (!isNotFoundError(res.stderr, "container")) {
 			report.errors.push(`docker rm -f ${label}: ${res.stderr.trim() || res.stdout.trim()}`);
 		}
 	}
 
+	const actuallyRemovedProjects = new Set<string>();
 	for (const project of projectsToRemove) {
+		const safety = await checkProjectTestOnly(project, runDocker);
+		if (!safety.safe) {
+			keptProjects.add(project);
+			if (safety.kind === "mixed") {
+				const reason = "mixed project: contains non-test resources";
+				report.skippedProjects.push(`${project} (${reason})`);
+				report.warnings.push(`warning: refusing to tear down project ${project} (${safety.detail})`);
+			} else {
+				report.skippedProjects.push(`${project} (inspection failed)`);
+				report.errors.push(safety.detail);
+			}
+			continue;
+		}
 		const res = await runDocker(["compose", "-p", project, "down", "-v", "--remove-orphans"]);
 		if (res.status === 0) {
 			report.removedProjects.push(project);
+			actuallyRemovedProjects.add(project);
 		} else {
 			report.errors.push(`docker compose -p ${project} down: ${res.stderr.trim() || res.stdout.trim()}`);
 		}
 	}
 
-	const netResult = await runDocker([
-		"network",
-		"ls",
-		"--filter",
-		TEST_LABEL_FILTER,
-		"--format",
-		NETWORK_FORMAT,
-	]);
-	if (netResult.status !== 0) {
-		throw new Error(`docker network ls failed:\n${netResult.stdout}${netResult.stderr}`);
-	}
-	for (const network of parseJsonLines<NetworkInfo>(netResult.stdout)) {
-		if (network.project && keptProjects.has(network.project)) continue;
-		const pid = parseOwnerPid(network.ownerPid);
-		const isDead = pid !== null && !isPidAlive(pid);
-		const fromRemovedProject = Boolean(network.project && projectsToRemove.has(network.project));
-		const inCurrentWorktree = matchesCurrentWorktree(network.worktree);
-		const shouldRemove =
-			options.all || fromRemovedProject || isDead || (options.worktree && inCurrentWorktree);
-		if (shouldRemove) {
-			const res = await runDocker(["network", "rm", network.name]);
-			if (res.status === 0) {
-				report.removedNetworks.push(network.name);
-			} else if (!/no such network/i.test(res.stderr)) {
-				report.errors.push(`docker network rm ${network.name}: ${res.stderr.trim() || res.stdout.trim()}`);
-			}
-		}
-	}
+	await cleanLabeledResources({
+		resource: "network",
+		format: NETWORK_FORMAT,
+		options,
+		scope,
+		keptProjects,
+		removedProjects: actuallyRemovedProjects,
+		isPidAlive,
+		matchesCurrentWorktree,
+		runDocker,
+		removedList: report.removedNetworks,
+		errors: report.errors,
+	});
 
-	const volResult = await runDocker([
-		"volume",
-		"ls",
-		"--filter",
-		TEST_LABEL_FILTER,
-		"--format",
-		VOLUME_FORMAT,
-	]);
-	if (volResult.status !== 0) {
-		throw new Error(`docker volume ls failed:\n${volResult.stdout}${volResult.stderr}`);
-	}
-	for (const volume of parseJsonLines<VolumeInfo>(volResult.stdout)) {
-		if (volume.project && keptProjects.has(volume.project)) continue;
-		const pid = parseOwnerPid(volume.ownerPid);
-		const isDead = pid !== null && !isPidAlive(pid);
-		const fromRemovedProject = Boolean(volume.project && projectsToRemove.has(volume.project));
-		const inCurrentWorktree = matchesCurrentWorktree(volume.worktree);
-		const shouldRemove =
-			options.all || fromRemovedProject || isDead || (options.worktree && inCurrentWorktree);
-		if (shouldRemove) {
-			const res = await runDocker(["volume", "rm", volume.name]);
-			if (res.status === 0) {
-				report.removedVolumes.push(volume.name);
-			} else if (!/no such volume/i.test(res.stderr)) {
-				report.errors.push(`docker volume rm ${volume.name}: ${res.stderr.trim() || res.stdout.trim()}`);
-			}
-		}
-	}
+	await cleanLabeledResources({
+		resource: "volume",
+		format: VOLUME_FORMAT,
+		options,
+		scope,
+		keptProjects,
+		removedProjects: actuallyRemovedProjects,
+		isPidAlive,
+		matchesCurrentWorktree,
+		runDocker,
+		removedList: report.removedVolumes,
+		errors: report.errors,
+	});
 
 	if (options.images) {
 		const currentImage = deps.currentCaddyImage ?? testCaddyImage();
@@ -416,12 +510,7 @@ export async function cleanTestResources(
 			throw new Error(`docker ps failed:\n${allPsResult.stdout}${allPsResult.stderr}`);
 		}
 
-		const usedRefs = new Set(
-			allPsResult.stdout
-				.split("\n")
-				.map((line) => line.trim())
-				.filter((line) => line.length > 0),
-		);
+		const usedRefs = new Set(nonEmptyLines(allPsResult.stdout));
 		const repoImages = parseJsonLines<ImageInfo>(imagesResult.stdout);
 		const tagCountById = new Map<string, number>();
 		for (const img of repoImages) {
@@ -435,6 +524,7 @@ export async function cleanTestResources(
 			const ref = `${img.repository}:${img.tag}`;
 			if (ref === PRODUCTION_CADDY_IMAGE) continue;
 			if (!ref.startsWith(TEST_CADDY_IMAGE_PREFIX)) continue;
+			if (scope?.imagePrefix && !ref.startsWith(scope.imagePrefix)) continue;
 
 			if (!options.all && ref === currentImage) {
 				report.skippedImages.push(ref);
@@ -449,7 +539,7 @@ export async function cleanTestResources(
 			if (res.status === 0) {
 				report.removedImages.push(ref);
 				tagCountById.set(img.id, Math.max(0, (tagCountById.get(img.id) ?? 1) - 1));
-			} else if (/no such image/i.test(res.stderr)) {
+			} else if (isNotFoundError(res.stderr, "image")) {
 				// Removed concurrently; ignore.
 			} else if (/image is being used|is using its referenced image/i.test(res.stderr)) {
 				report.skippedImages.push(ref);
@@ -476,6 +566,7 @@ if (import.meta.main) {
 		process.exit(0);
 	}
 	const report = await cleanTestResources(parsed);
+	for (const warning of report.warnings) console.warn(warning);
 	console.log(formatCleanReport(report));
 	if (report.errors.length > 0) {
 		for (const err of report.errors) console.error(err);

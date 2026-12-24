@@ -6,18 +6,24 @@ import {
 	cleanTestResources,
 	defaultIsPidAlive,
 	type DockerResult,
+	formatCleanReport,
 	parseCleanArgs,
 	type RunDocker,
 } from "../scripts/test-clean";
 import {
 	COMPOSE_FILES,
 	composeEnv,
+	defaultLifecycle,
 	docker,
 	ensureTestCaddyImage,
+	isNotFoundError,
 	mediamtxImage,
 	nextStackProject,
+	nonEmptyLines,
+	registerTestContainer,
 	ROOT,
 	run,
+	TEST_CADDY_IMAGE_PREFIX,
 	TEST_LABEL_KEY,
 	TEST_LABEL_VALUE,
 	TEST_OWNER_PID_LABEL,
@@ -25,6 +31,7 @@ import {
 	testCaddyImage,
 	testLabelArgs,
 	uniqueContainerName,
+	unregisterTestContainer,
 } from "./helpers";
 
 interface FakeContainer {
@@ -84,12 +91,21 @@ function createFakeDocker(initial: FakeDockerState): {
 
 	const ok = (stdout = ""): DockerResult => ({ stdout, stderr: "", status: 0 });
 
+	const filterByProject = <T extends { project?: string }>(items: T[], args: string[]): T[] => {
+		const prefix = "label=com.docker.compose.project=";
+		const projFilter = args.find((a) => a.startsWith(prefix));
+		if (!projFilter) return items;
+		const project = projFilter.slice(prefix.length);
+		return items.filter((item) => item.project === project);
+	};
+
 	const runDocker: RunDocker = async (args) => {
 		calls.push(args);
 
 		if (args[0] === "ps") {
 			const testOnly = args.includes(`label=${TEST_LABEL_KEY}=${TEST_LABEL_VALUE}`);
-			const list = testOnly ? containers.filter((c) => c.isTest !== false) : containers;
+			let list = testOnly ? containers.filter((c) => c.isTest !== false) : containers;
+			list = filterByProject(list, args);
 			const formatIdx = args.indexOf("--format");
 			const fmt = formatIdx >= 0 ? args[formatIdx + 1] : "";
 			if (fmt === "{{.Image}}") {
@@ -104,6 +120,7 @@ function createFakeDocker(initial: FakeDockerState): {
 					workingDir: c.workingDir ?? "",
 					worktree: c.worktree ?? "",
 					ownerPid: c.ownerPid ?? "",
+					testLabel: c.isTest === false ? "" : TEST_LABEL_VALUE,
 				}),
 			);
 			return ok(lines.join("\n"));
@@ -135,7 +152,8 @@ function createFakeDocker(initial: FakeDockerState): {
 
 		if (args[0] === "network" && args[1] === "ls") {
 			const testOnly = args.includes(`label=${TEST_LABEL_KEY}=${TEST_LABEL_VALUE}`);
-			const list = testOnly ? networks.filter((n) => n.isTest !== false) : networks;
+			let list = testOnly ? networks.filter((n) => n.isTest !== false) : networks;
+			list = filterByProject(list, args);
 			const lines = list.map((n) =>
 				JSON.stringify({
 					id: n.id,
@@ -143,6 +161,7 @@ function createFakeDocker(initial: FakeDockerState): {
 					project: n.project ?? "",
 					worktree: n.worktree ?? "",
 					ownerPid: n.ownerPid ?? "",
+					testLabel: n.isTest === false ? "" : TEST_LABEL_VALUE,
 				}),
 			);
 			return ok(lines.join("\n"));
@@ -159,13 +178,15 @@ function createFakeDocker(initial: FakeDockerState): {
 
 		if (args[0] === "volume" && args[1] === "ls") {
 			const testOnly = args.includes(`label=${TEST_LABEL_KEY}=${TEST_LABEL_VALUE}`);
-			const list = testOnly ? volumes.filter((v) => v.isTest !== false) : volumes;
+			let list = testOnly ? volumes.filter((v) => v.isTest !== false) : volumes;
+			list = filterByProject(list, args);
 			const lines = list.map((v) =>
 				JSON.stringify({
 					name: v.name,
 					project: v.project ?? "",
 					worktree: v.worktree ?? "",
 					ownerPid: v.ownerPid ?? "",
+					testLabel: v.isTest === false ? "" : TEST_LABEL_VALUE,
 				}),
 			);
 			return ok(lines.join("\n"));
@@ -680,6 +701,185 @@ describe("cleanTestResources — --images", () => {
 	});
 });
 
+describe("cleanTestResources — H3 mixed-project guard, H4 scope filtering, and J6 report formatting", () => {
+	for (const mode of [
+		{ label: "default", options: { worktree: false, all: false, images: false } },
+		{ label: "--worktree", options: { worktree: true, all: false, images: false } },
+		{ label: "--all", options: { worktree: false, all: true, images: false } },
+	]) {
+		test(`H3 (${mode.label}): refuses compose down -v when a project mixes test containers with an unlabeled production container`, async () => {
+			const fake = createFakeDocker({
+				containers: [
+					{
+						id: "prod-caddy",
+						name: "caddy",
+						image: "media-streaming-caddy:cloudflare",
+						isTest: false,
+						project: "media-streaming",
+					},
+					{
+						id: "test-leak",
+						name: "media-streaming-mediamtx-1",
+						image: "bluenviron/mediamtx:1-ffmpeg",
+						isTest: true,
+						project: "media-streaming",
+						workingDir: "/wt/current",
+						worktree: "/wt/current",
+						ownerPid: "9001",
+					},
+				],
+				volumes: [
+					{ name: "media-streaming_caddy_data", isTest: false, project: "media-streaming" },
+				],
+			});
+
+			const report = await cleanTestResources(mode.options, {
+				runDocker: fake.runDocker,
+				isPidAlive: () => false,
+				currentWorktree: "/wt/current",
+				normalizePath: (p) => p.replace(/\/+$/, ""),
+			});
+
+			expect(report.removedProjects).toEqual([]);
+			expect(fake.calls.some((c) => c[0] === "compose" && c.includes("down"))).toBe(false);
+			expect(fake.containers.map((c) => c.id).sort()).toEqual(["prod-caddy", "test-leak"]);
+			expect(fake.volumes.map((v) => v.name)).toEqual(["media-streaming_caddy_data"]);
+			expect(report.skippedProjects.some((entry) => entry.includes("media-streaming") && /mixed project/i.test(entry))).toBe(true);
+		});
+
+		test(`H3 (${mode.label}): refuses compose down -v when a project has test containers but shares an unlabeled production volume (media-streaming_caddy_data)`, async () => {
+			const fake = createFakeDocker({
+				containers: [
+					{
+						id: "test-only-in-prod-proj",
+						name: "media-streaming-caddy-1",
+						image: "media-streaming-caddy:test",
+						isTest: true,
+						project: "media-streaming",
+						workingDir: "/wt/current",
+						worktree: "/wt/current",
+						ownerPid: "9001",
+					},
+				],
+				volumes: [
+					{ name: "media-streaming_caddy_data", isTest: false, project: "media-streaming" },
+				],
+				networks: [
+					{ id: "n-test", name: "media-streaming_default", isTest: true, project: "media-streaming", worktree: "/wt/current", ownerPid: "9001" },
+				],
+			});
+
+			const report = await cleanTestResources(mode.options, {
+				runDocker: fake.runDocker,
+				isPidAlive: () => false,
+				currentWorktree: "/wt/current",
+				normalizePath: (p) => p.replace(/\/+$/, ""),
+			});
+
+			expect(report.removedProjects).toEqual([]);
+			expect(fake.calls.some((c) => c[0] === "compose" && c.includes("down"))).toBe(false);
+			expect(fake.volumes.map((v) => v.name)).toEqual(["media-streaming_caddy_data"]);
+			expect(report.skippedProjects.some((entry) => entry.includes("media-streaming") && /mixed project/i.test(entry))).toBe(true);
+		});
+	}
+
+	test("H4: scope filters limit reaping and image pruning strictly to matching prefixes", async () => {
+		const fake = createFakeDocker({
+			containers: [
+				{
+					id: "mine-proj",
+					name: "scopeA-proj-caddy-1",
+					image: "media-streaming-caddy:test-scopeA-1",
+					project: "scopeA-proj",
+					worktree: "/wt/current",
+					ownerPid: "9001",
+				},
+				{
+					id: "other-proj",
+					name: "scopeB-proj-caddy-1",
+					image: "media-streaming-caddy:test-scopeB-1",
+					project: "scopeB-proj",
+					worktree: "/wt/current",
+					ownerPid: "9002",
+				},
+				{
+					id: "mine-standalone",
+					name: "scopeA-standalone",
+					image: "bluenviron/mediamtx:1-ffmpeg",
+					worktree: "/wt/current",
+					ownerPid: "9001",
+				},
+				{
+					id: "other-standalone",
+					name: "scopeB-standalone",
+					image: "bluenviron/mediamtx:1-ffmpeg",
+					worktree: "/wt/current",
+					ownerPid: "9002",
+				},
+			],
+			networks: [
+				{ id: "na", name: "scopeA-orphan_default", project: "scopeA-orphan", worktree: "/wt/current", ownerPid: "9001" },
+				{ id: "nb", name: "scopeB-orphan_default", project: "scopeB-orphan", worktree: "/wt/current", ownerPid: "9002" },
+			],
+			volumes: [
+				{ name: "scopeA-orphan_web_dist", project: "scopeA-orphan", worktree: "/wt/current", ownerPid: "9001" },
+				{ name: "scopeB-orphan_web_dist", project: "scopeB-orphan", worktree: "/wt/current", ownerPid: "9002" },
+			],
+			images: [
+				{ id: "sha256:aaa1", repository: "media-streaming-caddy", tag: "test-scopeA-unused" },
+				{ id: "sha256:bbb1", repository: "media-streaming-caddy", tag: "test-scopeB-unused" },
+			],
+		});
+
+		const report = await cleanTestResources(
+			{ worktree: false, all: false, images: true },
+			{
+				runDocker: fake.runDocker,
+				isPidAlive: () => false,
+				currentWorktree: "/wt/current",
+				currentCaddyImage: "media-streaming-caddy:test-current",
+				normalizePath: (p) => p.replace(/\/+$/, ""),
+				scope: {
+					projectPrefix: "scopeA-",
+					containerPrefix: "scopeA-",
+					imagePrefix: "media-streaming-caddy:test-scopeA-",
+				},
+			},
+		);
+
+		expect(report.removedProjects).toEqual(["scopeA-proj"]);
+		expect(report.removedContainers).toEqual(["scopeA-standalone"]);
+		expect(report.removedNetworks).toEqual(["scopeA-orphan_default"]);
+		expect(report.removedVolumes).toEqual(["scopeA-orphan_web_dist"]);
+		expect(report.removedImages).toEqual(["media-streaming-caddy:test-scopeA-unused"]);
+
+		// Everything outside scopeA must remain completely untouched.
+		expect(fake.containers.map((c) => c.id).sort()).toEqual(["other-proj", "other-standalone"]);
+		expect(fake.networks.map((n) => n.name)).toEqual(["scopeB-orphan_default"]);
+		expect(fake.volumes.map((v) => v.name)).toEqual(["scopeB-orphan_web_dist"]);
+		expect(fake.images.map((i) => `${i.repository}:${i.tag}`)).toEqual(["media-streaming-caddy:test-scopeB-unused"]);
+	});
+
+	test("J6: formatCleanReport prints skipped resources alongside removed ones", () => {
+		const output = formatCleanReport({
+			removedProjects: ["ms-test-dead-1"],
+			removedContainers: [],
+			removedNetworks: [],
+			removedVolumes: [],
+			removedImages: [],
+			skippedProjects: ["media-streaming (mixed project: contains non-test resources)"],
+			skippedContainers: ["ms-test-live-tone"],
+			skippedImages: ["media-streaming-caddy:test-111111111111"],
+			warnings: [],
+			errors: [],
+		});
+		expect(output).toContain("removed compose projects (1): ms-test-dead-1");
+		expect(output).toContain("skipped compose projects (1): media-streaming (mixed project: contains non-test resources)");
+		expect(output).toContain("skipped containers (1): ms-test-live-tone");
+		expect(output).toContain("skipped images (1): media-streaming-caddy:test-111111111111");
+	});
+});
+
 async function makeDeadPid(): Promise<string> {
 	const proc = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
 	await proc.exited;
@@ -708,10 +908,37 @@ async function imageExists(ref: string): Promise<boolean> {
 async function projectContainerIds(project: string): Promise<string[]> {
 	const res = await docker(["ps", "-aq", "--filter", `label=com.docker.compose.project=${project}`]);
 	if (res.status !== 0) return [];
-	return res.output
-		.split("\n")
-		.map((l) => l.trim())
-		.filter((l) => l.length > 0);
+	return nonEmptyLines(res.output);
+}
+
+function registerCleanProject(project: string): void {
+	const composeArgs = ["compose", "-p", project];
+	defaultLifecycle.registerStack({
+		project,
+		composeArgs,
+		reaperEnv: () => ({}),
+		async down() {
+			const res = await docker([...composeArgs, "down", "-v", "--remove-orphans"]);
+			if (res.status !== 0) {
+				throw new Error(`failed to tear down clean test project ${project}:\n${res.output}`);
+			}
+			defaultLifecycle.unregisterStack(project);
+		},
+	});
+}
+
+async function teardownCleanProject(project: string): Promise<void> {
+	const res = await docker(["compose", "-p", project, "down", "-v", "--remove-orphans"]);
+	if (res.status === 0) {
+		defaultLifecycle.unregisterStack(project);
+	}
+}
+
+async function teardownCleanContainer(name: string): Promise<void> {
+	const res = await docker(["rm", "-f", name]);
+	if (res.status === 0 || isNotFoundError(res.output, "container")) {
+		unregisterTestContainer(name);
+	}
 }
 
 describe("bun run test:clean — CLI and real Docker integration", () => {
@@ -734,13 +961,16 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 		const livePid = String(process.pid);
 		const mediaImg = mediamtxImage();
 
-		const deadProject = `${nextStackProject()}-dead`;
-		const liveProject = `${nextStackProject()}-live`;
-		const manualProject = `${nextStackProject()}-manual`;
-		const deadStandalone = uniqueContainerName("clean-dead-standalone");
+		const runPrefix = `${nextStackProject()}-`;
+		const deadProject = `${runPrefix}dead`;
+		const liveProject = `${runPrefix}live`;
+		const manualProject = `${runPrefix}manual`;
+		const deadStandalone = uniqueContainerName("clean-dead-standalone", `${runPrefix}ctr`);
 
 		try {
-			// 1. Dead-PID Compose stack (running mediamtx + created caddy so volumes exist) + attached standalone container
+			// Register every real fixture with defaultLifecycle BEFORE creation so
+			// SIGINT/SIGKILL always cleans up even manual (empty-PID) fixtures (H5).
+			registerCleanProject(deadProject);
 			const deadEnv = composeEnv({ TEST_OWNER_PID: deadPid });
 			const upDead = await docker(
 				["compose", "-p", deadProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
@@ -753,6 +983,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			);
 			expect(createDeadCaddy.status).toBe(0);
 
+			registerTestContainer(deadStandalone);
 			const runDeadStandalone = await docker([
 				"run",
 				"-d",
@@ -770,6 +1001,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(runDeadStandalone.status).toBe(0);
 
 			// 2. Live-PID Compose stack (must remain untouched)
+			registerCleanProject(liveProject);
 			const upLive = await docker(
 				["compose", "-p", liveProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
 				composeEnv({ TEST_OWNER_PID: livePid }),
@@ -777,6 +1009,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(upLive.status).toBe(0);
 
 			// 3. Manual test-overlay stack (empty worktree & empty owner PID — must remain untouched)
+			registerCleanProject(manualProject);
 			const upManual = await docker(
 				["compose", "-p", manualProject, ...COMPOSE_FILES, "up", "-d", "--no-deps", "mediamtx"],
 				composeEnv({ TEST_WORKTREE: "", TEST_OWNER_PID: "" }),
@@ -788,15 +1021,23 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(await networkExists(`${deadProject}_default`)).toBe(true);
 			expect(await volumeExists(`${deadProject}_caddy_data`)).toBe(true);
 
-			// Execute real CLI in default mode (no flags).
-			const cleaned = await run("bun", ["run", "test:clean"]);
-			expect(cleaned.status).toBe(0);
+			// Run real-Docker cleanup scoped strictly to this test's unique prefix (H4)
+			// so concurrent test runs and sibling worktrees are never touched.
+			const report = await cleanTestResources(
+				{ worktree: false, all: false, images: false },
+				{ scope: { projectPrefix: runPrefix, containerPrefix: runPrefix } },
+			);
+			expect(report.errors).toEqual([]);
+			expect(report.removedProjects).toEqual([deadProject]);
+			expect(report.removedContainers).toEqual([deadStandalone]);
 
 			// Dead-PID standalone container and stack (containers, network, volumes) must be gone.
 			expect(await containerExists(deadStandalone)).toBe(false);
 			expect(await projectContainerIds(deadProject)).toEqual([]);
 			expect(await networkExists(`${deadProject}_default`)).toBe(false);
 			expect(await volumeExists(`${deadProject}_caddy_data`)).toBe(false);
+			unregisterTestContainer(deadStandalone);
+			defaultLifecycle.unregisterStack(deadProject);
 
 			// Live-PID stack and manual test-overlay stack must still be intact.
 			expect((await projectContainerIds(liveProject)).length).toBeGreaterThanOrEqual(1);
@@ -804,10 +1045,10 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect((await projectContainerIds(manualProject)).length).toBeGreaterThanOrEqual(1);
 			expect(await networkExists(`${manualProject}_default`)).toBe(true);
 		} finally {
-			await docker(["rm", "-f", deadStandalone]);
-			await docker(["compose", "-p", deadProject, "down", "-v", "--remove-orphans"]);
-			await docker(["compose", "-p", liveProject, "down", "-v", "--remove-orphans"]);
-			await docker(["compose", "-p", manualProject, "down", "-v", "--remove-orphans"]);
+			await teardownCleanContainer(deadStandalone);
+			await teardownCleanProject(deadProject);
+			await teardownCleanProject(liveProject);
+			await teardownCleanProject(manualProject);
 		}
 	}, 60_000);
 
@@ -815,9 +1056,10 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 		const tempWt = mkdtempSync(join(tmpdir(), "ms-clean-wt-"));
 		const mediaImg = mediamtxImage();
 		const livePid = String(process.pid);
-		const manualProject = `${nextStackProject()}-wt-manual`;
-		const liveProject = `${nextStackProject()}-wt-live`;
-		const otherWtContainer = uniqueContainerName("clean-other-wt");
+		const runPrefix = `${nextStackProject()}-`;
+		const manualProject = `${runPrefix}wt-manual`;
+		const liveProject = `${runPrefix}wt-live`;
+		const otherWtContainer = uniqueContainerName("clean-other-wt", `${runPrefix}ctr`);
 
 		const composeFile = join(tempWt, "docker-compose.yml");
 		writeFileSync(
@@ -846,6 +1088,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 
 		try {
 			// Manual stack in tempWt (empty TEST_WORKTREE & TEST_OWNER_PID; matched via Compose working_dir)
+			registerCleanProject(manualProject);
 			const upManual = await docker(
 				["compose", "-p", manualProject, "-f", composeFile, "up", "-d"],
 				{ ...process.env, TEST_WORKTREE: "", TEST_OWNER_PID: "" },
@@ -853,6 +1096,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(upManual.status).toBe(0);
 
 			// Live automated stack in tempWt
+			registerCleanProject(liveProject);
 			const upLive = await docker(
 				["compose", "-p", liveProject, "-f", composeFile, "up", "-d"],
 				{ ...process.env, TEST_WORKTREE: tempWt, TEST_OWNER_PID: livePid },
@@ -860,6 +1104,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(upLive.status).toBe(0);
 
 			// Synthetic live container belonging to a different worktree (must NOT be touched)
+			registerTestContainer(otherWtContainer);
 			const runOther = await docker([
 				"run",
 				"-d",
@@ -876,7 +1121,10 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 
 			const report = await cleanTestResources(
 				{ worktree: true, all: false, images: false },
-				{ currentWorktree: tempWt },
+				{
+					currentWorktree: tempWt,
+					scope: { projectPrefix: runPrefix, containerPrefix: runPrefix },
+				},
 			);
 
 			expect(report.errors).toEqual([]);
@@ -890,13 +1138,15 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(await projectContainerIds(liveProject)).toEqual([]);
 			expect(await networkExists(`${liveProject}_default`)).toBe(false);
 			expect(await volumeExists(`${liveProject}_scratch_data`)).toBe(false);
+			defaultLifecycle.unregisterStack(manualProject);
+			defaultLifecycle.unregisterStack(liveProject);
 
 			// Different-worktree live container was NOT touched.
 			expect(await containerExists(otherWtContainer)).toBe(true);
 		} finally {
-			await docker(["rm", "-f", otherWtContainer]);
-			await docker(["compose", "-p", manualProject, "down", "-v", "--remove-orphans"]);
-			await docker(["compose", "-p", liveProject, "down", "-v", "--remove-orphans"]);
+			await teardownCleanContainer(otherWtContainer);
+			await teardownCleanProject(manualProject);
+			await teardownCleanProject(liveProject);
 			rmSync(tempWt, { recursive: true, force: true });
 		}
 	}, 60_000);
@@ -906,16 +1156,19 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 		const currentImage = testCaddyImage();
 		const hadCloudflare = await imageExists("media-streaming-caddy:cloudflare");
 
-		const suffix = process.pid.toString(16).slice(-4).padStart(4, "0");
-		const unusedTag = `media-streaming-caddy:test-deadbeef${suffix}`;
-		const inUseTag = `media-streaming-caddy:test-cafebabe${suffix}`;
-		const holderContainer = uniqueContainerName("clean-img-holder");
+		const runPrefix = `${nextStackProject()}-`;
+		const uniqueToken = `${process.pid.toString(16)}${Math.random().toString(16).slice(2, 6)}`;
+		const imagePrefix = `${TEST_CADDY_IMAGE_PREFIX}clean-${uniqueToken}-`;
+		const unusedTag = `${imagePrefix}unused`;
+		const inUseTag = `${imagePrefix}inuse`;
+		const holderContainer = uniqueContainerName("clean-img-holder", `${runPrefix}ctr`);
 
 		try {
 			expect((await docker(["tag", currentImage, unusedTag])).status).toBe(0);
 			expect((await docker(["tag", currentImage, inUseTag])).status).toBe(0);
 
 			// Create a live-PID container referencing inUseTag so it counts as in-use.
+			registerTestContainer(holderContainer);
 			const created = await docker([
 				"create",
 				"--name",
@@ -928,8 +1181,20 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 			expect(await imageExists(unusedTag)).toBe(true);
 			expect(await imageExists(inUseTag)).toBe(true);
 
-			const cleaned = await run("bun", ["run", "test:clean", "--images"]);
-			expect(cleaned.status).toBe(0);
+			// Scope image pruning strictly to this test's unique imagePrefix so
+			// cached images from other worktrees or concurrent suites are untouched.
+			const report = await cleanTestResources(
+				{ worktree: false, all: false, images: true },
+				{
+					scope: {
+						projectPrefix: runPrefix,
+						containerPrefix: runPrefix,
+						imagePrefix,
+					},
+				},
+			);
+			expect(report.errors).toEqual([]);
+			expect(report.removedImages).toEqual([unusedTag]);
 
 			expect(await imageExists(unusedTag)).toBe(false);
 			expect(await imageExists(inUseTag)).toBe(true);
@@ -938,7 +1203,7 @@ describe("bun run test:clean — CLI and real Docker integration", () => {
 				expect(await imageExists("media-streaming-caddy:cloudflare")).toBe(true);
 			}
 		} finally {
-			await docker(["rm", "-f", holderContainer]);
+			await teardownCleanContainer(holderContainer);
 			await docker(["rmi", inUseTag]);
 			await docker(["rmi", unusedTag]);
 		}

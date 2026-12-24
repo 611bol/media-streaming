@@ -1,6 +1,9 @@
-# Test-only overlay. Layered on top of docker-compose.yml:
+# Test-only overlay. Layered on top of docker-compose.yml with a dedicated
+# project name so manual overlay runs never share production's default project
+# or its Let's Encrypt `caddy_data` volume:
 #
-#   docker compose -f docker-compose.yml -f test/docker-compose.test.yml ...
+#   docker compose -p mediastreaming-test --env-file test/test.env \
+#     -f docker-compose.yml -f test/docker-compose.test.yml ...
 #
 # It changes WebRTC candidate gathering, and nothing else that matters.
 # Production
@@ -44,6 +47,23 @@ services:
   web-build:
     container_name: !reset null
     labels: *test-labels
+    # Mount the host checkout read-only and copy sources into a container-local
+    # scratch directory so `bun run catalogs` writes compiled Lingui locales
+    # strictly inside the container and never races with host `bun run typecheck`
+    # or concurrent test stacks.
+    working_dir: /tmp/build
+    volumes: !override
+      - .:/src:ro
+      - web_node_modules:/tmp/build/node_modules
+      - web_dist:/tmp/build/dist
+    command: >
+      sh -c 'set -eu;
+      for item in package.json bun.lock tsconfig.json vite.config.ts lingui.config.ts components.json web scripts; do
+        if [ -e "/src/$$item" ]; then
+          rm -rf "/tmp/build/$$item" && cp -a "/src/$$item" "/tmp/build/$$item";
+        fi;
+      done;
+      bun install --frozen-lockfile && bun run build'
 
   mediamtx:
     container_name: !reset null

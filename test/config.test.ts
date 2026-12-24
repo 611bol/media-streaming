@@ -6,8 +6,9 @@
 // already documents, with assertions around it.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   COMPOSE_FILES,
   composeEnv,
@@ -28,6 +29,7 @@ import {
   uniqueContainerName,
   unregisterTestContainer,
   withWorktreeLock,
+  worktreeHash,
 } from "./helpers";
 
 const CONTAINER = uniqueContainerName("config-mediamtx");
@@ -273,6 +275,20 @@ test("the test overlay drops fixed container names so Compose auto-names per pro
   for (const service of ["web-build", "mediamtx", "caddy"]) {
     expect(result.json.services[service].container_name).toBeUndefined();
   }
+});
+
+test("H6: the test overlay mounts the host worktree read-only for web-build so compiled locales never write back into the checkout", async () => {
+  const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
+  expect(result.status).toBe(0);
+  const webBuild = result.json.services["web-build"];
+  const bindMounts = (webBuild.volumes as Array<{ type: string; read_only?: boolean; target: string }>).filter(
+    (v) => v.type === "bind",
+  );
+  expect(bindMounts.length).toBeGreaterThanOrEqual(1);
+  for (const mount of bindMounts) {
+    expect(mount.read_only).toBe(true);
+  }
+  expect(webBuild.working_dir).not.toBe("/src");
 });
 
 test("the test overlay accepts ephemeral loopback host port overrides", async () => {
@@ -552,6 +568,61 @@ test("withWorktreeLock serializes concurrent critical sections on the same lock 
   );
 
   expect(maxActive).toBe(1);
+});
+
+test("withWorktreeLock writes {pid, token}, steals only dead-PID locks, refuses to steal live locks, and verifies token before unlinking", async () => {
+  const lockRoot = mkdtempSync(join(tmpdir(), "ms-lock-unit-"));
+  const key = "token-test";
+  const lockDir = join(lockRoot, `ms-test-lock-${worktreeHash()}-${key}`);
+  const ownerFile = join(lockDir, "owner.json");
+  try {
+    // 1. Live holder's lock is NOT stolen even if very old.
+    mkdirSync(lockDir);
+    writeFileSync(ownerFile, JSON.stringify({ pid: 4242, token: "live-owner" }));
+    await expect(
+      withWorktreeLock(key, async () => "should-not-run", 100, {
+        lockRootDir: lockRoot,
+        isPidAlive: (pid) => pid === 4242,
+        now: () => Date.now() + 600_000,
+        pollMs: 10,
+      }),
+    ).rejects.toThrow(/timed out/);
+    expect(existsSync(lockDir)).toBe(true);
+
+    // 2. Dead holder's lock IS reclaimed cleanly.
+    let sawOwner: { pid: number; token: string } | null = null;
+    await withWorktreeLock(
+      key,
+      async () => {
+        sawOwner = JSON.parse(readFileSync(ownerFile, "utf8"));
+      },
+      1000,
+      {
+        lockRootDir: lockRoot,
+        isPidAlive: () => false,
+        now: () => Date.now() + 2_000,
+        pollMs: 10,
+      },
+    );
+    expect(sawOwner!.pid).toBe(process.pid);
+    expect(sawOwner!.token.length).toBeGreaterThan(0);
+    expect(existsSync(lockDir)).toBe(false);
+
+    // 3. If another owner replaces the lock while we're in the critical section,
+    //    our finally block checks our token and refuses to unlink the new owner's lock.
+    await withWorktreeLock(
+      key,
+      async () => {
+        writeFileSync(ownerFile, JSON.stringify({ pid: 9999, token: "someone-elses-token" }));
+      },
+      1000,
+      { lockRootDir: lockRoot },
+    );
+    expect(existsSync(lockDir)).toBe(true);
+    expect(JSON.parse(readFileSync(ownerFile, "utf8")).token).toBe("someone-elses-token");
+  } finally {
+    rmSync(lockRoot, { recursive: true, force: true });
+  }
 });
 
 test("ensureTestCaddyImage throws when docker compose build fails", async () => {

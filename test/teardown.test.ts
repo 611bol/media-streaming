@@ -11,6 +11,7 @@ import {
 	docker,
 	dockerStreams,
 	fetchWithTimeout,
+	nonEmptyLines,
 	pollUntil,
 	prepareStack,
 	ROOT,
@@ -284,6 +285,312 @@ describe("TestLifecycle and signal teardown", () => {
 		expect(downIdx).toBeGreaterThan(rmIdx);
 		expect(instances[0]?.closed).toBe(true);
 	});
+
+	test("H1: failed compose down (e.g. interrupted by second SIGINT, status 130) keeps stack registered with the reaper instead of disarming it", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const exitCodes: number[] = [];
+
+		let resolveExit!: () => void;
+		const exited = new Promise<void>((r) => {
+			resolveExit = r;
+		});
+
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			runDocker: async (args) => {
+				// Simulate second SIGINT interrupting `docker rm -f` with status 130.
+				if (args[0] === "rm") return { output: "interrupted", status: 130 };
+				return { output: "", status: 0 };
+			},
+			exit: (code) => {
+				exitCodes.push(code);
+				resolveExit();
+			},
+		});
+
+		const stackA = createTestStack({
+			project: "ms-test-fail-down-a",
+			lifecycle,
+			fetchWithTimeout: async () => new Response("{}", { status: 200 }),
+			runDocker: async (args) => {
+				if (args.includes("down")) return { output: "interrupted by SIGINT", status: 130 };
+				if (args[0] === "rm") return { output: "interrupted", status: 130 };
+				return { output: "", status: 0 };
+			},
+			runDockerStreams: async (args) => {
+				if (args.includes("port") && args.at(-1) === "8080") return { stdout: "127.0.0.1:51201\n", stderr: "", status: 0 };
+				if (args.includes("port") && args.at(-1) === "8443") return { stdout: "127.0.0.1:51202\n", stderr: "", status: 0 };
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		const stackB = createTestStack({
+			project: "ms-test-ok-down-b",
+			lifecycle,
+			fetchWithTimeout: async () => new Response("{}", { status: 200 }),
+			runDocker: async () => ({ output: "", status: 0 }),
+			runDockerStreams: async (args) => {
+				if (args.includes("port") && args.at(-1) === "8080") return { stdout: "127.0.0.1:51203\n", stderr: "", status: 0 };
+				if (args.includes("port") && args.at(-1) === "8443") return { stdout: "127.0.0.1:51204\n", stderr: "", status: 0 };
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		await stackA.up();
+		await stackB.up();
+		lifecycle.registerContainer("ms-test-fail-rm-standalone");
+
+		signals.emit("SIGINT");
+		await exited;
+
+		expect(exitCodes).toEqual([130]);
+		const msgs = instances[0]?.messages ?? [];
+		// Failed stackA and failed container must NOT have unregister-* sent.
+		expect(msgs.some((m) => m.op === "unregister-stack" && m.project === "ms-test-fail-down-a")).toBe(false);
+		expect(msgs.some((m) => m.op === "unregister-container" && m.name === "ms-test-fail-rm-standalone")).toBe(false);
+		// Succeeded stackB WAS unregistered cleanly despite stackA failing.
+		expect(msgs.some((m) => m.op === "unregister-stack" && m.project === "ms-test-ok-down-b")).toBe(true);
+		// Reaper remains armed (pipe not closed cleanly) so EOF on process exit sweeps stackA and container.
+		expect(instances[0]?.closed).toBe(false);
+	});
+
+	test("H1: TestStack.down() throws on non-zero compose down and keeps stack registered; removeContainer() unregisters on No such container but keeps registered on failure", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			exit: () => {},
+		});
+
+		let rmResponse = { output: "Error: daemon error", status: 1 };
+		let downStatus = 1;
+
+		const stack = createTestStack({
+			project: "ms-test-direct-fail",
+			lifecycle,
+			fetchWithTimeout: async () => new Response("{}", { status: 200 }),
+			runDocker: async (args) => {
+				if (args[0] === "rm") return rmResponse;
+				if (args.includes("down")) return { output: "down failed", status: downStatus };
+				return { output: "", status: 0 };
+			},
+			runDockerStreams: async (args) => {
+				if (args.includes("port") && args.at(-1) === "8080") return { stdout: "127.0.0.1:51211\n", stderr: "", status: 0 };
+				if (args.includes("port") && args.at(-1) === "8443") return { stdout: "127.0.0.1:51212\n", stderr: "", status: 0 };
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		await stack.up();
+		stack.trackContainer("ms-test-direct-fail-tone");
+
+		// Failed removeContainer keeps container tracked & registered.
+		await expect(stack.removeContainer("ms-test-direct-fail-tone")).rejects.toThrow(/rm -f/);
+		expect(stack.trackedContainers.has("ms-test-direct-fail-tone")).toBe(true);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container")).toBe(false);
+
+		// "No such container" counts as removed and unregisters cleanly.
+		rmResponse = { output: "Error response from daemon: No such container: ms-test-direct-fail-tone", status: 1 };
+		await stack.removeContainer("ms-test-direct-fail-tone");
+		expect(stack.trackedContainers.has("ms-test-direct-fail-tone")).toBe(false);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container" && m.name === "ms-test-direct-fail-tone")).toBe(true);
+
+		// Failed stack.down() throws and keeps stack registered on reaper.
+		await expect(stack.down()).rejects.toThrow(/down failed/);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-stack")).toBe(false);
+		expect(instances[0]?.closed).toBe(false);
+
+		// Retrying once compose down succeeds unregisters and closes reaper cleanly.
+		downStatus = 0;
+		await stack.down();
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-stack" && m.project === "ms-test-direct-fail")).toBe(true);
+		expect(instances[0]?.closed).toBe(true);
+	});
+
+	test("H2: SIGINT while runContainer is in flight keeps reaper registration armed and removes container if docker run finishes after teardown began", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const rmCalls: string[][] = [];
+		const exitCodes: number[] = [];
+
+		let resolveExit!: () => void;
+		const exited = new Promise<void>((r) => {
+			resolveExit = r;
+		});
+		let releaseDockerRun!: (res: { output: string; status: number }) => void;
+		let runStarted!: () => void;
+		const runInFlight = new Promise<void>((r) => {
+			runStarted = r;
+		});
+
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			runDocker: async (args) => {
+				if (args[0] === "rm") rmCalls.push(args);
+				return { output: "", status: 0 };
+			},
+			exit: (code) => {
+				exitCodes.push(code);
+				resolveExit();
+			},
+		});
+
+		const stack = createTestStack({
+			project: "ms-test-inflight-run",
+			lifecycle,
+			fetchWithTimeout: async () => new Response("{}", { status: 200 }),
+			runDocker: async (args) => {
+				if (args[0] === "run") {
+					runStarted();
+					return await new Promise<{ output: string; status: number }>((resolve) => {
+						releaseDockerRun = resolve;
+					});
+				}
+				if (args[0] === "rm") rmCalls.push(args);
+				return { output: "", status: 0 };
+			},
+			runDockerStreams: async (args) => {
+				if (args.includes("port") && args.at(-1) === "8080") return { stdout: "127.0.0.1:51221\n", stderr: "", status: 0 };
+				if (args.includes("port") && args.at(-1) === "8443") return { stdout: "127.0.0.1:51222\n", stderr: "", status: 0 };
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		await stack.up();
+		const pendingRun = stack.runContainer("racing-tone", ["img"], { detach: true, attachNetwork: true });
+		await runInFlight;
+
+		// Fire SIGINT while `docker run` is still pending!
+		signals.emit("SIGINT");
+		await exited;
+
+		expect(exitCodes).toEqual([130]);
+		const msgs = instances[0]?.messages ?? [];
+		const containerName = stack.containerName("racing-tone");
+		expect(msgs.some((m) => m.op === "register-container" && m.name === containerName)).toBe(true);
+		// Must NOT disarm the in-flight container even though `rm -f` returned status 0!
+		expect(msgs.some((m) => m.op === "unregister-container" && m.name === containerName)).toBe(false);
+		expect(instances[0]?.closed).toBe(false);
+
+		// Now `docker run` finally resolves after teardown began: it must immediately
+		// invoke `docker rm -f <name>` and STILL keep the reaper armed.
+		const rmCountBefore = rmCalls.length;
+		releaseDockerRun({ output: "container-id", status: 0 });
+		await pendingRun;
+
+		expect(rmCalls.slice(rmCountBefore)).toContainEqual(["rm", "-f", containerName]);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container" && m.name === containerName)).toBe(false);
+		expect(instances[0]?.closed).toBe(false);
+	});
+
+	test("H2: SIGINT while compose up is in flight keeps the stack armed on the reaper even if compose down returns 0", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const exitCodes: number[] = [];
+
+		let resolveExit!: () => void;
+		const exited = new Promise<void>((r) => {
+			resolveExit = r;
+		});
+		let releaseComposeUp!: (res: { output: string; status: number }) => void;
+		let upStarted!: () => void;
+		const upInFlight = new Promise<void>((r) => {
+			upStarted = r;
+		});
+
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			exit: (code) => {
+				exitCodes.push(code);
+				resolveExit();
+			},
+		});
+
+		const stack = createTestStack({
+			project: "ms-test-inflight-up",
+			lifecycle,
+			fetchWithTimeout: async () => new Response("{}", { status: 200 }),
+			runDocker: async (args) => {
+				if (args.includes("up")) {
+					upStarted();
+					return await new Promise<{ output: string; status: number }>((resolve) => {
+						releaseComposeUp = resolve;
+					});
+				}
+				return { output: "", status: 0 };
+			},
+			runDockerStreams: async (args) => {
+				if (args.includes("port") && args.at(-1) === "8080") return { stdout: "127.0.0.1:51231\n", stderr: "", status: 0 };
+				if (args.includes("port") && args.at(-1) === "8443") return { stdout: "127.0.0.1:51232\n", stderr: "", status: 0 };
+				return { stdout: "", stderr: "", status: 0 };
+			},
+		});
+
+		const pendingUp = stack.up().catch(() => {});
+		await upInFlight;
+
+		signals.emit("SIGINT");
+		await exited;
+
+		expect(exitCodes).toEqual([130]);
+		const msgs = instances[0]?.messages ?? [];
+		expect(msgs.some((m) => m.op === "register-stack" && m.project === "ms-test-inflight-up")).toBe(true);
+		expect(msgs.some((m) => m.op === "unregister-stack" && m.project === "ms-test-inflight-up")).toBe(false);
+		expect(instances[0]?.closed).toBe(false);
+
+		releaseComposeUp({ output: "interrupted", status: 130 });
+		await pendingUp;
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-stack" && m.project === "ms-test-inflight-up")).toBe(false);
+	});
+
+	test("H7: failed detached docker run runs docker rm -f before untracking, and keeps tracked if rm -f fails", async () => {
+		const { instances, spawnReaper } = createFakeReaperFactory();
+		const signals = createFakeSignalTarget();
+		const lifecycle = new TestLifecycle({
+			spawnReaper,
+			signalTarget: signals,
+			exit: () => {},
+		});
+
+		const calls: string[][] = [];
+		let rmResult = { output: "", status: 0 };
+
+		const stack = createTestStack({
+			project: "ms-test-failed-run",
+			lifecycle,
+			runDocker: async (args) => {
+				calls.push(args);
+				if (args[0] === "run") return { output: "failed to start", status: 125 };
+				if (args[0] === "rm") return rmResult;
+				return { output: "", status: 0 };
+			},
+		});
+
+		// Case 1: docker run fails, docker rm -f succeeds -> container removed first, then untracked.
+		const res1 = await stack.runContainer("bad-detach", ["img"], { detach: true });
+		expect(res1.status).toBe(125);
+		const runIdx = calls.findIndex((c) => c[0] === "run");
+		const rmIdx = calls.findIndex((c) => c[0] === "rm" && c.includes(res1.name));
+		expect(runIdx).toBeGreaterThanOrEqual(0);
+		expect(rmIdx).toBeGreaterThan(runIdx);
+		expect(stack.trackedContainers.has(res1.name)).toBe(false);
+		expect(instances[0]?.messages.some((m) => m.op === "unregister-container" && m.name === res1.name)).toBe(true);
+
+		// Case 2: docker run fails, docker rm -f also fails (not "No such container") -> stays tracked & registered!
+		rmResult = { output: "daemon unavailable", status: 1 };
+		const res2 = await stack.runContainer("bad-detach-rm-fail", ["img"], { detach: true });
+		expect(res2.status).toBe(125);
+		expect(stack.trackedContainers.has(res2.name)).toBe(true);
+		const lastInstance = instances.at(-1)!;
+		expect(lastInstance.messages.some((m) => m.op === "register-container" && m.name === res2.name)).toBe(true);
+		expect(lastInstance.messages.some((m) => m.op === "unregister-container" && m.name === res2.name)).toBe(false);
+		expect(lastInstance.closed).toBe(false);
+	});
 });
 
 interface ChildRunInfo {
@@ -293,13 +600,6 @@ interface ChildRunInfo {
 	helperContainer: string;
 	standaloneContainer: string;
 	reaperPid: number;
-}
-
-function nonEmptyLines(text: string): string[] {
-	return text
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0);
 }
 
 async function queryRunLeftovers(info: ChildRunInfo): Promise<{

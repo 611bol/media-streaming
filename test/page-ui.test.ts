@@ -69,7 +69,7 @@ await GlobalRegistrator.register({
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createTestStack, mediamtxImage, pollUntil, prepareStack, ROOT, run, type TestStack } from "./helpers";
+import { createTestStack, pollUntil, prepareStack, ROOT, run, type TestStack } from "./helpers";
 
 // Certs, images and the compiled catalogues are made before any hook timer
 // starts (see helpers.ts).
@@ -269,35 +269,10 @@ const WHIP_CHANNEL = "japanese";
 const PHONE_OFFLINE_JA = "接続していません";
 const OCCUPIED_MESSAGE_JA = "すでに";
 
-const FFMPEG_IMAGE = mediamtxImage(ROOT);
 const TONE_ROLE = "tone";
 
 function startTone(role: string, channel: string, seconds: number): Promise<{ name: string; output: string; status: number }> {
-	return currentStack().runContainer(
-		role,
-		[
-			"--entrypoint",
-			"ffmpeg",
-			FFMPEG_IMAGE,
-			"-re",
-			"-f",
-			"lavfi",
-			"-i",
-			"sine=frequency=440:sample_rate=48000",
-			"-ac",
-			"2",
-			"-c:a",
-			"libopus",
-			"-b:a",
-			"32k",
-			"-t",
-			String(seconds),
-			"-f",
-			"whip",
-			`http://mediamtx:8889/${channel}/whip`,
-		],
-		{ detach: true, removeOnExit: true, attachNetwork: true },
-	);
+	return currentStack().startTestTone(role, channel, seconds);
 }
 
 function removeTone(role: string): Promise<void> {

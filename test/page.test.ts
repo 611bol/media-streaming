@@ -31,7 +31,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestStack, docker, dockerPort, fetchWithTimeout, mediamtxImage, pollUntil, prepareStack, ROOT } from "./helpers";
+import { createTestStack, docker, dockerPort, fetchWithTimeout, pollUntil, prepareStack, ROOT } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -55,7 +55,6 @@ const STRICT_CHROME_ROLE = "chrome-strict";
 const LISTEN_ORIGIN = "http://caddy:8080";
 const BROADCAST_ORIGIN = "https://caddy:8443";
 
-const FFMPEG_IMAGE = mediamtxImage(ROOT);
 const TONE_ROLE = "tone";
 
 // Distinct Channels per scenario, so that no scenario reads the leftovers of
@@ -307,31 +306,7 @@ async function servedPlaylist(url: string): Promise<boolean> {
 }
 
 function startTone(role: string, channel: string, seconds: number): Promise<{ name: string; output: string; status: number }> {
-	return stack.runContainer(
-		role,
-		[
-			"--entrypoint",
-			"ffmpeg",
-			FFMPEG_IMAGE,
-			"-re",
-			"-f",
-			"lavfi",
-			"-i",
-			"sine=frequency=440:sample_rate=48000",
-			"-ac",
-			"2",
-			"-c:a",
-			"libopus",
-			"-b:a",
-			"32k",
-			"-t",
-			String(seconds),
-			"-f",
-			"whip",
-			`http://mediamtx:8889/${channel}/whip`,
-		],
-		{ detach: true, removeOnExit: true, attachNetwork: true },
-	);
+	return stack.startTestTone(role, channel, seconds);
 }
 
 let defaultWsUrl = "";

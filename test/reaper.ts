@@ -9,11 +9,17 @@
 // Compose stack and container owned by that dead run — without ever touching
 // other processes/worktrees or deleting the content-hashed test Caddy image.
 
-import { fileURLToPath } from "node:url";
+import {
+	type DockerRunner,
+	nonEmptyLines,
+	pidIsAlive,
+	ROOT as DEFAULT_ROOT,
+	runDockerStreams,
+	TEST_LABEL_FILTER,
+	TEST_OWNER_PID_LABEL as OWNER_PID_LABEL_KEY,
+} from "./docker-utils";
 
-const DEFAULT_ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
-const TEST_LABEL_FILTER = "label=mediastreaming.test=true";
-const OWNER_PID_LABEL_KEY = "mediastreaming.test.pid";
+export { pidIsAlive };
 
 export interface ReaperStackRegistration {
 	project: string;
@@ -121,45 +127,7 @@ export function applyReaperMessage(state: ReaperState, msg: ReaperMessage): void
 	}
 }
 
-export function pidIsAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-export type ReaperDockerRunner = (
-	args: string[],
-	env?: Record<string, string | undefined>,
-) => Promise<{ stdout: string; stderr: string; status: number }>;
-
-async function defaultDockerRunner(
-	cwd: string,
-	args: string[],
-	env?: Record<string, string | undefined>,
-): Promise<{ stdout: string; stderr: string; status: number }> {
-	const proc = Bun.spawn(["docker", ...args], {
-		cwd,
-		...(env ? { env } : {}),
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
-	const status = await proc.exited;
-	return { stdout, stderr, status };
-}
-
-function nonEmptyLines(text: string): string[] {
-	return text
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0);
-}
+export type ReaperDockerRunner = DockerRunner;
 
 export interface ReapOptions {
 	ownerPid: number | null;
@@ -174,7 +142,7 @@ export async function reapState(state: ReaperState, options: ReapOptions): Promi
 
 	const cwd = options.cwd ?? DEFAULT_ROOT;
 	const execDocker: ReaperDockerRunner =
-		options.runDocker ?? ((args, env) => defaultDockerRunner(cwd, args, env));
+		options.runDocker ?? ((args, env) => runDockerStreams(args, env, cwd));
 	const checkAlive = options.isPidAlive ?? pidIsAlive;
 	const waitOwnerExitMs = options.waitOwnerExitMs ?? 2000;
 

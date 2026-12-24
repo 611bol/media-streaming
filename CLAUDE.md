@@ -233,8 +233,9 @@ safely beside a live service stack, across concurrent git worktrees, and under
 HappyDOM global isolation). Active test stacks and ad-hoc containers are torn down
 automatically on `SIGINT`/`SIGTERM` by in-process signal handlers and on `SIGKILL`/abort by
 the detached pipe-watching reaper (`test/reaper.ts`), while preserving the content-hashed
-test Caddy image. Manual `docker compose ... -f test/docker-compose.test.yml up -d` preview
-runs keep defaulting Caddy to host ports `18080` and `18443`.
+test Caddy image. Manual `docker compose -p mediastreaming-test --env-file test/test.env -f docker-compose.yml -f test/docker-compose.test.yml up -d` preview
+runs use a dedicated project name (so they never share production's default project or
+Let's Encrypt `caddy_data` volume) and keep defaulting Caddy to host ports `18080` and `18443`.
 
 Clean up leaked Docker test resources, forgotten manual test-overlay stacks, or old
 content-hashed test Caddy images on demand with `bun run test:clean` (`scripts/test-clean.ts`):
