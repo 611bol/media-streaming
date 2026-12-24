@@ -148,11 +148,30 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   replaces the token at each use. Two parallel requests at renewal time send the same token,
   which can sign the Interpreter out. That is why the status poll reads the six
   playlists in turn, and why the poll, the WHIP `POST` and the WHIP `DELETE` share one queue,
-  `BroadcastController.#inTurn()`. Send any new request from that page through it. A turn is
-  given up after 10 seconds, and Stop never waits more than 3.
-  `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than Authentik's access-token life.
-  Staff must set that to `hours=1` themselves: Authentik 2026.11's admin form starts at
-  `minutes=5`, and only its database model says `hours=1`.
+  `BroadcastController.#inTurn()`. Send any new request from that page through it.
+- **Never put a plain timeout on the status poll.** A poll may be waiting for a renewal, and an
+  abort stops the renewal: the page then never gets the `401` that says the sign-in has
+  expired. A poll may also hold the browser's password prompt open, and an abort can close it.
+  After 10 seconds with no answer the panel says Unknown, and the poll waits on. Only a press
+  of Go Live or Stop gives it up, once it has had those 10 seconds. The page's own WHIP
+  requests end after 60 seconds. Stop never waits more than 3.
+- **An Authentik outage ends a sign-in when its access token expires, and slows the page
+  before that.** `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than the access token's
+  life. Staff must set that life to `hours=1` themselves: Authentik 2026.11's admin form starts
+  at `minutes=5`, and only its database model says `hours=1`. A sign-in then outlasts at least
+  56 minutes of outage. But once a renewal is due, `oauth2-proxy` tries it on every request,
+  and the request waits. A refused connection or an error costs nothing. For a silent network,
+  the `sysctls` and `dns_opt` in `docker-compose.yml` limit the wait: 16 seconds for the first
+  request and 6 for each later one, measured. Without them it is 60 or more, because
+  `oauth2-proxy` v7.15.6 has no option for it. **An Authentik that accepts the connection and
+  never answers has no limit**: requests hang even with a good access token, and the answer is
+  the fallback password. `test/stack.test.ts` and `test/page.test.ts` test the silent case.
+- **To remove an Interpreter, Staff must also end the sign-in they already have.** Authentik
+  checks the application's groups when somebody signs in. At a renewal, 2026.11.0 checks only
+  that the account is active. So a person who left the Interpreters group, but keeps a church
+  account, stays signed in for as long as a tab stays open. Staff must also delete that
+  person's refresh tokens, or deactivate the account. The next renewal then ends the sign-in.
+  The README has the steps.
 - **The 24 hours without use start when the Broadcast Page closes.** An open page polls every
   2 seconds, which renews the sign-in. So the time counts from when the tab is closed or the
   Mac sleeps. A tab left open on an awake Mac stays signed in.
@@ -309,7 +328,7 @@ Seven seams, all `bun:test` files, in the order `package.json`'s `"test"` script
 | `teardown.test.ts` | `TestLifecycle` signal handlers and detached reaper (`test/reaper.ts`) | `SIGINT`, `SIGTERM`, `SIGKILL`, and clean-exit cleanup leave zero leftovers or lingering reapers while keeping sibling stacks and the cached test Caddy image untouched |
 | `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered, the sign-in against both providers, the fallback script |
-| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish, a sign-in that expires while Live |
+| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish, a sign-in that expires while Live, a provider that goes silent while Live |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior, the expired sign-in's messages and buttons |
 
 See ADR 0007 for why the browser-driving seam is two files instead of one, and
@@ -522,7 +541,7 @@ Five things about it are worth knowing before changing it:
   the panel below cannot show another Channel as Muted. That needs the later status service.
 - **The page tells the media server being down apart from a Channel being free.** The
   playlist poll reads `200` as Live, `404` as not Live, `5xx` as *the media server is not
-  responding*, and no answer at all as unknown. A `5xx` is never read as free: a banner
+  responding*, and no answer as unknown. A `5xx` is never read as free: a banner
   says the server is not responding, and the go-live button is disabled until it
   recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
   and is not a management panel. One poll every two seconds reads all six playlists, and

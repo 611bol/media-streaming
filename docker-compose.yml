@@ -102,6 +102,15 @@ services:
     # It reads the provider's configuration once, when it starts, and exits if
     # it cannot. Docker then tries again, for as long as it takes.
     restart: unless-stopped
+    # How long a silent Authentik, or a silent internet link, holds up each request
+    # of the Broadcast Page. oauth2-proxy has no option for this. It gives a new
+    # connection 30 seconds and tries twice, so without these limits every request
+    # takes a minute, and the first can take longer. They hold in this container only.
+    sysctls:
+      net.ipv4.tcp_syn_retries: 1   # a new connection
+      net.ipv4.tcp_retries2: 5      # a connection that was already open
+    dns_opt:
+      - attempts:1                  # a name server that does not answer
     environment:
       OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?Set OIDC_ISSUER_URL in .env (the OpenID issuer of the church's Authentik)}
       OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:?Set OIDC_CLIENT_ID in .env (from the church's Authentik)}
@@ -110,10 +119,17 @@ services:
       # Must be registered in Authentik, character for character.
       OAUTH2_PROXY_REDIRECT_URL: https://${BROADCAST_HOST}:${BROADCAST_PORT:-8443}/oauth2/callback
       # How old a session is when the next request renews it with the provider.
-      # Keep it shorter than the access token's life in Authentik. The time between
-      # the two is how long an Authentik outage can last before it ends a sign-in.
-      # So Staff must set that life to `hours=1`: Authentik's form starts at
-      # `minutes=5`, which leaves one minute.
+      # Keep it shorter than the access token's life in Authentik. When a renewal
+      # fails, oauth2-proxy accepts the session until its access token expires. So
+      # an outage can last at least the time between the two: 56 minutes with
+      # `hours=1`, which Staff must set. Authentik's form starts at `minutes=5`,
+      # which leaves one minute.
+      #
+      # Each request during an outage tries the renewal first, and waits for it.
+      # That is instant when Authentik refuses the connection or answers an error,
+      # and seconds when it is silent (`sysctls` above). There is NO limit when
+      # Authentik accepts the connection and never answers: oauth2-proxy v7.15.6
+      # has no option for one. Those requests hang, even with a good access token.
       OAUTH2_PROXY_COOKIE_REFRESH: 4m
       # This server keeps no record of who used the Broadcast Page or when. This
       # log and the error log must be off for that, as well as the two logs at the

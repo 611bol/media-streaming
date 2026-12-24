@@ -51,11 +51,19 @@ const SPEECH_HOLD = 1500;
 // from this side anyway.
 const STOP_TIMEOUT = 3000;
 
-// How long one turn in the request queue may take before the page gives it up.
-// Without it, one request that is never answered would hold every later one. It
-// is well above STOP_TIMEOUT on purpose: a request that is given up may be the
-// one that is renewing the sign-in, and the renewal is then lost.
-const TURN_TIMEOUT = 10000;
+// How long a request may go unanswered before the page stops waiting for it:
+//   - the panel stops showing what older answers said, and
+//   - a Go Live or a Stop that waits behind it takes its place.
+// With nobody waiting, a poll is NEVER given up. It may be renewing the sign-in
+// while the provider is silent, and oauth2-proxy then stops the renewal too: the
+// page would never hear the 401 that says the sign-in has expired. It may also be
+// holding the browser's password prompt open, after Staff turned the fallback on,
+// and an abort can close that prompt.
+const UNANSWERED = 10000;
+
+// How long the page's own Go Live or Stop request may take in the end. Far more
+// than oauth2-proxy needs to give up a silent provider (docker-compose.yml).
+const PRESS_TIMEOUT = 60000;
 
 // What this machine remembers, and where. Client-side only: ADR 0001 is about
 // server-side state, and a desk that is always the Mandarin desk should not
@@ -195,10 +203,14 @@ export class BroadcastController extends Store<BroadcastView> {
 	#sessionUrl: string | null = null;
 	// True while Stop waits for the server's answer.
 	#stopping = false;
-	// The last turn in the request queue. See #inTurn().
+	// The last turn in the request queue, and the one in progress. See #inTurn().
 	#lastTurn: Promise<unknown> = Promise.resolve();
+	#turn: { giveUpAfter: (ms: number) => void } | null = null;
+	// How many presses of Go Live or Stop wait for their turn.
+	#pressesWaiting = 0;
 	// The poll now waiting or in flight, if any. A caller that arrives meanwhile
-	// shares it, so a slow server never makes a line of polls.
+	// shares it, so a slow server never makes a line of polls. A press of Go Live
+	// or Stop clears it, and that poll then ends early.
 	#statusPoll: Promise<void> | null = null;
 	#disposed = false;
 
@@ -306,11 +318,40 @@ export class BroadcastController extends Store<BroadcastView> {
 	// arrive together would bring the same token, and the Interpreter would be
 	// signed out (ADR 0008). `request` must pass the signal to each fetch().
 	//
-	// Only the DELETE of a page that is closing skips the queue: there is no later.
-	#inTurn<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
-		const turn = this.#lastTurn.then(() => request(AbortSignal.timeout(TURN_TIMEOUT)));
+	// Two requests skip the queue. #fillChannels() runs before the first poll, so
+	// it is alone. The DELETE of a page that is closing has no later turn to take.
+	#inTurn<T>(request: (signal: AbortSignal) => Promise<T>, press = false): Promise<T> {
+		const turn = this.#lastTurn.then(async () => {
+			if (press) this.#pressesWaiting -= 1;
+			const controller = new AbortController();
+			const started = Date.now();
+			const timers: ReturnType<typeof setTimeout>[] = [];
+			this.#turn = {
+				// Counted from when the turn began.
+				giveUpAfter: (ms) => {
+					timers.push(setTimeout(() => controller.abort(), Math.max(0, started + ms - Date.now())));
+				},
+			};
+			if (press) this.#turn.giveUpAfter(PRESS_TIMEOUT);
+			if (this.#pressesWaiting > 0) this.#turn.giveUpAfter(UNANSWERED);
+			try {
+				return await request(controller.signal);
+			} finally {
+				for (const timer of timers) clearTimeout(timer);
+				this.#turn = null;
+			}
+		});
 		this.#lastTurn = turn.catch(() => {});
 		return turn;
+	}
+
+	// A turn for Go Live or Stop. A person waits for it, so a poll in progress ends
+	// after the request it has in flight, and that request has UNANSWERED at most.
+	#pressInTurn(request: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+		this.#statusPoll = null;
+		this.#turn?.giveUpAfter(UNANSWERED);
+		this.#pressesWaiting += 1;
+		return this.#inTurn(request, true);
 	}
 
 	// --- the Channels -----------------------------------------------------
@@ -451,19 +492,28 @@ export class BroadcastController extends Store<BroadcastView> {
 	// one is the Channel whose answer decides whether the go-live button is
 	// enabled.
 	refreshStatuses(): Promise<void> {
-		this.#statusPoll ??= this.#inTurn((signal) => this.#pollStatuses(signal)).finally(() => {
-			this.#statusPoll = null;
+		if (this.#statusPoll) return this.#statusPoll;
+		const poll: Promise<void> = this.#inTurn((signal) => this.#pollStatuses(signal, () => this.#statusPoll === poll)).finally(() => {
+			if (this.#statusPoll === poll) this.#statusPoll = null;
 		});
-		return this.#statusPoll;
+		this.#statusPoll = poll;
+		return poll;
 	}
 
-	async #pollStatuses(signal: AbortSignal): Promise<void> {
+	// `wanted` turns false when Go Live or Stop is pressed. What this poll has
+	// learned is then from before the press, and must not be shown after it.
+	async #pollStatuses(signal: AbortSignal, wanted: () => boolean): Promise<void> {
 		// One Channel after another, never together, for the reason #inTurn() gives.
 		// A renewal can become due between any two of these, so to send the first
 		// one ahead of the others is not enough.
 		let statuses: Record<string, ChannelStatus> = {};
 		for (const { id } of this.state.channels) {
+			if (!wanted()) return;
+			const unanswered = setTimeout(() => {
+				if (wanted()) this.#showStatuses({});
+			}, UNANSWERED);
 			const answer = await channelStatusSignedIn(id, signal);
+			clearTimeout(unanswered);
 			// About the sign-in, not about a Channel: the others would say the same.
 			if (answer === "signInExpired") {
 				this.#markSignInExpired();
@@ -471,6 +521,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			}
 			statuses[id] = answer;
 		}
+		if (!wanted()) return;
 		const answers = Object.values(statuses);
 
 		// Only an answer from the media server shows that the sign-in is good
@@ -484,6 +535,11 @@ export class BroadcastController extends Store<BroadcastView> {
 		// The server may have stopped in the middle of this poll. The answers from
 		// before that are out of date, and must not call a Channel free.
 		if (serverDown) statuses = {};
+		this.#showStatuses(statuses, serverDown);
+	}
+
+	// A Channel that `statuses` does not name is one the page knows nothing about.
+	#showStatuses(statuses: Record<string, ChannelStatus>, serverDown = false): void {
 		if (this.state.live || this.state.starting) {
 			this.set({ statuses, serverDown });
 			return;
@@ -558,7 +614,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			await connection.setLocalDescription(await connection.createOffer());
 			await gathered(connection);
 
-			const response = await this.#inTurn((signal) =>
+			const response = await this.#pressInTurn((signal) =>
 				fetch(`/${channel}/whip`, {
 					method: "POST",
 					redirect: "manual",
@@ -649,10 +705,8 @@ export class BroadcastController extends Store<BroadcastView> {
 		}
 
 		if (refused) {
+			// Still Live, and still Muted: nothing unmutes while #stopping is true.
 			this.#stopping = false;
-			// Muted already. Said again, because an Interpreter who pressed Stop and
-			// is still Live must never be heard.
-			if (this.#sendTrack) this.#sendTrack.enabled = false;
 			this.#markSignInExpired();
 			return;
 		}
@@ -674,7 +728,7 @@ export class BroadcastController extends Store<BroadcastView> {
 		const timeout = new Promise<null>((resolve) => {
 			timer = setTimeout(() => resolve(null), STOP_TIMEOUT);
 		});
-		const answer = this.#inTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
+		const answer = this.#pressInTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
 		const response = await Promise.race([answer, timeout]);
 		clearTimeout(timer);
 		return response !== null && signInRefused(response);

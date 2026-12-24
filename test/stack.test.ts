@@ -1118,6 +1118,42 @@ describe.each([MOCK, AUTHENTIK])("the Broadcast Page's sign-in, with $name", (pr
     for (const name of await auth.identity()) expect(after).not.toContain(name);
   }, 60000);
 
+  // The mock only: its access tokens can be made to outlast a renewal that fails.
+  test.if(provider === MOCK)("a silent provider delays each request a little, and ends the sign-in only when the access token expires", async () => {
+    const client = auth.client();
+    const LIFE = 45;
+    await auth.setAccessTokenLife(LIFE);
+    await client.signIn();
+    const signedIn = Date.now();
+    const restore = await auth.silenceProvider();
+    try {
+      const ask = async () => {
+        const started = Date.now();
+        const { status } = await client.request("/channels.json", { signal: AbortSignal.timeout(60000) });
+        return { status, seconds: (Date.now() - started) / 1000 };
+      };
+      // Past OAUTH2_PROXY_COOKIE_REFRESH, so each request first tries a renewal.
+      await Bun.sleep(9000);
+      // This one may find a connection from the sign-in still open, which takes
+      // longer to give up than a new one.
+      const first = await ask();
+      expect(first.status).toBe(200);
+      expect(first.seconds).toBeLessThan(25);
+      const second = await ask();
+      expect(second.status).toBe(200);
+      expect(second.seconds).toBeGreaterThan(1);
+      expect(second.seconds).toBeLessThan(12);
+
+      await Bun.sleep(Math.max(0, signedIn + LIFE * 1000 + 500 - Date.now()));
+      const ended = await ask();
+      expect(ended.status).toBe(401);
+      expect(ended.seconds).toBeLessThan(12);
+    } finally {
+      await restore();
+      await auth.setAccessTokenLife(ACCESS_TOKEN_LIFE / 1000);
+    }
+  }, 120000);
+
   test("the media server is never told who the Interpreter is", async () => {
     const client = auth.client();
     await client.signIn();

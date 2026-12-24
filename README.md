@@ -296,7 +296,7 @@ privately.
    | Authorization flow | `default-provider-authorization-implicit-consent` | An Interpreter who already has an Authentik session comes back with no click. |
    | Grant types | Authorization code and refresh token, if your version has this setting | The second one renews the sign-in. |
    | Scopes | `openid` and `offline_access` | Without `offline_access`, each sign-in ends with its first access token. |
-   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. With `minutes=5`, an Authentik outage of about one minute can end it. |
+   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. If Authentik is down then, the sign-in lasts until its access token expires. That is at least 56 minutes with `hours=1`, and about one minute with `minutes=5`. |
    | Refresh token validity | `hours=24` | The sign-in ends after 24 hours without use. The default is 30 days. |
    | Refresh token threshold | `seconds=0`, the default | Each use gives a new refresh token, so the 24 hours start again. |
 
@@ -338,8 +338,22 @@ docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-p
 
 For a sign-in that Authentik refuses, look in Authentik's own log.
 
-If Staff remove a person in Authentik, that person cannot renew the sign-in or start a new
-broadcast after that. A broadcast that is already Live continues.
+#### Remove an Interpreter
+
+If the person's church account stays active, **it is not enough to remove them from the
+Interpreters group**. That stops a new sign-in. But Authentik 2026.11.0 does not check the group
+when it renews a sign-in, so a Broadcast Page that is already open stays signed in. Staff must
+do both steps in Authentik:
+
+1. Remove the person from the Interpreters group.
+2. Revoke the person's refresh tokens. Open the user in the admin interface. Under
+   **Credentials / Tokens**, open **OAuth Refresh Tokens**. Select each token for this
+   application, and delete it.
+
+If the person leaves the church, deactivate the account instead. That stops the renewal too.
+
+An open page then loses its sign-in at its next renewal, which is about 4 minutes away at most.
+A broadcast that is already Live continues after that. To end it, close the page on that Mac.
 
 ### Check the deployment
 
@@ -438,6 +452,10 @@ Channel.
 Use this procedure when Authentik, Microsoft or the internet is down before or during a
 service. It replaces the normal sign-in with a temporary password. A Staff member runs it
 **on the server**, in the `media-streaming` folder. The script needs no internet.
+
+A Broadcast Page that was open and signed in when the outage began stays signed in for 56
+minutes or more. But it can be slow, and can show its Channels as Unknown. If it does not
+respond, do not wait: use this procedure.
 
 1. Turn the fallback on:
 
