@@ -1,0 +1,488 @@
+{
+  "skills": {
+    "architect": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "b2c440fa359b72e30115258c62df7c96713dcac1fee0abb9e18033901d8a9982",
+      "skillPath": "skills/upstream/architect/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "arena": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "de650bda1f63b9f8ca64b59bb911044437cca5108ae8330f529367ba99959ec0",
+      "skillPath": "skills/upstream/arena/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "ask-matt": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "e653ea2535f029528ffbc15f3380a530b860c330dcae274199b4132b2adcd877",
+      "skillPath": "skills/upstream/ask-matt/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "babysit-pr": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "f2a2accd61adca30cbd828ba7690817d59ac84c02cb7a19b83729e2480a1179f",
+      "skillPath": "skills/upstream/babysit-pr/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "benchmark-checklist": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "adc8a48e433402b97a9b6f9393496ee0c02ae437cfc1aba709411c56fd6fb778",
+      "skillPath": "skills/upstream/benchmark-checklist/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "blast-radius": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "f9ec7353939c4449f2edb1cd195049f477b9ba6c0a869de75c7b440e27295f01",
+      "skillPath": "skills/upstream/blast-radius/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "bro": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "f20a76d629ff552e85205507bcab051cc33667943f2c5bb5879b0475f26c7429",
+      "skillPath": "skills/upstream/bro/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "catch-up": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "d5e7b97f1280345739aa97b840cdbbaa0c49386b3b1ad0e0975f584bbcdb68c2",
+      "skillPath": "skills/upstream/catch-up/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "code-review": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "1bcd7a01fbe7aac807def8ae9248b2c30ee8ccf0c4b66971de1b2f44eb8fcd9f",
+      "skillPath": "skills/upstream/code-review/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "codebase-design": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8",
+      "skillPath": "skills/upstream/codebase-design/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "correct": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "63f55b279f1298d3cabe91999063920cdc2a2f16a671cb8fbd87ddecc7fde216",
+      "skillPath": "skills/upstream/correct/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "council": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "3b6285136d0d36c0225eaa78006461a73369ba8e7cfb26d6d3c491c49a89e407",
+      "skillPath": "skills/upstream/council/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "create-formal-verification-skill": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "c968cb41c00203d7818089ff9356126f0e25aa0d5cb35031206f2558208ddcee",
+      "skillPath": "skills/upstream/create-formal-verification-skill/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "create-verification-skill": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "8a96bace9d61f0c3bfc226755a7de750cfc738f4e3c598430401077d9b9f42d6",
+      "skillPath": "skills/upstream/create-verification-skill/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "diagnosing-bugs": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "87c78ae966e591f9ceb177789cc5cc9de69277cd26679ffd36ca5300f430d513",
+      "skillPath": "skills/upstream/diagnosing-bugs/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "domain-modeling": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
+      "skillPath": "skills/upstream/domain-modeling/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "ea": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "ca8c051cb179efc66d625c90d5717b2c6366b36ec4b4426496adb3b104e93ed9",
+      "skillPath": "skills/upstream/ea/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "figure-it-out": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "54d3d1314433e4cc20226e549a00038d1c1f96df162726ddebdac4a4167dbc02",
+      "skillPath": "skills/upstream/figure-it-out/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "grill-me": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
+      "skillPath": "skills/upstream/grill-me/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "grill-with-docs": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "02e258f41d210f9b2e7cce9faf62b3c59e8fcebe5d2736369c3cd07d471324f8",
+      "skillPath": "skills/upstream/grill-with-docs/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "grilling": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "d5a97de4772ce8bd340be2870235fe94a0c97ec19cfb33f1d9459d59a9dbbd40",
+      "skillPath": "skills/upstream/grilling/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "handoff": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "1b0bcb3a4fc86b2fd3ced50146d519ae7a244097b56c9ae5c806e81654fddafb",
+      "skillPath": "skills/upstream/handoff/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "how": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "68d69cebe27179ed5fe090d44aa4841ea808ac0b68c41be2a09d36de6169fc4e",
+      "skillPath": "skills/upstream/how/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "implement": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "abe188a500831f368a485445255512b072da7c136d9be3ff3bc20c23b6109ee8",
+      "skillPath": "skills/upstream/implement/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "implement-spec": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "e7c9931a6b11f437d035be6138870be99e924ff717b5c568e80b4252cf316a2e",
+      "skillPath": "skills/upstream/implement-spec/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "improve-codebase-architecture": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "ba3c687d1f7e318ce14494332edac52d2ee8acc79ed5026b2772ee2fbc4212d3",
+      "skillPath": "skills/upstream/improve-codebase-architecture/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "in-your-own-words": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "eaacabc9a2c7a1a674334a4e01e5900a6f7a764d405237ce17d4e4200cf528be",
+      "skillPath": "skills/upstream/in-your-own-words/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "interrogate": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "6ff46e195a84e268860d3275811c47b0417ffeed0473cc56f27e0c6022f29c84",
+      "skillPath": "skills/upstream/interrogate/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "ketchup": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "4565d174559e75448ebbab8d550e686a7ac4cee7deebca00bed552f8c2678c19",
+      "skillPath": "skills/upstream/ketchup/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "ketchup-video": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "2cf5134c32cd8dd4d76f4c69bc0fc2036254cd77f6de1b6ec440ce8653fdd6be",
+      "skillPath": "skills/upstream/ketchup-video/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "leaving-pr-comments": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "9f449a959f0ec725163fe81aba820eb31ef7fd1959e6bbdfe3a176719367b0f5",
+      "skillPath": "skills/upstream/leaving-pr-comments/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "loop-me": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "5dac8f9919f3e1a528a4f1f00db07c81c3e6092e706376d81c697d16422ab163",
+      "skillPath": "skills/upstream/loop-me/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "maintain-formal-verification-skill": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "10c850aa0b1db151e2b196428c0166bebbb0ae307032d71bf1cadc82eb93e669",
+      "skillPath": "skills/upstream/maintain-formal-verification-skill/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "maintain-verification-skill": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "7e8fa052ad6e9935e53225dcadf7e1c29f2a9c1efc82bb8dd73d4d019fb2cb21",
+      "skillPath": "skills/upstream/maintain-verification-skill/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "modernize": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "0dfcef28bf1f2455748351c498ca3b67fc75e9cdf59524430c909c3965fdcd33",
+      "skillPath": "skills/upstream/modernize/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "no-comments": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "47f784bcba07d86b237a477bc5e9840670f677522149b9c8b128edff38ff23f4",
+      "skillPath": "skills/upstream/no-comments/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "no-prose": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "79954e463df80d65c911025fe79886a848dc7b1776fe3161fbdef613c41ea954",
+      "skillPath": "skills/upstream/no-prose/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "perfect-docs": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "6221bc87297bacbee693f46d6bb081b5e385ede64017c66a6b40dddddf4ffddf",
+      "skillPath": "skills/upstream/perfect-docs/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "poteto-mode": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "380f89a8c50451347d67f09a95a09dd6580b2b9f834a90c3c910f32d8dd306a2",
+      "skillPath": "skills/upstream/poteto-mode/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "pr": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "a66195583d0f9323004cdd4da169f93449071f29023671f3e31a916e740f6861",
+      "skillPath": "skills/upstream/pr/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "proof": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "4a83feb01eccab4aad31a6d85f225eb4765b0dc0edca67f9909bb64cd02668a4",
+      "skillPath": "skills/proof/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "prototype": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "3401d13909707b567ebffae8759651699929ab1a4a771b71a2de9730712c6361",
+      "skillPath": "skills/upstream/prototype/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "recall": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "4e7421b389d5cd4c781dcf4e18170dfaa014816001560f2708fc433dbb1493e8",
+      "skillPath": "skills/upstream/recall/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "reflect": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "2ffb9103a66a67d319c12a2f2c1cb92185e89379e337e95b9c3fca705d2cd6ca",
+      "skillPath": "skills/upstream/reflect/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "reframe": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "bd984cd86420a4b8ec8561d43767f99bfb3b1818f8ab823b264030c17daf31ef",
+      "skillPath": "skills/upstream/reframe/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "research": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "7662666af51f8b1672ed7d88360d4b82656da21bb7b11c49e956eeb3036b85d5",
+      "skillPath": "skills/upstream/research/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "retro": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "b8a9784599cae6ee8fcb214ae02ed857a1b36503ea1bc82bbe9fd8c149a87aaf",
+      "skillPath": "skills/upstream/retro/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "session-end": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "0634e7c862374b006744fe2f3cb44c935b06a6d6ac9be63fc7260b691bcfa936",
+      "skillPath": "skills/session-end/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "setup-matt-pocock-skills": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "aaebb918fccc4e490ccae386dfd35e9eb6064b803ca49143b03f8117dc657244",
+      "skillPath": "skills/upstream/setup-matt-pocock-skills/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "sharpen": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "27a8957e6dbd9c1f50228592b1aa1ef5598aef14d4c2047213a740ecdbfc217f",
+      "skillPath": "skills/upstream/sharpen/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "show-me-your-work": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "b3b8fc893360ad9551cc87636eeb41777a591a4860af256eae37481517c46c5b",
+      "skillPath": "skills/upstream/show-me-your-work/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "skill-creator": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "2d7f889e6ae93c6c27d699856942c336b5b8644537496987d5571043d059b1dc",
+      "skillPath": "skills/upstream/skill-creator/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "spec-to-pr": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "d8f770c00288dfa45f47f5ae91c58d2ef9c40083b6e11eeb393538ee41dc92fc",
+      "skillPath": "skills/spec-to-pr/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "swarm": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "7d295a089880bd1bf4ed0ce143b46453615104e8fcca77dc339b0f57015df24c",
+      "skillPath": "skills/upstream/swarm/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "takeover": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "3cd3b50b50005459839f9c77614a3e707121f3aad20b7b23c203813b6cf7b4fc",
+      "skillPath": "skills/upstream/takeover/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "tdd": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "bffd3030bb0bf970d839dbff3e643492a45932d2a33e61edc8f193f4f69159a1",
+      "skillPath": "skills/upstream/tdd/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "teach": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "94896cc672bd5e849e2da0708abd9b89a6b15d4c525e106cb1a84d741ddaf2f9",
+      "skillPath": "skills/upstream/teach/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "technical-writing": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "a073968ea82cfed3e31be2403ff824783d4a342b2fac551532df0d6c76f51af1",
+      "skillPath": "skills/upstream/technical-writing/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "to-questionnaire": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "0bcb2b31a45a3d176daa07c16d6532ee7819b802de081090c3fa856702767b13",
+      "skillPath": "skills/upstream/to-questionnaire/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "to-spec": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "eb934b5eda9523c7853a2741544bd4721ee1bea471f5a04f8397827f67bdbdda",
+      "skillPath": "skills/upstream/to-spec/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "to-tickets": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "47fd8213fdeb06518742443d9acee53deeded22572a88d8528dfca523234503b",
+      "skillPath": "skills/upstream/to-tickets/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "triage": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "4342a07c9ebe0696713ec93a883c46e56503a587a34d824fabab5ca61e3bdfbb",
+      "skillPath": "skills/upstream/triage/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "typescript-best-practices": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "fb35e49d1b6a48fa42d81fff0e4e9834b8f98e0ebcf188203680f1f4265df690",
+      "skillPath": "skills/upstream/typescript-best-practices/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "unslop": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "4bbcb6719a8f0f6f7fb46752e1c360791d7758a837708e300a06fc7d6907938c",
+      "skillPath": "skills/upstream/unslop/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "wait-what": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "70c9bf9f5a84b6849760f9492f569d5aa12307a0310323fde5f583144730c26c",
+      "skillPath": "skills/upstream/wait-what/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "wayfinder": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "06a01b840b54691c52a158e4f6da070eb7442743c6c7bb202ad39b5ccf312c10",
+      "skillPath": "skills/upstream/wayfinder/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "why": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "2050d10fff1d0fa6e19c0a96552a641af6a24f012614955a6dcf3763bf54ac3c",
+      "skillPath": "skills/upstream/why/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "wizard": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "08ebb4c1058bfc03cf75cce43c11291868d73c2b2371eaebed219d8ce45acd57",
+      "skillPath": "skills/upstream/wizard/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    },
+    "writing-for-agents": {
+      "commit": "cd72a1c098889d64051965bd704bf17f2518c331",
+      "computedHash": "e79a2476b2417b228922453478d9505a6b9af19f3a412e560728ce62ed3555ca",
+      "skillPath": "skills/upstream/writing-for-agents/SKILL.md",
+      "source": "pickaxe828/pkstack",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
