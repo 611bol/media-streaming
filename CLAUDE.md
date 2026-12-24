@@ -336,9 +336,15 @@ from the LAN. All six Channels also serve an AAC encoding, which `bun test` exer
 from publish to initialisation segment.
 
 **The Broadcast Page is built.** `web/broadcast/` holds it, and `web/shared/` holds the
-words it shows and the code that picks a language. An Interpreter picks an input, watches
-a level meter, picks a Channel, and goes Live over WHIP; the page remembers the Channel
-and the interface language on that machine. `test/page.test.ts` drives a real browser
+words it shows and the code that picks a language. Its visual palette, light/dark surfaces,
+font stack, and green/grey Channel badges match the Listen Page (#50): a full-bleed
+`#eef2f7` / `#1a1d23` header band holds the heading, a translated state pill (`Not live`,
+`Live`, or `Live · Muted`), and the compact language selector (no church logo, per #39),
+above a `34rem` single-column body with a `320px` minimum width. An Interpreter picks an
+input, watches a green level meter, picks a Channel, and goes Live over WHIP (`#golive` is
+solid `#166534` green; while Live, the round Mute button sits above an outlined red `Stop`
+button so an Interpreter never hits Stop when reaching for Mute); the page remembers the
+Channel and the interface language on that machine. `test/page.test.ts` drives a real browser
 against the running stack and proves the parts that need one — the level meter, that a browser
 publisher starts the AAC transcode, and mute (its Chrome containers are given a loud WAV as
 the fake microphone, because the default fake device is silent in headless Chrome); `test/page-ui.test.ts` proves the rest,

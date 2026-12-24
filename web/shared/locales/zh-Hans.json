@@ -21,6 +21,7 @@
   "broadcastPanelLive": "广播中",
   "broadcastPanelNotLive": "未广播",
   "broadcastPanelUnknown": "未知",
+  "broadcastPillLiveMuted": "广播中 · 已静音",
   "broadcastServerDown": "媒体服务器没有响应。服务器恢复之前，您无法开始广播。本页面会继续检查。",
   "broadcastMuteMuted": "已静音。点按取消静音。",
   "broadcastMuteHeard": "正在播出声音。点按静音。",
