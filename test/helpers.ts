@@ -8,7 +8,9 @@
 // shares — still need exactly one home. See issue #26 and ADR 0007 for why
 // this file exists and what it does not do.
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
@@ -35,6 +37,43 @@ export const COMPOSE_ARGS = [
 	"test/docker-compose.test.yml",
 ];
 export const LISTEN = "http://localhost:18080";
+
+export const TEST_CADDY_IMAGE_DEFAULT = "media-streaming-caddy:test";
+export const TEST_CADDY_IMAGE_PREFIX = "media-streaming-caddy:test-";
+
+// Deterministic 12-hex-char SHA-256 of the Caddy build context (`caddy/`).
+// Only relative paths and contents enter the digest, so two worktrees with
+// identical `caddy/` files share one image tag regardless of checkout path
+// or mtime, while any edit to `caddy/` derives a distinct tag.
+export function caddyContextHash(contextDir: string = `${ROOT}/caddy`): string {
+	const hash = createHash("sha256");
+	const walk = (dir: string, prefix: string): void => {
+		const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+		);
+		for (const entry of entries) {
+			const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+			const fullPath = join(dir, entry.name);
+			if (entry.isDirectory()) {
+				walk(fullPath, relPath);
+			} else if (entry.isSymbolicLink()) {
+				const target = readlinkSync(fullPath);
+				hash.update(`symlink\0${relPath}\0${target}\0`);
+			} else if (entry.isFile()) {
+				const content = readFileSync(fullPath);
+				hash.update(`file\0${relPath}\0${content.byteLength}\0`);
+				hash.update(content);
+				hash.update("\0");
+			}
+		}
+	};
+	walk(contextDir, "");
+	return hash.digest("hex").slice(0, 12);
+}
+
+export function testCaddyImage(contextDir: string = `${ROOT}/caddy`): string {
+	return `${TEST_CADDY_IMAGE_PREFIX}${caddyContextHash(contextDir)}`;
+}
 
 // The media server image, read from docker-compose.yml so a test can never
 // assert against a different image from the one production runs.
@@ -81,15 +120,61 @@ export async function fetchWithTimeout(url: string, timeoutMs: number): Promise<
 
 // Runs a command, returning its combined stdout+stderr and exit code, never
 // throwing — every caller here wants to assert on a failure, not catch one.
-export async function run(command: string, args: string[]): Promise<{ output: string; status: number }> {
-	const proc = Bun.spawn([command, ...args], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+export async function run(
+	command: string,
+	args: string[],
+	env?: Record<string, string | undefined>,
+): Promise<{ output: string; status: number }> {
+	const proc = Bun.spawn([command, ...args], {
+		cwd: ROOT,
+		...(env ? { env } : {}),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
 	const status = await proc.exited;
 	return { output: stdout + stderr, status };
 }
 
-export function docker(args: string[]): Promise<{ output: string; status: number }> {
-	return run("docker", args);
+export function docker(
+	args: string[],
+	env?: Record<string, string | undefined>,
+): Promise<{ output: string; status: number }> {
+	return run("docker", args, env);
+}
+
+// Environment for automated Docker Compose invocations: pins TEST_CADDY_IMAGE
+// to this worktree's content-hashed tag so neither a shell override nor a
+// rebuild can touch production's media-streaming-caddy:cloudflare.
+export function composeEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (value !== undefined) env[key] = value;
+	}
+	env.TEST_CADDY_IMAGE = testCaddyImage();
+	for (const [key, value] of Object.entries(extra)) {
+		if (value === undefined) delete env[key];
+		else env[key] = value;
+	}
+	return env;
+}
+
+// Ensures the content-hashed test Caddy image exists locally, skipping the
+// build whenever another run or sibling worktree with an identical `caddy/`
+// context has already built it.
+export async function ensureTestCaddyImage(
+	options: { contextDir?: string; runDocker?: typeof docker } = {},
+): Promise<{ image: string; built: boolean }> {
+	const image = testCaddyImage(options.contextDir);
+	const execDocker = options.runDocker ?? docker;
+	const present = await execDocker(["image", "inspect", image]);
+	if (present.status === 0) return { image, built: false };
+	const built = await execDocker(
+		[...COMPOSE_ARGS, "build", "caddy"],
+		composeEnv({ TEST_CADDY_IMAGE: image }),
+	);
+	if (built.status !== 0) throw new Error(`docker compose build failed:\n${built.output}`);
+	return { image, built: true };
 }
 
 // prepareStack()
@@ -99,7 +184,8 @@ export function docker(args: string[]): Promise<{ output: string; status: number
 //   - certs/, the git-ignored self-signed placeholder the test overlay mounts.
 //     It is made with openssl when it is missing.
 //   - the images. The first xcaddy build takes about 100 seconds, which is more
-//     than any beforeAll waits, so it is built here, with its own long wait.
+//     than any beforeAll waits, so it is built here into a content-hashed tag
+//     (media-streaming-caddy:test-<sha256-12>) when not already present locally.
 //   - the compiled Lingui catalogues (web/shared/locales/*.ts, git-ignored),
 //     which test/page-ui.test.ts imports with the pages themselves.
 // Each test file calls this once at the top, with `await`.
@@ -124,8 +210,7 @@ export function prepareStack(): Promise<void> {
 		}
 		const catalogs = await run("bun", ["run", "catalogs"]);
 		if (catalogs.status !== 0) throw new Error(`the Lingui catalogues did not compile:\n${catalogs.output}`);
-		const built = await run("docker", [...COMPOSE_ARGS, "build"]);
-		if (built.status !== 0) throw new Error(`docker compose build failed:\n${built.output}`);
+		await ensureTestCaddyImage();
 	})();
 	return prepared;
 }
@@ -138,7 +223,7 @@ export function prepareStack(): Promise<void> {
 // file still owns its own beforeAll/afterAll; these two just stop the exact
 // `docker compose` invocation from being retyped three times.
 export async function bringUpStack(): Promise<void> {
-	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"]);
+	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"], composeEnv());
 	if (status !== 0) {
 		throw new Error("could not start the stack; is another copy already using :18080/:18443?");
 	}
@@ -150,5 +235,5 @@ export async function tearDownStack(extraContainers: string[] = []): Promise<voi
 	for (const name of extraContainers) {
 		await docker(["rm", "-f", name]);
 	}
-	await docker([...COMPOSE_ARGS, "down", "-v", "--remove-orphans"]);
+	await docker([...COMPOSE_ARGS, "down", "-v", "--remove-orphans"], composeEnv());
 }

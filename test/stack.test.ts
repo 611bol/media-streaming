@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { simulateListeners, traffic, type LoadReport } from "../scripts/simulate-listeners";
-import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, prepareStack, ROOT, tearDownStack } from "./helpers";
+import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, composeEnv, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, prepareStack, ROOT, tearDownStack } from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
@@ -197,7 +197,12 @@ async function bodyOf(url: string, timeoutMs: number): Promise<string> {
 // Reading only stdout here keeps "published nowhere" reading as an empty
 // string rather than that error text.
 async function composePortStdout(service: string, port: number): Promise<string> {
-  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "port", service, String(port)], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "port", service, String(port)], {
+    cwd: ROOT,
+    env: composeEnv(),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const stdout = await new Response(proc.stdout).text();
   await proc.exited;
   return stdout.trim();
@@ -868,9 +873,7 @@ async function broadcastStatus(path: string): Promise<number> {
 // argument it mounts the sample folder again, as the overlay does by default.
 // MediaMTX is not touched, so nothing else in the stack changes.
 async function recreateCaddyWithBranding(dir?: string): Promise<void> {
-  const env: Record<string, string> = { ...(process.env as Record<string, string>) };
-  if (dir) env.TEST_BRANDING_DIR = dir;
-  else delete env.TEST_BRANDING_DIR;
+  const env = composeEnv({ TEST_BRANDING_DIR: dir });
   const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "up", "-d", "--no-deps", "--force-recreate", "caddy"], {
     cwd: ROOT,
     env,
@@ -885,7 +888,7 @@ async function recreateCaddyWithBranding(dir?: string): Promise<void> {
 
 describe("the church's logo, with the sample branding folder", () => {
   test("the test stack mounts its own sample folder, never the deployment's branding/", async () => {
-    const { output, status } = await docker([...COMPOSE_ARGS, "config", "--format", "json"]);
+    const { output, status } = await docker([...COMPOSE_ARGS, "config", "--format", "json"], composeEnv());
     expect(status).toBe(0);
     const config = JSON.parse(output);
     const mount = (config.services.caddy.volumes as { source: string; target: string }[]).find((v) => v.target === "/branding");

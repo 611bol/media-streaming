@@ -6,9 +6,9 @@
 // already documents, with assertions around it.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { docker, mediamtxImage, ROOT, run } from "./helpers";
+import { COMPOSE_ARGS, docker, ensureTestCaddyImage, mediamtxImage, ROOT, run, testCaddyImage } from "./helpers";
 
 const CONTAINER = "mediastreaming-config-test";
 
@@ -105,20 +105,30 @@ test("the image carries an ffmpeg that encodes AAC", () => {
 const REQUIRED_KEYS = ["BROADCAST_HOST", "CF_API_TOKEN", "ACME_EMAIL", "LAN_IP"];
 
 const KEYS_FROM_ENV_FILE = [...REQUIRED_KEYS, "LISTEN_PORT", "BROADCAST_PORT"];
+const OVERLAY_KEYS = ["TEST_CADDY_IMAGE"];
 
 // Compose lets the shell override an env file, so a maintainer's exported
-// LAN_IP must not decide these tests.
+// LAN_IP or TEST_CADDY_IMAGE must not decide these tests.
 function cleanEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !KEYS_FROM_ENV_FILE.includes(key)) env[key] = value;
+    if (value !== undefined && !KEYS_FROM_ENV_FILE.includes(key) && !OVERLAY_KEYS.includes(key)) env[key] = value;
   }
   return env;
 }
 
-async function composeConfig(envFile: string, files: string[] = ["docker-compose.yml"]) {
+async function composeConfig(
+  envFile: string,
+  files: string[] = ["docker-compose.yml"],
+  extraEnv: Record<string, string> = {},
+) {
   const args = ["compose", "--env-file", envFile, ...files.flatMap((f) => ["-f", f]), "config", "--format", "json"];
-  const proc = Bun.spawn(["docker", ...args], { cwd: ROOT, env: cleanEnv(), stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["docker", ...args], {
+    cwd: ROOT,
+    env: { ...cleanEnv(), ...extraEnv },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   const status = await proc.exited;
   return { status, stdout, stderr, json: status === 0 ? JSON.parse(stdout) : undefined };
@@ -200,6 +210,118 @@ test("the test stack keeps its own ports and takes no production value", async (
   // Empty hostname: the test site answers on any name, with the self-signed certificate.
   expect(caddy.environment.BROADCAST_HOST).toBe("");
   expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("");
+});
+
+test("production Compose keeps media-streaming-caddy:cloudflare", async () => {
+  const result = await composeConfig(envFileWithout());
+  expect(result.status).toBe(0);
+  expect(result.json.services.caddy.image).toBe("media-streaming-caddy:cloudflare");
+});
+
+test("the test overlay defaults Caddy to a test-only image tag", async () => {
+  const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
+  expect(result.status).toBe(0);
+  expect(result.json.services.caddy.image).toBe("media-streaming-caddy:test");
+});
+
+test("the test overlay accepts an explicit TEST_CADDY_IMAGE override", async () => {
+  const override = "media-streaming-caddy:test-0123456789ab";
+  const result = await composeConfig(
+    "test/test.env",
+    ["docker-compose.yml", "test/docker-compose.test.yml"],
+    { TEST_CADDY_IMAGE: override },
+  );
+  expect(result.status).toBe(0);
+  expect(result.json.services.caddy.image).toBe(override);
+});
+
+test("testCaddyImage derives a deterministic content-hashed tag shared across identical worktrees", () => {
+  const copyA = mkdtempSync(`${tmpdir()}/caddy-ctx-a-`);
+  const copyB = mkdtempSync(`${tmpdir()}/caddy-ctx-b-`);
+  try {
+    cpSync(`${ROOT}/caddy`, copyA, { recursive: true });
+    cpSync(`${ROOT}/caddy`, copyB, { recursive: true });
+    const repoTag = testCaddyImage();
+    expect(repoTag).toMatch(/^media-streaming-caddy:test-[0-9a-f]{12}$/);
+    expect(testCaddyImage(copyA)).toBe(repoTag);
+    expect(testCaddyImage(copyB)).toBe(repoTag);
+  } finally {
+    rmSync(copyA, { recursive: true, force: true });
+    rmSync(copyB, { recursive: true, force: true });
+  }
+});
+
+test("modifying or adding files in the Caddy build context produces a distinct image tag", () => {
+  const unmodified = mkdtempSync(`${tmpdir()}/caddy-ctx-base-`);
+  const modifiedDockerfile = mkdtempSync(`${tmpdir()}/caddy-ctx-mod-`);
+  const extraNestedFile = mkdtempSync(`${tmpdir()}/caddy-ctx-extra-`);
+  try {
+    cpSync(`${ROOT}/caddy`, unmodified, { recursive: true });
+    cpSync(`${ROOT}/caddy`, modifiedDockerfile, { recursive: true });
+    cpSync(`${ROOT}/caddy`, extraNestedFile, { recursive: true });
+
+    const baseTag = testCaddyImage(unmodified);
+    writeFileSync(
+      `${modifiedDockerfile}/Dockerfile`,
+      `${readFileSync(`${modifiedDockerfile}/Dockerfile`, "utf8")}\n# extra module\n`,
+    );
+    mkdirSync(`${extraNestedFile}/sub`, { recursive: true });
+    writeFileSync(`${extraNestedFile}/sub/note.txt`, "branch-only file\n");
+
+    const modTag = testCaddyImage(modifiedDockerfile);
+    const extraTag = testCaddyImage(extraNestedFile);
+    expect(modTag).toMatch(/^media-streaming-caddy:test-[0-9a-f]{12}$/);
+    expect(extraTag).toMatch(/^media-streaming-caddy:test-[0-9a-f]{12}$/);
+    expect(modTag).not.toBe(baseTag);
+    expect(extraTag).not.toBe(baseTag);
+    expect(extraTag).not.toBe(modTag);
+  } finally {
+    rmSync(unmodified, { recursive: true, force: true });
+    rmSync(modifiedDockerfile, { recursive: true, force: true });
+    rmSync(extraNestedFile, { recursive: true, force: true });
+  }
+});
+
+test("ensureTestCaddyImage skips rebuilding when the content-hashed tag already exists locally", async () => {
+  const calls: { args: string[]; env?: Record<string, string | undefined> }[] = [];
+  const expectedTag = testCaddyImage();
+  const result = await ensureTestCaddyImage({
+    runDocker: async (args, env) => {
+      calls.push({ args, env });
+      return { output: "[]", status: 0 };
+    },
+  });
+  expect(result).toEqual({ image: expectedTag, built: false });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.args).toEqual(["image", "inspect", expectedTag]);
+});
+
+test("ensureTestCaddyImage builds into TEST_CADDY_IMAGE when the tag is missing locally", async () => {
+  const calls: { args: string[]; env?: Record<string, string | undefined> }[] = [];
+  const expectedTag = testCaddyImage();
+  const result = await ensureTestCaddyImage({
+    runDocker: async (args, env) => {
+      calls.push({ args, env });
+      if (args[0] === "image" && args[1] === "inspect") return { output: "Error: No such image", status: 1 };
+      return { output: "built ok", status: 0 };
+    },
+  });
+  expect(result).toEqual({ image: expectedTag, built: true });
+  expect(calls).toHaveLength(2);
+  expect(calls[0]?.args).toEqual(["image", "inspect", expectedTag]);
+  expect(calls[1]?.args).toEqual([...COMPOSE_ARGS, "build", "caddy"]);
+  expect(calls[1]?.env?.TEST_CADDY_IMAGE).toBe(expectedTag);
+});
+
+test("ensureTestCaddyImage throws when docker compose build fails", async () => {
+  await expect(
+    ensureTestCaddyImage({
+      runDocker: async (args) => {
+        if (args[0] === "image" && args[1] === "inspect") return { output: "missing", status: 1 };
+        return { output: "xcaddy compile failed", status: 1 };
+      },
+    }),
+  ).rejects.toThrow("xcaddy compile failed");
 });
 
 test(".env is ignored by git and .env.example is not", async () => {

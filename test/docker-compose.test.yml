@@ -19,8 +19,11 @@
 # The container names and the published ports are also moved aside, so a test
 # run cannot collide with a stack the volunteer left running. The service
 # names are untouched, so the test publisher still reaches the server at
-# `mediamtx` exactly as Caddy does. The image and the config files are left
-# exactly as production runs them.
+# `mediamtx` exactly as Caddy does. Caddy's image tag is moved to a test-only
+# tag (defaulting to `media-streaming-caddy:test`, or a content-hashed tag
+# during automated test runs) so test builds never overwrite production's
+# `media-streaming-caddy:cloudflare`; the Caddy Dockerfile, MediaMTX image,
+# and config files are left exactly as production runs them.
 #
 # MediaMTX publishes no port at all here. Production publishes 8189/udp for
 # the interpreter Macs on the LAN; the test publisher is on the compose
@@ -43,6 +46,10 @@ services:
     ports: !override []
 
   caddy:
+    # Dedicated test-only tag so test builds never overwrite production's
+    # media-streaming-caddy:cloudflare. Automated test runs override this with
+    # a content-hashed tag (media-streaming-caddy:test-<sha256-12>) from caddy/.
+    image: ${TEST_CADDY_IMAGE:-media-streaming-caddy:test}
     container_name: caddy-test
     # The test site answers on any name, with the self-signed certificate in
     # certs/. No ACME, no network, and no production value reaches it.

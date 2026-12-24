@@ -114,12 +114,20 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   block from the file `$BROADCAST_TLS` names: `caddy/tls-acme.caddy` in production,
   `test/tls-selfsigned.caddy` in the test overlay. The Listen site stays `http://` and
   never asks for a certificate. The Cloudflare record must be "DNS only".
-- **The test stack never reads `.env`.** `COMPOSE_ARGS` in `test/helpers.ts` passes
-  `--env-file test/test.env`, and the overlay sets an empty `BROADCAST_HOST` (the site
-  answers on any name) and the self-signed `certs/` placeholder. `certs/` is git-ignored;
-  the test files make the placeholder with openssl when it is missing (`prepareStack()` in
-  `test/helpers.ts`, which also builds the images first, so the ~100 s xcaddy build never
-  runs inside a test hook's timer). Real Let's
+- **The test stack never reads `.env`, and never overwrites production's Caddy image tag.**
+  `COMPOSE_ARGS` in `test/helpers.ts` passes `--env-file test/test.env`, and the overlay
+  sets an empty `BROADCAST_HOST` (the site answers on any name) and the self-signed
+  `certs/` placeholder. `certs/` is git-ignored; the test files make the placeholder with
+  openssl when it is missing (`prepareStack()` in `test/helpers.ts`). Production
+  `docker-compose.yml` builds and tags Caddy as `media-streaming-caddy:cloudflare`;
+  `test/docker-compose.test.yml` overrides `caddy.image` with
+  `${TEST_CADDY_IMAGE:-media-streaming-caddy:test}` so manual test-overlay runs default to
+  a dedicated test-only tag. Automated test preparation (`prepareStack()` /
+  `ensureTestCaddyImage()` in `test/helpers.ts`) hashes the files in `caddy/` to
+  `media-streaming-caddy:test-<sha256-12>`, passes it via `TEST_CADDY_IMAGE`, and skips
+  rebuilding when that tag already exists locally — so worktrees with an identical `caddy/`
+  share one cached test image without running the ~100 s xcaddy build inside a test hook's
+  timer, while branches that edit `caddy/` build into their own isolated tag. Real Let's
   Encrypt issuance is not tested; check it by hand on the production server.
 - **Adding a language is a two-file edit, and `mediamtx.yml` is touched twice** — the name
   goes into the ingest pattern's alternation, and a matching `<id>-aac` path is added

@@ -69,7 +69,7 @@ await GlobalRegistrator.register({
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { COMPOSE_ARGS, COMPOSE_NETWORK, docker, LISTEN, mediamtxImage, pollUntil, ROOT, run, tearDownStack, prepareStack } from "./helpers";
+import { COMPOSE_ARGS, COMPOSE_NETWORK, composeEnv, docker, LISTEN, mediamtxImage, pollUntil, ROOT, run, tearDownStack, prepareStack } from "./helpers";
 
 // Certs, images and the compiled catalogues are made before any hook timer
 // starts (see helpers.ts).
@@ -100,7 +100,7 @@ async function rawFetchWithTimeout(url: string, timeoutMs: number): Promise<Resp
 // comment). tearDownStack has no fetch in it at all, so that one is reused
 // as-is.
 async function bringUpTestStack(): Promise<void> {
-	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"]);
+	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"], composeEnv());
 	if (status !== 0) {
 		throw new Error("could not start the stack; is another copy already using :18080/:18443?");
 	}
