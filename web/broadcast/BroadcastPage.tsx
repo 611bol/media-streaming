@@ -58,7 +58,7 @@ const PANEL_BADGE: Record<PanelStatus, string> = {
 const FIELD_LABEL = "text-sm font-semibold text-[#374151] dark:text-[#e5e7eb]";
 const FIELD_SELECT =
 	"h-12 rounded-xl border-2 border-[#d1d5db] bg-[#f3f4f6] text-base font-medium text-[#111827] shadow-none dark:border-[#3f444d] dark:bg-[#1f2228] dark:text-[#f3f4f6]";
-const SOLID_ALERT = "rounded-xl border-2 border-[#b91c1c] bg-[#b91c1c] px-4 py-3 text-base font-bold text-white";
+const SOLID_ALERT = "rounded-xl border-2 border-[#b91c1c] bg-[#b91c1c] font-bold";
 
 function LiveDot() {
 	return <span aria-hidden="true" className="broadcast-live-dot size-2 shrink-0 rounded-full bg-[#22c55e]" />;
@@ -162,7 +162,6 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 						    without reading a language they do not know. */}
 						<NativeSelect
 							id="language"
-							aria-label={t("languageLabel")}
 							value={view.language}
 							onChange={(event) => controller.chooseLanguage(event.target.value)}
 							wrapperClassName="w-auto"
@@ -231,7 +230,7 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 				<Button
 					id="golive"
 					size="lg"
-					className="h-12 w-full rounded-xl bg-[#166534] text-base font-bold text-white shadow-none hover:bg-[#14532d] dark:bg-[#166534] dark:text-white dark:hover:bg-[#15803d]"
+					className="w-full rounded-xl bg-[#166534] font-bold text-white shadow-none hover:bg-[#14532d] dark:hover:bg-[#15803d]"
 					hidden={view.live}
 					disabled={goLiveDisabled}
 					onClick={controller.goLive}
@@ -293,7 +292,7 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 					id="stop"
 					size="lg"
 					variant="outline"
-					className="mt-4 h-12 w-full rounded-xl border-2 border-[#b91c1c] bg-transparent text-base font-semibold text-[#b91c1c] shadow-none hover:bg-[#b91c1c]/10 dark:border-[#b91c1c] dark:text-[#fca5a5] dark:hover:bg-[#b91c1c]/20"
+					className="mt-4 w-full rounded-xl border-2 border-[#b91c1c] bg-transparent font-semibold text-[#b91c1c] shadow-none hover:bg-[#b91c1c]/10 hover:text-[#b91c1c] dark:text-[#fca5a5] dark:hover:bg-[#b91c1c]/20 dark:hover:text-[#fca5a5]"
 					hidden={!view.live}
 					onClick={controller.stop}
 				>
@@ -311,7 +310,7 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 					<ul
 						id="channel-panel"
 						aria-labelledby="channel-panel-heading"
-						className="m-0 list-none divide-y divide-[#d1d5db] overflow-hidden rounded-xl border-2 border-[#d1d5db] bg-white p-0 dark:divide-[#3f444d] dark:border-[#3f444d] dark:bg-[#1f2228]"
+						className="m-0 list-none divide-y divide-[#d1d5db] overflow-hidden rounded-xl border-2 border-[#d1d5db] bg-white p-0 dark:divide-[#3f444d] dark:border-[#3f444d] dark:bg-[#0f1115]"
 					>
 						{view.channels.map((channel) => {
 							const status = panelStatusOf(view.statuses[channel.id]);

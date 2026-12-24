@@ -726,7 +726,17 @@ describe("the Listen Page and the Broadcast Page", () => {
 			const mute = document.querySelector<HTMLButtonElement>("#mute")!;
 			const stop = document.querySelector<HTMLButtonElement>("#stop")!;
 			expect(Boolean(mute.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
-			expectClasses(stop, ["border-[#b91c1c]", "text-[#b91c1c]", "dark:text-[#fca5a5]", "rounded-xl"]);
+			expectClasses(stop, [
+				"border-[#b91c1c]",
+				"text-[#b91c1c]",
+				"hover:text-[#b91c1c]",
+				"dark:text-[#fca5a5]",
+				"dark:hover:text-[#fca5a5]",
+				"rounded-xl",
+			]);
+			expect(stop.className).not.toContain("hover:text-accent-foreground");
+			expectClasses(document.querySelector<HTMLElement>("#muted-warning")!, ["bg-[#b91c1c]", "border-[#b91c1c]"]);
+			expectClasses(document.querySelector<HTMLElement>("#status")!, ["bg-[#f3f4f6]", "dark:bg-[#1f2228]"]);
 		},
 		30000,
 	);
@@ -832,12 +842,17 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// this checks is the page's own side of a session.
 			const real = globalThis.fetch;
 			const calls: Array<{ url: string; method: string; keepalive: boolean }> = [];
+			let resolveWhipPost: (() => void) | null = null;
+			const whipGate = new Promise<void>((resolve) => {
+				resolveWhipPost = resolve;
+			});
 			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 				const url = new URL(raw, location.href);
 				const method = init?.method ?? "GET";
 				calls.push({ url: url.href, method, keepalive: init?.keepalive === true });
 				if (url.pathname === `/${WHIP_CHANNEL}/whip` && method === "POST") {
+					await whipGate;
 					return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
 				}
 				if (url.pathname.startsWith(`/${WHIP_CHANNEL}/whip/`)) return new Response(null, { status: 200 });
@@ -851,7 +866,14 @@ describe("the Listen Page and the Broadcast Page", () => {
 				await waitFor(() => document.querySelector<HTMLButtonElement>("#golive")!.disabled === false, 15000, "the go-live button to be enabled");
 
 				const before = clones.length;
+				const pill = document.querySelector<HTMLElement>("#broadcast-state-pill")!;
 				await click("#golive");
+				// While connecting (`starting`), the status card says Connecting
+				// while the header pill stays Not live (#50).
+				await waitFor(() => text("#status").includes("Connecting"), 5000, "the connecting status while WHIP is in flight");
+				expect(pill.dataset.state).toBe("notLive");
+				expect(pill.textContent).toBe("Not live");
+				resolveWhipPost!();
 				await waitFor(() => document.querySelector<HTMLButtonElement>("#stop")!.hidden === false, 15000, "the page to be Live");
 
 				// Going Live starts Muted, and the track sent is a clone of the
@@ -860,7 +882,6 @@ describe("the Listen Page and the Broadcast Page", () => {
 				expect(clones.length).toBe(before + 1);
 				expect(sent.enabled).toBe(false);
 				const mute = document.querySelector<HTMLButtonElement>("#mute")!;
-				const pill = document.querySelector<HTMLElement>("#broadcast-state-pill")!;
 				expect(mute.hidden).toBe(false);
 				expect(mute.dataset.state).toBe("muted");
 				expectClasses(mute, ["bg-[#166534]"]);
@@ -868,9 +889,15 @@ describe("the Listen Page and the Broadcast Page", () => {
 				expect(pill.textContent).toBe("Live · Muted");
 				expectClasses(pill, ["bg-[#e9f8ef]", "dark:bg-[#12291c]"]);
 				expect(pill.querySelector(".broadcast-live-dot")).not.toBeNull();
+				expectClasses(document.querySelector<HTMLElement>("#status")!, ["bg-[#e9f8ef]", "dark:bg-[#12291c]"]);
 				expect(text("#status")).toContain("muted");
 
 				// The header pill translates across all six catalogues (#50).
+				for (const language of LANGUAGES) {
+					await choose("#language", language);
+					expect(pill.textContent?.trim().length).toBeGreaterThan(0);
+					if (language !== "en") expect(pill.textContent).not.toBe("Live · Muted");
+				}
 				await choose("#language", "ja");
 				expect(pill.textContent).toBe("配信中 · ミュート");
 				await choose("#language", "en");
@@ -1248,6 +1275,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 		const css = readFileSync(`${ROOT}/web/shared/styles.css`, "utf8");
 		const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
 		expect(reduced).toContain(".listen-live-dot");
+		expect(reduced).toContain(".broadcast-live-dot");
 		expect(reduced).toContain(".listen-bar");
 		expect(reduced).toContain("animation: none");
 		// Tailwind's `dark:` variant is prefers-color-scheme unless the
