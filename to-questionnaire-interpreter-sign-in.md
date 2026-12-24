@@ -24,7 +24,18 @@ client secret to us privately, never in this document.
 
 ## The OAuth2 client
 
-### Will you create an OAuth2/OpenID provider and an application for the Broadcast Page?
+### Will you create a confidential OAuth2/OpenID provider and an application for the Broadcast Page?
+
+_Why this matters: the server exchanges the authorization code with a client secret
+(`Confidential` client type) and uses the standard authorization-code grant._
+
+>
+
+### Can you include the `offline_access` scope and set access token validity to `hours=1`?
+
+_Why this matters: Authentik's form defaults access tokens to 5 minutes, while the server
+refreshes tokens every 4 minutes; setting `hours=1` leaves comfortable headroom during brief
+network blips. `offline_access` is required so Authentik issues a refresh token at all._
 
 >
 
