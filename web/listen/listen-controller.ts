@@ -165,8 +165,8 @@ function forgetChannel(): void {
 // How far behind the end of a native player's seekable range "the live
 // moment" is. The end itself is the newest part the server has; starting
 // exactly there leaves nothing buffered. About PART-HOLD-BACK
-// (3 × hlsPartDuration, mediamtx.yml).
-const LIVE_HOLD_BACK = 3;
+// (2.5 × hlsPartDuration in mediamtx.yml: ~0.54s at 200ms parts).
+const LIVE_HOLD_BACK = 0.6;
 
 function brandingFrom(value: unknown): Branding | null {
 	if (!value || typeof value !== "object") return null;
@@ -788,7 +788,17 @@ export class ListenController extends Store<ListenView> {
 			// run, native src is the only path left, so it is attempted rather
 			// than leaving the element with nothing to play.
 			if (HlsCtor.isSupported()) {
-				const hls = new HlsCtor({ lowLatencyMode: true });
+				const hls = new HlsCtor({
+					lowLatencyMode: true,
+					// Allow smooth playback-rate catch-up so a Listener who joins slightly
+					// behind the live edge (or drifts after a brief Wi-Fi hiccup) converges
+					// back to PART-HOLD-BACK instead of staying permanently behind.
+					// Leave liveSyncDuration / liveMaxLatencyDuration unset so PART-HOLD-BACK
+					// from the server playlist continues to drive targetLatency.
+					maxLiveSyncPlaybackRate: 1.2,
+					// Bound retained past audio so a 90-minute service does not grow memory.
+					backBufferLength: 10,
+				});
 				this.#hls = hls;
 				// A fatal error is hls.js giving up on the stream for good, which
 				// leaves the element silent, at the end of its buffer, forever.

@@ -325,8 +325,13 @@ browser, address and count as arguments) with `scripts/server-stats.sh` on the s
 The on-site procedure and the results table are in `docs/issues/load-test-listeners.md`.
 
 Latency is a dial, not a constant: `hlsPartDuration` sets the floor at roughly
-3 × its value (measured `PART-HOLD-BACK=2.5s` at `hlsPartDuration: 1s`). Lower it for less
-lag, raise it if phones stutter on a congested access point. Budget ~53 kbps per Listener.
+2.5 × its value (`PART-HOLD-BACK` in MediaMTX). At `hlsPartDuration: 200ms` and
+`hlsSegmentDuration: 1s` (with low-latency ffmpeg flags and `hls.js`
+`maxLiveSyncPlaybackRate: 1.2`), measured glass-to-glass AAC latency is ~0.86 s on LAN
+(`PART-HOLD-BACK=0.54s`) and ~1.19 s under 50-Listener / 80 ms-RTT load with 0 stalls
+(down from ~2.32–2.48 s at `hlsPartDuration: 0.8s`). Raise `hlsPartDuration` (e.g. `300ms`,
+~1.13 s LAN / ~1.39 s loaded) if phones stutter on a congested access point. Budget ~157 kbps
+per Listener at `200ms` parts (~7.9 Mbps for 50 Listeners, including playlist reloads).
 
 ## State of the work
 
