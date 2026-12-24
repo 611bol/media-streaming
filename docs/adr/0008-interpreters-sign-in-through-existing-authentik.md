@@ -115,8 +115,12 @@ The sign-in is added on top of the network restriction, not instead of it. The `
   no Staff member is in the building, no new Interpreter can sign in; an
   Interpreter already Live is unaffected. This gap is accepted.
 - **Removing someone's access does not end a broadcast already Live.** It takes effect at
-  their next token refresh, not their next request. This is consistent with kicking not
-  being a feature (see `CLAUDE.md`); ending a live session remains out of scope.
+  their next token refresh, not their next request. Note that Authentik's refresh-token
+  renewal checks only that the account is active, not application/group access policies:
+  when Staff remove someone from the Interpreters group while keeping their church account
+  active, they must also revoke that person's refresh tokens in Authentik (or deactivate
+  the account) to stop an already-open tab from renewing. Ending a live session remains
+  out of scope (kicking is not a feature; see `CLAUDE.md`).
 - **The identity stops at `oauth2-proxy`, and nothing in this stack records it.**
   MediaMTX never learns who is publishing. `oauth2-proxy`'s request and sign-in logs name
   each user by default; they are configured not to, so this server keeps no record of who
