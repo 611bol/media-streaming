@@ -433,8 +433,21 @@ worktrees, and under `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in i
 `bun test` process because HappyDOM installs DOM globals). Manual local-preview runs with
 `test/docker-compose.test.yml` still default to host ports `18080` and `18443`.
 
-Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
-and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
+Clean up orphaned Docker test containers, forgotten manual test-overlay stacks, or stale
+test Caddy images on demand:
+
+```sh
+bun run test:clean              # reap test stacks and containers whose owner PID is dead
+bun run test:clean --worktree   # also tear down all labeled test stacks in this worktree (including manual overlay runs)
+bun run test:clean --all        # tear down every mediastreaming.test=true stack, container, network, and volume
+bun run test:clean --images     # prune unused media-streaming-caddy:test-* tags (keeps this worktree's tag unless --all; never removes :cloudflare)
+```
+
+Flags combine (for example, `bun run test:clean --worktree --images` or `bun run test:clean --all --images`). Production containers and `media-streaming-caddy:cloudflare` are never touched.
+
+Six files run, at six seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`,
+`test/`, and `scripts/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.
+`test/clean.test.ts` verifies `bun run test:clean` and its safety guarantees.
 `test/stack.test.ts` reads playlists through Caddy, as a phone does. `test/page.test.ts`
 drives a real browser, over `Bun.WebView`, for whatever needs real audio decode.
 `test/page-ui.test.ts` drives the same two pages over HappyDOM for everything else — see

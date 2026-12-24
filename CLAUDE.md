@@ -216,12 +216,23 @@ safely beside a live service stack, across concurrent git worktrees, and under
 HappyDOM global isolation). Manual `docker compose ... -f test/docker-compose.test.yml up -d`
 preview runs keep defaulting Caddy to host ports `18080` and `18443`.
 
-Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
+Clean up leaked Docker test resources, forgotten manual test-overlay stacks, or old
+content-hashed test Caddy images on demand with `bun run test:clean` (`scripts/test-clean.ts`):
+
+```sh
+bun run test:clean              # reap dead-PID test stacks/containers; leaves live runs & manual stacks untouched
+bun run test:clean --worktree   # also tear down all labeled test stacks in this worktree (including manual overlay runs)
+bun run test:clean --all        # tear down every mediastreaming.test=true stack, container, network, and volume
+bun run test:clean --images     # prune unused media-streaming-caddy:test-* tags (keeps this worktree's tag unless --all; never removes :cloudflare)
+```
+
+Six seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
 
 | File | Seam | Asserts |
 |---|---|---|
 | `typecheck.test.ts` | `bun run typecheck` against `tsconfig.json` | `web/`, `test/` and `scripts/`'s TypeScript compiles |
 | `config.test.ts` | the media server against `mediamtx.yml` | the configuration loads and the intended listeners come up |
+| `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered |
 | `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior |
