@@ -8,9 +8,28 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { COMPOSE_ARGS, docker, ensureTestCaddyImage, mediamtxImage, ROOT, run, testCaddyImage } from "./helpers";
+import {
+  COMPOSE_FILES,
+  composeEnv,
+  createTestStack,
+  docker,
+  ensureTestCaddyImage,
+  mediamtxImage,
+  parsePublishedPort,
+  ROOT,
+  run,
+  TEST_LABEL_KEY,
+  TEST_OWNER_PID_LABEL,
+  TEST_WORKTREE_LABEL,
+  testCaddyImage,
+  testLabelArgs,
+  testLabels,
+  uniqueContainerName,
+  withWorktreeLock,
+} from "./helpers";
 
-const CONTAINER = "mediastreaming-config-test";
+const CONTAINER = uniqueContainerName("config-mediamtx");
+const FFMPEG_CONTAINER = uniqueContainerName("config-ffmpeg");
 
 let log: string;
 let ffmpeg: string;
@@ -22,7 +41,17 @@ beforeAll(async () => {
   // The server runs until killed, so give it a moment and then stop it. A bad
   // config exits on its own well inside that window.
   const proc = Bun.spawn(
-    ["docker", "run", "--rm", "--name", CONTAINER, "-v", `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`, image],
+    [
+      "docker",
+      "run",
+      "--rm",
+      "--name",
+      CONTAINER,
+      ...testLabelArgs(),
+      "-v",
+      `${ROOT}/mediamtx.yml:/mediamtx.yml:ro`,
+      image,
+    ],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
   );
 
@@ -45,6 +74,9 @@ beforeAll(async () => {
   const result = await docker([
     "run",
     "--rm",
+    "--name",
+    FFMPEG_CONTAINER,
+    ...testLabelArgs(),
     "--entrypoint",
     "sh",
     image,
@@ -55,7 +87,7 @@ beforeAll(async () => {
 }, 30000);
 
 afterAll(async () => {
-  await docker(["rm", "-f", CONTAINER]);
+  await docker(["rm", "-f", CONTAINER, FFMPEG_CONTAINER]);
 });
 
 test("the configuration loads", () => {
@@ -105,7 +137,14 @@ test("the image carries an ffmpeg that encodes AAC", () => {
 const REQUIRED_KEYS = ["BROADCAST_HOST", "CF_API_TOKEN", "ACME_EMAIL", "LAN_IP"];
 
 const KEYS_FROM_ENV_FILE = [...REQUIRED_KEYS, "LISTEN_PORT", "BROADCAST_PORT"];
-const OVERLAY_KEYS = ["TEST_CADDY_IMAGE"];
+const OVERLAY_KEYS = [
+  "TEST_CADDY_IMAGE",
+  "TEST_LISTEN_BIND",
+  "TEST_BROADCAST_BIND",
+  "TEST_WORKTREE",
+  "TEST_OWNER_PID",
+  "TEST_BRANDING_DIR",
+];
 
 // Compose lets the shell override an env file, so a maintainer's exported
 // LAN_IP or TEST_CADDY_IMAGE must not decide these tests.
@@ -212,6 +251,62 @@ test("the test stack keeps its own ports and takes no production value", async (
   expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("");
 });
 
+test("the test overlay drops fixed container names so Compose auto-names per project", async () => {
+  const result = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
+  expect(result.status).toBe(0);
+  for (const service of ["web-build", "mediamtx", "caddy"]) {
+    expect(result.json.services[service].container_name).toBeUndefined();
+  }
+});
+
+test("the test overlay accepts ephemeral loopback host port overrides", async () => {
+  const result = await composeConfig(
+    "test/test.env",
+    ["docker-compose.yml", "test/docker-compose.test.yml"],
+    {
+      TEST_LISTEN_BIND: "127.0.0.1:0",
+      TEST_BROADCAST_BIND: "127.0.0.1:0",
+    },
+  );
+  expect(result.status).toBe(0);
+  const ports = result.json.services.caddy.ports.map(
+    (p: { host_ip?: string; published?: string; target: number }) => [p.host_ip, p.published, p.target],
+  );
+  expect(ports).toEqual([
+    ["127.0.0.1", "0", 8080],
+    ["127.0.0.1", "0", 8443],
+  ]);
+});
+
+test("the test overlay labels every service for test identification, with empty owner PID by default", async () => {
+  const manual = await composeConfig("test/test.env", ["docker-compose.yml", "test/docker-compose.test.yml"]);
+  expect(manual.status).toBe(0);
+  for (const service of ["web-build", "mediamtx", "caddy"]) {
+    expect(manual.json.services[service].labels).toEqual({
+      "mediastreaming.test": "true",
+      "mediastreaming.test.worktree": "",
+      "mediastreaming.test.pid": "",
+    });
+  }
+
+  const automated = await composeConfig(
+    "test/test.env",
+    ["docker-compose.yml", "test/docker-compose.test.yml"],
+    {
+      TEST_WORKTREE: "/tmp/example-worktree",
+      TEST_OWNER_PID: "42424",
+    },
+  );
+  expect(automated.status).toBe(0);
+  for (const service of ["web-build", "mediamtx", "caddy"]) {
+    expect(automated.json.services[service].labels).toEqual({
+      "mediastreaming.test": "true",
+      "mediastreaming.test.worktree": "/tmp/example-worktree",
+      "mediastreaming.test.pid": "42424",
+    });
+  }
+});
+
 test("production Compose keeps media-streaming-caddy:cloudflare", async () => {
   const result = await composeConfig(envFileWithout());
   expect(result.status).toBe(0);
@@ -309,8 +404,138 @@ test("ensureTestCaddyImage builds into TEST_CADDY_IMAGE when the tag is missing 
   expect(result).toEqual({ image: expectedTag, built: true });
   expect(calls).toHaveLength(2);
   expect(calls[0]?.args).toEqual(["image", "inspect", expectedTag]);
-  expect(calls[1]?.args).toEqual([...COMPOSE_ARGS, "build", "caddy"]);
+  expect(calls[1]?.args).toEqual(["compose", ...COMPOSE_FILES, "build", "caddy"]);
   expect(calls[1]?.env?.TEST_CADDY_IMAGE).toBe(expectedTag);
+});
+
+test("createTestStack gives each stack an isolated project name, network, and ephemeral Compose env", () => {
+  const first = createTestStack();
+  const second = createTestStack();
+  expect(first.project).toMatch(/^ms-test-[0-9a-f]{8}-\d+-\d+$/);
+  expect(second.project).toMatch(/^ms-test-[0-9a-f]{8}-\d+-\d+$/);
+  expect(first.project).not.toBe(second.project);
+  expect(first.network).toBe(`${first.project}_default`);
+  expect(second.network).toBe(`${second.project}_default`);
+  expect(first.composeArgs).toEqual(["compose", "-p", first.project, ...COMPOSE_FILES]);
+
+  const env = composeEnv();
+  expect(env.TEST_LISTEN_BIND).toBe("127.0.0.1:0");
+  expect(env.TEST_BROADCAST_BIND).toBe("127.0.0.1:0");
+  expect(env.TEST_WORKTREE).toBe(ROOT);
+  expect(env.TEST_OWNER_PID).toBe(String(process.pid));
+  expect(env.TEST_CADDY_IMAGE).toBe(testCaddyImage());
+});
+
+test("testLabels and testLabelArgs carry test marker, worktree path, and owner PID", () => {
+  expect(testLabels()).toEqual({
+    [TEST_LABEL_KEY]: "true",
+    [TEST_WORKTREE_LABEL]: ROOT,
+    [TEST_OWNER_PID_LABEL]: String(process.pid),
+  });
+  expect(testLabelArgs({ worktree: "/tmp/wt", ownerPid: "999" })).toEqual([
+    "--label",
+    "mediastreaming.test=true",
+    "--label",
+    "mediastreaming.test.worktree=/tmp/wt",
+    "--label",
+    "mediastreaming.test.pid=999",
+  ]);
+});
+
+test("parsePublishedPort extracts ephemeral host ports and rejects empty output", () => {
+  expect(parsePublishedPort("127.0.0.1:51234\n")).toBe(51234);
+  expect(parsePublishedPort("0.0.0.0:18080\n[::]:18080\n")).toBe(18080);
+  expect(() => parsePublishedPort("")).toThrow();
+  expect(() => parsePublishedPort("127.0.0.1:notaport")).toThrow();
+});
+
+test("TestStack resolves ephemeral ports on up, re-resolves on recreateCaddy and startService('caddy'), and tracks helper containers", async () => {
+  let listenPort = 51001;
+  let broadcastPort = 51002;
+  const dockerCalls: { args: string[]; env?: Record<string, string | undefined> }[] = [];
+  const fetchedUrls: string[] = [];
+
+  const stack = createTestStack({
+    project: "ms-test-unit-1",
+    fetchWithTimeout: async (url) => {
+      fetchedUrls.push(url);
+      return new Response("{}", { status: 200 });
+    },
+    runDocker: async (args, env) => {
+      dockerCalls.push({ args, env });
+      return { output: "", status: 0 };
+    },
+    runDockerStreams: async (args, env) => {
+      dockerCalls.push({ args, env });
+      if (args.includes("port") && args.at(-2) === "caddy" && args.at(-1) === "8080") {
+        return { stdout: `127.0.0.1:${listenPort}\n`, stderr: "", status: 0 };
+      }
+      if (args.includes("port") && args.at(-2) === "caddy" && args.at(-1) === "8443") {
+        return { stdout: `127.0.0.1:${broadcastPort}\n`, stderr: "", status: 0 };
+      }
+      return { stdout: "", stderr: "", status: 0 };
+    },
+  });
+
+  await stack.up();
+  expect(stack.listenUrl).toBe("http://127.0.0.1:51001");
+  expect(stack.broadcastUrl).toBe("https://127.0.0.1:51002");
+  expect(fetchedUrls).toEqual(["http://127.0.0.1:51001/channels.json"]);
+
+  // Recreating Caddy allocates new ephemeral ports and polls the new URL.
+  listenPort = 52001;
+  broadcastPort = 52002;
+  await stack.recreateCaddy({ TEST_BRANDING_DIR: "/tmp/branding" });
+  expect(stack.listenUrl).toBe("http://127.0.0.1:52001");
+  expect(stack.broadcastUrl).toBe("https://127.0.0.1:52002");
+  expect(fetchedUrls.at(-1)).toBe("http://127.0.0.1:52001/channels.json");
+
+  // Starting Caddy after a stop also re-resolves new ephemeral ports.
+  await stack.stopService("caddy", 2);
+  listenPort = 53001;
+  broadcastPort = 53002;
+  await stack.startService("caddy");
+  expect(stack.listenUrl).toBe("http://127.0.0.1:53001");
+  expect(stack.broadcastUrl).toBe("https://127.0.0.1:53002");
+
+  // Detached helper containers get stack-scoped names, labels, network, and cleanup tracking.
+  const started = await stack.runContainer("tone", ["--entrypoint", "ffmpeg", "img"], {
+    detach: true,
+    removeOnExit: true,
+    attachNetwork: true,
+  });
+  expect(started.name).toBe("ms-test-unit-1-tone");
+  expect(stack.trackedContainers.has("ms-test-unit-1-tone")).toBe(true);
+  const runCall = dockerCalls.find((c) => c.args[0] === "run");
+  expect(runCall?.args).toContain("--name");
+  expect(runCall?.args).toContain("ms-test-unit-1-tone");
+  expect(runCall?.args).toContain("--network");
+  expect(runCall?.args).toContain("ms-test-unit-1_default");
+  expect(runCall?.args).toContain("mediastreaming.test=true");
+
+  await stack.down();
+  expect(stack.trackedContainers.size).toBe(0);
+  expect(dockerCalls.some((c) => c.args[0] === "rm" && c.args.includes("ms-test-unit-1-tone"))).toBe(true);
+  expect(dockerCalls.some((c) => c.args.includes("down") && c.args.includes("-v") && c.args.includes("--remove-orphans"))).toBe(true);
+});
+
+test("withWorktreeLock serializes concurrent critical sections on the same lock key", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const key = `unit-${process.pid}-${Date.now()}`;
+
+  await Promise.all(
+    [1, 2, 3].map(() =>
+      withWorktreeLock(key, async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        active -= 1;
+      }),
+    ),
+  );
+
+  expect(maxActive).toBe(1);
 });
 
 test("ensureTestCaddyImage throws when docker compose build fails", async () => {

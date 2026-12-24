@@ -54,7 +54,7 @@ await GlobalRegistrator.register({
 			// real-browser seam's Chrome containers are launched with
 			// --ignore-certificate-errors for the same reason.
 			disableStrictSSL: true,
-			// This file's own helpers (bringUpStack's polling, and the
+			// This file's own helpers (stack readiness polling, and the
 			// stack-driven waits below) fetch both the Listener origin and
 			// the Interpreter origin from outside any one page's document,
 			// which HappyDOM's default same-origin policy would otherwise
@@ -69,7 +69,7 @@ await GlobalRegistrator.register({
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { COMPOSE_ARGS, COMPOSE_NETWORK, composeEnv, docker, LISTEN, mediamtxImage, pollUntil, ROOT, run, tearDownStack, prepareStack } from "./helpers";
+import { createTestStack, mediamtxImage, pollUntil, prepareStack, ROOT, run, type TestStack } from "./helpers";
 
 // Certs, images and the compiled catalogues are made before any hook timer
 // starts (see helpers.ts).
@@ -94,18 +94,27 @@ async function rawFetchWithTimeout(url: string, timeoutMs: number): Promise<Resp
 	}
 }
 
-// helpers.ts's own bringUpStack() calls fetchWithTimeout, which by the time
-// this file calls it would already be using HappyDOM's fetch — so this is a
-// local equivalent built on rawFetchWithTimeout instead (see nativeFetch's
-// comment). tearDownStack has no fetch in it at all, so that one is reused
-// as-is.
-async function bringUpTestStack(): Promise<void> {
-	const { status } = await docker([...COMPOSE_ARGS, "up", "-d"], composeEnv());
-	if (status !== 0) {
-		throw new Error("could not start the stack; is another copy already using :18080/:18443?");
-	}
-	const up = await pollUntil(30, async () => (await rawFetchWithTimeout(`${LISTEN}/channels.json`, 2000))?.ok ?? false);
-	if (!up) throw new Error("the stack came up but never answered channels.json");
+// Each describe block brings up its own isolated TestStack with its own
+// ephemeral ports, passing rawFetchWithTimeout so readiness polling uses Bun's
+// captured native fetch rather than HappyDOM's post-registration fetch.
+let activeStack: TestStack | null = null;
+
+function currentStack(): TestStack {
+	if (!activeStack) throw new Error("no active TestStack; call bringUpTestStack() in beforeAll");
+	return activeStack;
+}
+
+async function bringUpTestStack(): Promise<TestStack> {
+	const stack = createTestStack({ fetchWithTimeout: rawFetchWithTimeout });
+	await stack.up();
+	activeStack = stack;
+	return stack;
+}
+
+async function tearDownTestStack(): Promise<void> {
+	const stack = activeStack;
+	activeStack = null;
+	if (stack) await stack.down();
 }
 
 // --- a fake microphone and level-meter graph, for the Broadcast Page -------
@@ -225,15 +234,14 @@ class FakePeerConnection extends EventTarget {
 // rather than hardcoding the one answer this file's own scenario expects.
 Object.defineProperty(window, "isSecureContext", {
 	configurable: true,
-	get: () => location.protocol === "https:" || location.hostname === "localhost",
+	get: () => location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1",
 });
 
-// The origins as this process reaches them: published host ports, not the
-// compose network's service names, because this file runs on the host, not
-// inside a container — unlike test/browser/probes.ts and test/page.test.ts's
-// Chrome containers.
-const LISTEN_ORIGIN = LISTEN;
-const BROADCAST_ORIGIN = "https://localhost:18443";
+// The origins as this process reaches them: published ephemeral host ports on
+// the active TestStack, not the compose network's service names, because this
+// file runs on the host, not inside a container.
+const listenOrigin = (): string => currentStack().listenUrl;
+const broadcastOrigin = (): string => currentStack().broadcastUrl;
 
 // The Channel List, read from the file that is the Channel List, so this
 // file cannot drift from it (ADR 0004).
@@ -246,10 +254,7 @@ const CHANNEL_LIST = (
 	.join(",");
 
 // Channels this file uses. Each scenario below gets its own, so no scenario
-// can be reading the leftovers of another one, and so this file cannot
-// collide with test/page.test.ts's own choices even though both run against
-// the same test stack (never concurrently — see CLAUDE.md's
-// --shard/--parallel gotcha).
+// can be reading the leftovers of another one.
 const UNOCCUPIED_CHANNEL_FOR_HISTORY = "mandarin";
 const IDLE_CHANNEL = "indonesian";
 const OFFLINE_CHANNEL = "japanese";
@@ -265,15 +270,39 @@ const PHONE_OFFLINE_JA = "接続していません";
 const OCCUPIED_MESSAGE_JA = "すでに";
 
 const FFMPEG_IMAGE = mediamtxImage(ROOT);
-const TONE = "mediastreaming-page-ui-test-tone";
+const TONE_ROLE = "tone";
 
-function startTone(name: string, channel: string, seconds: number): Promise<{ output: string; status: number }> {
-	return docker([
-		"run", "--rm", "-d", "--name", name, "--network", COMPOSE_NETWORK, "--entrypoint", "ffmpeg", FFMPEG_IMAGE,
-		"-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-		"-ac", "2", "-c:a", "libopus", "-b:a", "32k", "-t", String(seconds),
-		"-f", "whip", `http://mediamtx:8889/${channel}/whip`,
-	]);
+function startTone(role: string, channel: string, seconds: number): Promise<{ name: string; output: string; status: number }> {
+	return currentStack().runContainer(
+		role,
+		[
+			"--entrypoint",
+			"ffmpeg",
+			FFMPEG_IMAGE,
+			"-re",
+			"-f",
+			"lavfi",
+			"-i",
+			"sine=frequency=440:sample_rate=48000",
+			"-ac",
+			"2",
+			"-c:a",
+			"libopus",
+			"-b:a",
+			"32k",
+			"-t",
+			String(seconds),
+			"-f",
+			"whip",
+			`http://mediamtx:8889/${channel}/whip`,
+		],
+		{ detach: true, removeOnExit: true, attachNetwork: true },
+	);
+}
+
+function removeTone(role: string): Promise<void> {
+	const stack = currentStack();
+	return stack.removeContainer(stack.containerName(role));
 }
 
 async function servedPlaylist(url: string): Promise<boolean> {
@@ -351,7 +380,7 @@ function settle(): Promise<void> {
 // page starts the last Channel this phone heard on its own (#29), so a
 // scenario that did not ask for that must not inherit another's Channel.
 async function openListenPage(search = "", { remembered = false } = {}): Promise<void> {
-	window.happyDOM.setURL(`${LISTEN_ORIGIN}/${search}`);
+	window.happyDOM.setURL(`${listenOrigin()}/${search}`);
 	if (!remembered) forgetHeardChannel();
 	unmountPage = mountListenPage(newContainer());
 	await waitFor(
@@ -362,7 +391,7 @@ async function openListenPage(search = "", { remembered = false } = {}): Promise
 }
 
 async function openBroadcastPage(): Promise<void> {
-	window.happyDOM.setURL(`${BROADCAST_ORIGIN}/`);
+	window.happyDOM.setURL(`${broadcastOrigin()}/`);
 	unmountPage = mountBroadcastPage(newContainer());
 	await waitFor(
 		() => (document.querySelectorAll("#channel option").length > 0),
@@ -485,8 +514,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 	}, 120000);
 
 	afterAll(async () => {
-		await docker(["rm", "-f", TONE]);
-		await tearDownStack();
+		await tearDownTestStack();
 	}, 60000);
 
 	afterEach(() => {
@@ -547,7 +575,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			expect(tracked.requests.some((url) => url.includes("/channels.json"))).toBe(true);
 			expect(tracked.requests.some((url) => url.includes("/v3/"))).toBe(false);
 			expect(tracked.requests.some((url) => url.includes("://cdn"))).toBe(false);
-			expect(tracked.requests.every((url) => url.startsWith(LISTEN_ORIGIN))).toBe(true);
+			expect(tracked.requests.every((url) => url.startsWith(listenOrigin()))).toBe(true);
 			tracked.restore();
 
 			// Tapping a Channel must not grow the browser's history: the address
@@ -749,9 +777,9 @@ describe("the Listen Page and the Broadcast Page", () => {
 			// seam's own occupied-Channel scenario uses — and it stops on its
 			// own, so the page has to notice both the start and the end with
 			// no reload and no coordination.
-			await docker(["rm", "-f", TONE]);
-			await startTone(TONE, OCCUPIED_CHANNEL, 60);
-			const wentLive = await pollUntil(40, () => servedPlaylist(`${LISTEN_ORIGIN}/hls/${OCCUPIED_CHANNEL}/index.m3u8`));
+			await removeTone(TONE_ROLE);
+			await startTone(TONE_ROLE, OCCUPIED_CHANNEL, 60);
+			const wentLive = await pollUntil(40, () => servedPlaylist(`${listenOrigin()}/hls/${OCCUPIED_CHANNEL}/index.m3u8`));
 			if (!wentLive) throw new Error("the test tone never went Live");
 
 			await openBroadcastPage();
@@ -785,7 +813,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 
 			// The other publisher stops on its own. The page must clear
 			// without a reload and without the Interpreter doing anything.
-			await docker(["rm", "-f", TONE]);
+			await removeTone(TONE_ROLE);
 			await waitFor(
 				() => document.querySelector<HTMLButtonElement>("#golive")!.disabled === false,
 				120000,
@@ -921,7 +949,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 				// outlives the page.
 				window.dispatchEvent(new Event("pagehide"));
 				const deleted = calls.find((call) => call.method === "DELETE");
-				expect(deleted?.url).toBe(`${BROADCAST_ORIGIN}/${WHIP_CHANNEL}/whip/session-1`);
+				expect(deleted?.url).toBe(`${broadcastOrigin()}/${WHIP_CHANNEL}/whip/session-1`);
 				expect(deleted?.keepalive).toBe(true);
 
 				// Stop ends it as well, and ends the sending track.
@@ -1020,7 +1048,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 // and answered by a stand-in for the cases a tone cannot make (a 5xx, and a
 // phone that cannot reach the server at all).
 
-const LIVE_FIRST_TONE = "mediastreaming-page-ui-live-first-tone";
+const LIVE_FIRST_TONE_ROLE = "tone-live-first";
 
 // The tiles' Channel ids, in the order the grid shows them.
 function tiles(): string[] {
@@ -1177,8 +1205,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 	}, 120000);
 
 	afterAll(async () => {
-		await docker(["rm", "-f", LIVE_FIRST_TONE]);
-		await tearDownStack();
+		await tearDownTestStack();
 	}, 60000);
 
 	afterEach(() => {
@@ -1290,8 +1317,8 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 			await openListenPage();
 			await waitFor(() => tiles().every((id) => stateOf(id) === "notLive"), 15000, "nothing Live first");
 
-			await docker(["rm", "-f", LIVE_FIRST_TONE]);
-			await startTone(LIVE_FIRST_TONE, "english", 90);
+			await removeTone(LIVE_FIRST_TONE_ROLE);
+			await startTone(LIVE_FIRST_TONE_ROLE, "english", 90);
 			await waitFor(() => tiles()[0] === "english", 60000, "english to move to the front");
 			expect(tiles().join(",")).toBe("english,mandarin,cantonese,tagalog,indonesian,japanese");
 			expect(stateOf("english")).toBe("live");
@@ -1306,7 +1333,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 			// not move it away from under the Listener's thumb.
 			await tapChannel("english");
 			await waitFor(() => ["playing", "live"].includes(stateOf("english")), 30000, "english to connect");
-			await docker(["rm", "-f", LIVE_FIRST_TONE]);
+			await removeTone(LIVE_FIRST_TONE_ROLE);
 			await waitFor(
 				() => document.querySelector<HTMLElement>("#status")!.dataset.state === "notBroadcasting",
 				60000,
@@ -1395,7 +1422,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 				return real(input as any, init);
 			}) as typeof fetch;
 			try {
-				window.happyDOM.setURL(`${LISTEN_ORIGIN}/`);
+				window.happyDOM.setURL(`${listenOrigin()}/`);
 				unmountPage = mountListenPage(newContainer());
 				await waitFor(() => asked >= 1, 15000, "the first ask for the Channel List");
 				// Past the first answer, and before the clock asks again.
@@ -1961,7 +1988,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 		"the logo band shows the church's logo, with its dark logo for a phone in dark mode",
 		async () => {
 			// The test stack serves test/branding/: logo.svg and logo-dark.svg.
-			const served = (await (await rawFetchWithTimeout(`${LISTEN}/branding.json`, 5000))!.json()) as { churchName: string };
+			const served = (await (await rawFetchWithTimeout(`${listenOrigin()}/branding.json`, 5000))!.json()) as { churchName: string };
 			await openListenPage();
 			await waitFor(() => document.querySelector("#logoBand") !== null, 15000, "the logo band");
 
@@ -2059,8 +2086,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 // what a Broadcast Page tells an Interpreter about the server and the six
 // Channels.
 const PANEL_CHANNEL = "english";
-const PANEL_TONE = "mediastreaming-page-ui-panel-tone";
-const MEDIA_SERVER = "mediamtx-test";
+const PANEL_TONE_ROLE = "tone-panel";
 
 function panelStatus(channel: string): string | null {
 	return document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${channel}"]`)?.dataset.status ?? null;
@@ -2072,8 +2098,7 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 	}, 120000);
 
 	afterAll(async () => {
-		await docker(["rm", "-f", PANEL_TONE]);
-		await tearDownStack();
+		await tearDownTestStack();
 	}, 60000);
 
 	afterEach(() => {
@@ -2097,8 +2122,8 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 			// A Channel somebody else publishes on shows as Live in green (matching
 			// the Listen Page, never red), though it is not the Channel this
 			// Interpreter selected.
-			await docker(["rm", "-f", PANEL_TONE]);
-			await startTone(PANEL_TONE, PANEL_CHANNEL, 40);
+			await removeTone(PANEL_TONE_ROLE);
+			await startTone(PANEL_TONE_ROLE, PANEL_CHANNEL, 40);
 			await waitFor(() => panelStatus(PANEL_CHANNEL) === "live", 60000, "the panel to show the other Channel as Live");
 			const liveRow = document.querySelector<HTMLElement>(`#channel-panel li[data-channel="${PANEL_CHANNEL}"]`)!;
 			expect(liveRow.textContent).toContain("Live");
@@ -2107,7 +2132,7 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 			expect(liveBadge.querySelector(".broadcast-live-dot")).not.toBeNull();
 
 			// ...and goes back to not Live when the publisher stops.
-			await docker(["rm", "-f", PANEL_TONE]);
+			await removeTone(PANEL_TONE_ROLE);
 			await waitFor(() => panelStatus(PANEL_CHANNEL) === "notLive", 120000, "the panel to show the Channel as not Live again");
 
 			// In the Interpreter's own language.
@@ -2135,7 +2160,7 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 			try {
 				// A real 5xx: Caddy answers 502 for every playlist once the media
 				// server is gone.
-				await docker(["stop", "-t", "2", MEDIA_SERVER]);
+				await currentStack().stopService("mediamtx", 2);
 				await waitFor(() => banner().hidden === false, 30000, "the banner to say the media server is not responding");
 				expect(banner().textContent).toContain("The media server is not responding");
 
@@ -2157,7 +2182,7 @@ describe("the Broadcast Page tells an Interpreter about the server and the Chann
 				expect(banner().textContent).not.toBe("");
 				await choose("#language", "en");
 			} finally {
-				await docker(["start", MEDIA_SERVER]);
+				await currentStack().startService("mediamtx");
 			}
 
 			// The server returns: the banner goes, with no reload, and the

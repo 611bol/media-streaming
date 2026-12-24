@@ -426,10 +426,12 @@ Run the full suite. It validates the config, then exercises the stack end to end
 bun test
 ```
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443` and suffix
-their container names. So they run beside a stack that is up for a service. `bun:test`
-runs every file serially in one process, so they never contend for those ports — never run
-this suite with `--shard`/`--parallel` (see CLAUDE.md's gotcha list).
+Each automated test stack runs in its own isolated Docker Compose project with auto-named
+containers and OS-assigned ephemeral loopback ports (for both Caddy and Chrome DevTools),
+so the suite runs safely beside a stack that is up for a service, across concurrent
+worktrees, and under `--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own
+`bun test` process because HappyDOM installs DOM globals). Manual local-preview runs with
+`test/docker-compose.test.yml` still default to host ports `18080` and `18443`.
 
 Five files run, at five seams, all `bun:test`. `test/typecheck.test.ts` type-checks `web/`
 and `test/`. `test/config.test.ts` runs the media server against `mediamtx.yml`.

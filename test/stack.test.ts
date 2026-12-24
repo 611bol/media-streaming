@@ -16,10 +16,23 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { simulateListeners, traffic, type LoadReport } from "../scripts/simulate-listeners";
-import { bringUpStack, COMPOSE_ARGS, COMPOSE_NETWORK, composeEnv, docker, fetchWithTimeout, LISTEN, mediamtxImage, pollUntil, prepareStack, ROOT, tearDownStack } from "./helpers";
+import {
+  createTestStack,
+  docker,
+  fetchWithTimeout,
+  mediamtxImage,
+  pollUntil,
+  prepareStack,
+  ROOT,
+  TEST_LABEL_KEY,
+  TEST_OWNER_PID_LABEL,
+  TEST_WORKTREE_LABEL,
+} from "./helpers";
 
 // Certs and images are made before any hook timer starts (see helpers.ts).
 await prepareStack();
+
+const stack = createTestStack();
 
 const FFMPEG_IMAGE = mediamtxImage();
 const CHANNEL = "mandarin";
@@ -33,10 +46,8 @@ const AAC = `${CHANNEL}-aac`;
 const OTHER_CHANNELS = ["cantonese", "english", "tagalog", "indonesian", "japanese"];
 // A name that is not one of the six. It must never be publishable.
 const BOGUS_CHANNEL = "notalanguage";
-const TONE = "mediastreaming-test-tone";
-// The media server container, named by the test overlay. Two checks below
-// have to look inside it.
-const SERVER = "mediamtx-test";
+const TONE_ROLE = "tone";
+const TONE = stack.containerName(TONE_ROLE);
 
 // The ingest side is configured as one regular-expression path, not six
 // literal ones (see mediamtx.yml), so `config/paths/get` has to be asked for
@@ -56,7 +67,7 @@ const RECOVERY_WINDOW = 30;
 // about that lifetime rather than about audio, so they are not observable at
 // the Listener seam. This is the same exception the RTSP checks below make.
 async function transcodesRunning(): Promise<number> {
-  const { output } = await docker(["exec", SERVER, "ps"]);
+  const { output } = await stack.compose(["exec", "-T", "mediamtx", "ps"]);
   return output.split("\n").filter((line) => line.includes("ffmpeg")).length;
 }
 
@@ -154,35 +165,32 @@ async function hostCanReachRtsp(): Promise<boolean> {
   });
 }
 
-async function publishTone(name: string, channel: string, seconds: number): Promise<void> {
-  await docker([
-    "run",
-    "--rm",
-    "-d",
-    "--name",
-    name,
-    "--network",
-    COMPOSE_NETWORK,
-    "--entrypoint",
-    "ffmpeg",
-    FFMPEG_IMAGE,
-    "-re",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440:sample_rate=48000",
-    "-ac",
-    "2",
-    "-c:a",
-    "libopus",
-    "-b:a",
-    "32k",
-    "-t",
-    String(seconds),
-    "-f",
-    "whip",
-    `http://mediamtx:8889/${channel}/whip`,
-  ]);
+async function publishTone(role: string, channel: string, seconds: number): Promise<void> {
+  await stack.runContainer(
+    role,
+    [
+      "--entrypoint",
+      "ffmpeg",
+      FFMPEG_IMAGE,
+      "-re",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=48000",
+      "-ac",
+      "2",
+      "-c:a",
+      "libopus",
+      "-b:a",
+      "32k",
+      "-t",
+      String(seconds),
+      "-f",
+      "whip",
+      `http://mediamtx:8889/${channel}/whip`,
+    ],
+    { detach: true, removeOnExit: true, attachNetwork: true },
+  );
 }
 
 async function bodyOf(url: string, timeoutMs: number): Promise<string> {
@@ -191,34 +199,46 @@ async function bodyOf(url: string, timeoutMs: number): Promise<string> {
   return await res.text();
 }
 
-// `docker compose port` prints an error line to stderr when the port is not
-// published at all ("no port 8554/tcp for container ..."), and nothing on
-// stdout — the same distinction the original script drew with `2>/dev/null`.
-// Reading only stdout here keeps "published nowhere" reading as an empty
-// string rather than that error text.
-async function composePortStdout(service: string, port: number): Promise<string> {
-  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "port", service, String(port)], {
-    cwd: ROOT,
-    env: composeEnv(),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const stdout = await new Response(proc.stdout).text();
-  await proc.exited;
-  return stdout.trim();
-}
-
 // --- stack lifecycle --------------------------------------------------------
 
 beforeAll(async () => {
-  console.log("== starting the stack");
-  await bringUpStack();
+  console.log(`== starting stack ${stack.project}`);
+  await stack.up();
 }, 60000);
 
 afterAll(async () => {
-  const extras = [TONE, ...OTHER_CHANNELS.map((ch) => `${TONE}-${ch}`)];
-  await tearDownStack(extras);
+  await stack.down();
 }, 60000);
+
+// --- isolation & metadata labels -------------------------------------------
+
+test("the running stack uses isolated project-scoped names, ephemeral loopback ports, and test labels", async () => {
+  expect(stack.listenUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  expect(stack.broadcastUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
+  expect(stack.listenPort).not.toBe(18080);
+  expect(stack.broadcastPort).not.toBe(18443);
+
+  const idsRes = await stack.composeStreams(["ps", "-a", "-q"]);
+  expect(idsRes.status).toBe(0);
+  const ids = idsRes.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  expect(ids.length).toBeGreaterThanOrEqual(3);
+
+  const inspectRes = await docker(["inspect", ...ids]);
+  expect(inspectRes.status).toBe(0);
+  const containers = JSON.parse(inspectRes.output) as Array<{
+    Name: string;
+    Config: { Labels: Record<string, string> };
+  }>;
+  for (const container of containers) {
+    expect(container.Name.replace(/^\//, "")).toStartWith(`${stack.project}-`);
+    expect(container.Config.Labels[TEST_LABEL_KEY]).toBe("true");
+    expect(container.Config.Labels[TEST_WORKTREE_LABEL]).toBe(ROOT);
+    expect(container.Config.Labels[TEST_OWNER_PID_LABEL]).toBe(String(process.pid));
+  }
+});
 
 // --- with nobody publishing --------------------------------------------
 
@@ -229,18 +249,19 @@ describe("with no Interpreter publishing", () => {
   let bogusBody: string;
 
   beforeAll(async () => {
-    channelsJson = await bodyOf(`${LISTEN}/channels.json`, 5000);
+    channelsJson = await bodyOf(`${stack.listenUrl}/channels.json`, 5000);
 
-    publishedRtspPort = await composePortStdout("mediamtx", 8554);
+    publishedRtspPort = await stack.composePort("mediamtx", 8554);
 
     // A Channel name outside the enumeration must fail loudly, not create a
     // phantom Channel nobody is listening to. There is deliberately no
     // `all_others` catch-all in mediamtx.yml for exactly this reason. Publish
     // straight to the media server's WHIP port from inside the container,
     // over loopback, the same way `path_config` reaches the control API.
-    const bogusResult = await docker([
+    const bogusResult = await stack.compose([
       "exec",
-      SERVER,
+      "-T",
+      "mediamtx",
       "wget",
       "-qO-",
       "--header=Content-Type: application/sdp",
@@ -249,11 +270,11 @@ describe("with no Interpreter publishing", () => {
     ]);
     bogusWhipStatus = bogusResult.status;
 
-    bogusBody = await bodyOf(`${LISTEN}/hls/${BOGUS_CHANNEL}/index.m3u8`, 10000);
+    bogusBody = await bodyOf(`${stack.listenUrl}/hls/${BOGUS_CHANNEL}/index.m3u8`, 10000);
   }, 20000);
 
   test("an idle Channel is 404, so the Listen Page can say 'not broadcasting'", async () => {
-    const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`, 10000);
     expect(res?.status).toBe(404);
   });
 
@@ -304,13 +325,13 @@ describe("with a Channel Live", () => {
   let initStatus: number | null;
 
   beforeAll(async () => {
-    await publishTone(TONE, CHANNEL, 420);
+    await publishTone(TONE_ROLE, CHANNEL, 420);
 
     // Wait for the master playlist itself, not merely for a response.
     // MediaMTX answers the moment a publisher connects, with a cookie
     // redirect, well before the muxer has written a segment. Polling the
     // status alone races that.
-    const live = await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+    const live = await pollUntil(40, () => servedPlaylist(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`));
 
     // A test tone that never goes Live makes every assertion below fail for
     // the same uninformative reason, so say so once and show what the
@@ -326,17 +347,17 @@ describe("with a Channel Live", () => {
       );
     }
 
-    master = await bodyOf(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    master = await bodyOf(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`, 10000);
     variant = lastNonEmptyLine(master);
 
     if (variant) {
-      const variantRes = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/${variant}`, 10000);
+      const variantRes = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/${variant}`, 10000);
       variantStatus = variantRes?.status ?? null;
       const variantText = variantRes ? await variantRes.text() : "";
       const match = variantText.match(/#EXT-X-MAP:URI="([^"]*)"/);
       init = match?.[1] ?? "";
       if (init) {
-        const initRes = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/${init}`, 10000);
+        const initRes = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/${init}`, 10000);
         initStatus = initRes?.status ?? null;
       } else {
         initStatus = null;
@@ -385,19 +406,19 @@ describe("the AAC encoding of that same Channel", () => {
     // The transcode starts when the Channel becomes available, so its
     // playlist appears a little after the Channel's own. Poll for the
     // playlist itself, for the same reason the Opus poll above does.
-    await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${AAC}/index.m3u8`));
+    await pollUntil(40, () => servedPlaylist(`${stack.listenUrl}/hls/${AAC}/index.m3u8`));
 
-    aacMaster = await bodyOf(`${LISTEN}/hls/${AAC}/index.m3u8`, 20000);
+    aacMaster = await bodyOf(`${stack.listenUrl}/hls/${AAC}/index.m3u8`, 20000);
     aacVariant = lastNonEmptyLine(aacMaster);
 
     if (aacVariant) {
-      const variantRes = await fetchWithTimeout(`${LISTEN}/hls/${AAC}/${aacVariant}`, 10000);
+      const variantRes = await fetchWithTimeout(`${stack.listenUrl}/hls/${AAC}/${aacVariant}`, 10000);
       aacVariantStatus = variantRes?.status ?? null;
       const variantText = variantRes ? await variantRes.text() : "";
       const match = variantText.match(/#EXT-X-MAP:URI="([^"]*)"/);
       aacInit = match?.[1] ?? "";
       if (aacInit) {
-        const initRes = await fetchWithTimeout(`${LISTEN}/hls/${AAC}/${aacInit}`, 10000);
+        const initRes = await fetchWithTimeout(`${stack.listenUrl}/hls/${AAC}/${aacInit}`, 10000);
         aacInitStatus = initRes?.status ?? null;
       } else {
         aacInitStatus = null;
@@ -447,7 +468,7 @@ describe("many Listeners at once", () => {
 
   beforeAll(async () => {
     report = await simulateListeners({
-      base: LISTEN,
+      base: stack.listenUrl,
       channel: CHANNEL,
       listeners: LOAD_LISTENERS,
       seconds: LOAD_SECONDS,
@@ -507,7 +528,7 @@ describe("the transcode and the internal RTSP listener", () => {
   // error rather than the 404 an idle Channel gets, so assert on the body
   // instead of the status: what matters is that no playlist comes back.
   test("an encoding of the encoding is not served", async () => {
-    const body = await bodyOf(`${LISTEN}/hls/${AAC}-aac/index.m3u8`, 10000);
+    const body = await bodyOf(`${stack.listenUrl}/hls/${AAC}-aac/index.m3u8`, 10000);
     expect(body).not.toContain("#EXTM3U");
   });
 
@@ -516,24 +537,24 @@ describe("the transcode and the internal RTSP listener", () => {
   // a container on the compose network is the only way to observe that pair
   // of facts.
   test("a Live Channel is readable over RTSP from inside the private network", async () => {
-    const { output } = await docker([
-      "run",
-      "--rm",
-      "--network",
-      COMPOSE_NETWORK,
-      "--entrypoint",
-      "ffprobe",
-      FFMPEG_IMAGE,
-      "-v",
-      "error",
-      "-rtsp_transport",
-      "tcp",
-      "-show_entries",
-      "stream=codec_name",
-      "-of",
-      "csv=p=0",
-      `rtsp://mediamtx:8554/${CHANNEL}`,
-    ]);
+    const { output } = await stack.runContainer(
+      "ffprobe-in",
+      [
+        "--entrypoint",
+        "ffprobe",
+        FFMPEG_IMAGE,
+        "-v",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "csv=p=0",
+        `rtsp://mediamtx:8554/${CHANNEL}`,
+      ],
+      { removeOnExit: true, attachNetwork: true },
+    );
     expect(output).toContain("opus");
   }, 20000);
 
@@ -541,24 +562,26 @@ describe("the transcode and the internal RTSP listener", () => {
   // server must stay unreachable to everything except Caddy and its own
   // processes, and this change added a port.
   test("a Live Channel is NOT readable over RTSP from off the private network", async () => {
-    const { output } = await docker([
-      "run",
-      "--rm",
-      "--entrypoint",
-      "ffprobe",
-      FFMPEG_IMAGE,
-      "-v",
-      "error",
-      "-rtsp_transport",
-      "tcp",
-      "-rw_timeout",
-      "5000000",
-      "-show_entries",
-      "stream=codec_name",
-      "-of",
-      "csv=p=0",
-      `rtsp://host.docker.internal:8554/${CHANNEL}`,
-    ]);
+    const { output } = await stack.runContainer(
+      "ffprobe-out",
+      [
+        "--entrypoint",
+        "ffprobe",
+        FFMPEG_IMAGE,
+        "-v",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-rw_timeout",
+        "5000000",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "csv=p=0",
+        `rtsp://host.docker.internal:8554/${CHANNEL}`,
+      ],
+      { removeOnExit: true },
+    );
     expect(output).not.toContain("opus");
   }, 20000);
 });
@@ -579,12 +602,12 @@ describe("the transcode and the internal RTSP listener", () => {
 
 describe("publisher override, by path role", () => {
   test("an Interpreter cannot be displaced on their Channel", async () => {
-    const { output } = await docker(["exec", SERVER, "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${INGEST_PATTERN}`]);
+    const { output } = await stack.compose(["exec", "-T", "mediamtx", "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${INGEST_PATTERN}`]);
     expect(output).toContain('"overridePublisher":false');
   });
 
   test("the transcode can retake its own AAC path after a restart", async () => {
-    const { output } = await docker(["exec", SERVER, "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${AAC}`]);
+    const { output } = await stack.compose(["exec", "-T", "mediamtx", "wget", "-qO-", `http://127.0.0.1:9997/v3/config/paths/get/${AAC}`]);
     expect(output).toContain('"overridePublisher":true');
   });
 });
@@ -613,21 +636,21 @@ describe("the transcode recovers from a fault", () => {
     beforeAll(async () => {
       // What the encoding was serving before the fault, and where the log
       // had got to.
-      const beforeFault = await newestSegment(`${LISTEN}/hls/${AAC}`);
-      const logsBefore = await docker(["logs", SERVER]);
+      const beforeFault = await newestSegment(`${stack.listenUrl}/hls/${AAC}`);
+      const logsBefore = await stack.compose(["logs", "--no-color", "mediamtx"]);
       const logLinesBefore = logsBefore.output.split("\n").length;
 
       // The reads above left an HLS session on this encoding, which is what
       // "attached" means here.
-      await docker(["exec", SERVER, "pkill", "-f", AAC]);
+      await stack.compose(["exec", "-T", "mediamtx", "pkill", "-f", AAC]);
       const killedAt = Date.now();
 
-      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeFault));
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${stack.listenUrl}/hls/${AAC}`, beforeFault));
       if (recovered) {
         console.log(`     | recovered in ${Math.round((Date.now() - killedAt) / 1000)}s`);
       }
 
-      const logsAfter = await docker(["logs", SERVER]);
+      const logsAfter = await stack.compose(["logs", "--no-color", "mediamtx"]);
       const newLines = logsAfter.output.split("\n").slice(logLinesBefore);
       faultLog = newLines.filter((l) => l.includes("command exited")).join("\n");
     }, (RECOVERY_WINDOW + 20) * 1000);
@@ -644,7 +667,7 @@ describe("the transcode recovers from a fault", () => {
     // of this. A recovery that displaced them would be a worse fault than
     // the one it fixed.
     test("the Interpreter is not displaced by the transcode dying", async () => {
-      const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+      const res = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`, 10000);
       expect(res?.status).toBe(200);
     });
 
@@ -676,20 +699,20 @@ describe("the transcode recovers from a fault", () => {
     let recovered: boolean;
 
     beforeAll(async () => {
-      const beforeReconnect = await newestSegment(`${LISTEN}/hls/${AAC}`);
-      await docker(["rm", "-f", TONE]);
+      const beforeReconnect = await newestSegment(`${stack.listenUrl}/hls/${AAC}`);
+      await stack.removeContainer(TONE);
 
-      const reaped = await pollUntil(90, () => answers404(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+      const reaped = await pollUntil(90, () => answers404(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`));
       if (!reaped) {
         console.error("  the dropped Interpreter's session was never reaped; the reconnect cannot be tested");
       }
 
-      await publishTone(TONE, CHANNEL, 300);
+      await publishTone(TONE_ROLE, CHANNEL, 300);
 
-      reconnectedLive = await pollUntil(60, () => servedPlaylist(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+      reconnectedLive = await pollUntil(60, () => servedPlaylist(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`));
       const reconnectedAt = Date.now();
 
-      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeReconnect));
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${stack.listenUrl}/hls/${AAC}`, beforeReconnect));
       if (recovered) {
         console.log(`     | recovered in ${Math.round((Date.now() - reconnectedAt) / 1000)}s after the Channel was Live again`);
       }
@@ -719,7 +742,7 @@ describe("the transcode recovers from a fault", () => {
     let recovered: boolean;
 
     beforeAll(async () => {
-      const beforeBlip = await newestSegment(`${LISTEN}/hls/${AAC}`);
+      const beforeBlip = await newestSegment(`${stack.listenUrl}/hls/${AAC}`);
       await docker(["pause", TONE]);
 
       // Not a wait for the server to catch up — this number IS the fault. It
@@ -731,7 +754,7 @@ describe("the transcode recovers from a fault", () => {
       await docker(["unpause", TONE]);
       const blipEndedAt = Date.now();
 
-      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${LISTEN}/hls/${AAC}`, beforeBlip));
+      recovered = await pollUntil(RECOVERY_WINDOW, () => servingNewAudio(`${stack.listenUrl}/hls/${AAC}`, beforeBlip));
       if (recovered) {
         console.log(`     | recovered in ${Math.round((Date.now() - blipEndedAt) / 1000)}s`);
       }
@@ -740,7 +763,7 @@ describe("the transcode recovers from a fault", () => {
     // The Channel never stopped being Live, which is what makes this a
     // blip. If it did, this is fault two over again and proves nothing new.
     test("the Interpreter is not displaced by their own connection blipping", async () => {
-      const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+      const res = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`, 10000);
       expect(res?.status).toBe(200);
     });
 
@@ -767,7 +790,7 @@ describe("the transcode recovers from a fault", () => {
 
 describe("every other Channel also gets a working AAC encoding", () => {
   beforeAll(async () => {
-    await Promise.all(OTHER_CHANNELS.map((ch) => publishTone(`${TONE}-${ch}`, ch, 120)));
+    await Promise.all(OTHER_CHANNELS.map((ch) => publishTone(`${TONE_ROLE}-${ch}`, ch, 120)));
   }, 30000);
 
   for (const ch of OTHER_CHANNELS) {
@@ -777,13 +800,13 @@ describe("every other Channel also gets a working AAC encoding", () => {
       let chVariantStatus: number | null;
 
       beforeAll(async () => {
-        await pollUntil(40, () => servedPlaylist(`${LISTEN}/hls/${ch}-aac/index.m3u8`));
+        await pollUntil(40, () => servedPlaylist(`${stack.listenUrl}/hls/${ch}-aac/index.m3u8`));
 
-        chMaster = await bodyOf(`${LISTEN}/hls/${ch}-aac/index.m3u8`, 20000);
+        chMaster = await bodyOf(`${stack.listenUrl}/hls/${ch}-aac/index.m3u8`, 20000);
         chVariant = lastNonEmptyLine(chMaster);
 
         if (chVariant) {
-          const res = await fetchWithTimeout(`${LISTEN}/hls/${ch}-aac/${chVariant}`, 10000);
+          const res = await fetchWithTimeout(`${stack.listenUrl}/hls/${ch}-aac/${chVariant}`, 10000);
           chVariantStatus = res?.status ?? null;
         } else {
           chVariantStatus = null;
@@ -812,20 +835,20 @@ describe("after every Interpreter stops", () => {
   beforeAll(async () => {
     await docker(["stop", "-t", "5", TONE]);
     for (const ch of OTHER_CHANNELS) {
-      await docker(["stop", "-t", "5", `${TONE}-${ch}`]);
+      await docker(["stop", "-t", "5", stack.containerName(`${TONE_ROLE}-${ch}`)]);
     }
 
     // The publishers are killed rather than asked to leave, so MediaMTX
     // waits out the WebRTC session before each Channel goes away. Poll for
     // that.
-    await pollUntil(60, () => answers404(`${LISTEN}/hls/${CHANNEL}/index.m3u8`));
+    await pollUntil(60, () => answers404(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`));
 
     // Give the hooks a moment to reap the processes they started.
     await pollUntil(20, noTranscodeRunning);
   }, 100000);
 
   test("a stopped Channel is 404 again, so 'not broadcasting' still reads correctly", async () => {
-    const res = await fetchWithTimeout(`${LISTEN}/hls/${CHANNEL}/index.m3u8`, 10000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/hls/${CHANNEL}/index.m3u8`, 10000);
     expect(res?.status).toBe(404);
   });
 
@@ -844,7 +867,6 @@ describe("after every Interpreter stops", () => {
 // escaping. These tests read only what a phone or an Interpreter's browser can
 // read, except one: which folder the test stack mounts, which no client can see.
 
-const BROADCAST = "https://localhost:18443";
 // The CHURCH_NAME test/test.env sets. It has every character that a JSON
 // string must escape or that a careless template would break on.
 const TEST_CHURCH_NAME = 'Test "Church" <of> & \\ 恩典堂';
@@ -853,7 +875,7 @@ const SAMPLE_BRANDING = `${ROOT}/test/branding`;
 type Branding = { churchName: string; logo: string | null; logoDark: string | null };
 
 async function brandingDocument(): Promise<Branding | null> {
-  const res = await fetchWithTimeout(`${LISTEN}/branding.json`, 5000);
+  const res = await fetchWithTimeout(`${stack.listenUrl}/branding.json`, 5000);
   if (!res || !res.ok) return null;
   return (await res.json()) as Branding;
 }
@@ -861,7 +883,7 @@ async function brandingDocument(): Promise<Branding | null> {
 // The Broadcast origin has a self-signed certificate in the test stack.
 async function broadcastStatus(path: string): Promise<number> {
   try {
-    const res = await fetch(`${BROADCAST}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
+    const res = await fetch(`${stack.broadcastUrl}${path}`, { tls: { rejectUnauthorized: false } } as RequestInit);
     await res.arrayBuffer();
     return res.status;
   } catch {
@@ -873,30 +895,20 @@ async function broadcastStatus(path: string): Promise<number> {
 // argument it mounts the sample folder again, as the overlay does by default.
 // MediaMTX is not touched, so nothing else in the stack changes.
 async function recreateCaddyWithBranding(dir?: string): Promise<void> {
-  const env = composeEnv({ TEST_BRANDING_DIR: dir });
-  const proc = Bun.spawn(["docker", ...COMPOSE_ARGS, "up", "-d", "--no-deps", "--force-recreate", "caddy"], {
-    cwd: ROOT,
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  if ((await proc.exited) !== 0) throw new Error(`could not recreate caddy:\n${out}${err}`);
-  const up = await pollUntil(30, async () => (await fetchWithTimeout(`${LISTEN}/channels.json`, 2000))?.ok ?? false);
-  if (!up) throw new Error("caddy came back but never answered channels.json");
+  await stack.recreateCaddy({ TEST_BRANDING_DIR: dir });
 }
 
 describe("the church's logo, with the sample branding folder", () => {
   test("the test stack mounts its own sample folder, never the deployment's branding/", async () => {
-    const { output, status } = await docker([...COMPOSE_ARGS, "config", "--format", "json"], composeEnv());
+    const { stdout, status } = await stack.composeStreams(["config", "--format", "json"]);
     expect(status).toBe(0);
-    const config = JSON.parse(output);
+    const config = JSON.parse(stdout);
     const mount = (config.services.caddy.volumes as { source: string; target: string }[]).find((v) => v.target === "/branding");
     expect(mount?.source).toBe(SAMPLE_BRANDING);
   });
 
   test("/branding.json names both logo files and carries CHURCH_NAME, escaped", async () => {
-    const res = await fetchWithTimeout(`${LISTEN}/branding.json`, 5000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/branding.json`, 5000);
     expect(res?.status).toBe(200);
     expect(res?.headers.get("content-type")).toContain("application/json");
     // res.json() throws on a document a template broke, so this also proves
@@ -910,14 +922,14 @@ describe("the church's logo, with the sample branding folder", () => {
   });
 
   test("the light logo is served as an SVG, byte for byte the sample file", async () => {
-    const res = await fetchWithTimeout(`${LISTEN}/branding/logo.svg`, 5000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/branding/logo.svg`, 5000);
     expect(res?.status).toBe(200);
     expect(res?.headers.get("content-type")).toContain("image/svg+xml");
     expect(await res!.text()).toBe(readFileSync(`${SAMPLE_BRANDING}/logo.svg`, "utf8"));
   });
 
   test("the dark logo is served too, and it is a different file", async () => {
-    const res = await fetchWithTimeout(`${LISTEN}/branding/logo-dark.svg`, 5000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/branding/logo-dark.svg`, 5000);
     expect(res?.status).toBe(200);
     expect(res?.headers.get("content-type")).toContain("image/svg+xml");
     const body = await res!.text();
@@ -927,7 +939,7 @@ describe("the church's logo, with the sample branding folder", () => {
 
   test("a file in the folder that is not a logo is not served", async () => {
     expect(existsSync(`${SAMPLE_BRANDING}/README.md`)).toBe(true);
-    const res = await fetchWithTimeout(`${LISTEN}/branding/README.md`, 5000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/branding/README.md`, 5000);
     expect(res?.status).toBe(404);
   });
 
@@ -960,8 +972,8 @@ describe("the church's logo, with other branding folders", () => {
     expect(existsSync(absent)).toBe(false);
     await recreateCaddyWithBranding(absent);
     expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: null, logoDark: null });
-    expect((await fetchWithTimeout(`${LISTEN}/branding/logo.svg`, 5000))?.status).toBe(404);
-    expect((await fetchWithTimeout(`${LISTEN}/branding/logo.png`, 5000))?.status).toBe(404);
+    expect((await fetchWithTimeout(`${stack.listenUrl}/branding/logo.svg`, 5000))?.status).toBe(404);
+    expect((await fetchWithTimeout(`${stack.listenUrl}/branding/logo.png`, 5000))?.status).toBe(404);
   }, 60000);
 
   test("with a PNG logo and no dark one, the document names the PNG and no dark logo", async () => {
@@ -975,7 +987,7 @@ describe("the church's logo, with other branding folders", () => {
     writeFileSync(`${dir}/logo.png`, png);
     await recreateCaddyWithBranding(dir);
     expect(await brandingDocument()).toEqual({ churchName: TEST_CHURCH_NAME, logo: "/branding/logo.png", logoDark: null });
-    const res = await fetchWithTimeout(`${LISTEN}/branding/logo.png`, 5000);
+    const res = await fetchWithTimeout(`${stack.listenUrl}/branding/logo.png`, 5000);
     expect(res?.status).toBe(200);
     expect(res?.headers.get("content-type")).toContain("image/png");
     expect(Buffer.from(await res!.arrayBuffer()).equals(png)).toBe(true);

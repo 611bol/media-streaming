@@ -115,7 +115,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   `test/tls-selfsigned.caddy` in the test overlay. The Listen site stays `http://` and
   never asks for a certificate. The Cloudflare record must be "DNS only".
 - **The test stack never reads `.env`, and never overwrites production's Caddy image tag.**
-  `COMPOSE_ARGS` in `test/helpers.ts` passes `--env-file test/test.env`, and the overlay
+  `COMPOSE_FILES` in `test/helpers.ts` passes `--env-file test/test.env`, and the overlay
   sets an empty `BROADCAST_HOST` (the site answers on any name) and the self-signed
   `certs/` placeholder. `certs/` is git-ignored; the test files make the placeholder with
   openssl when it is missing (`prepareStack()` in `test/helpers.ts`). Production
@@ -175,13 +175,21 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   gather offers `127.0.0.1` first, which inside the publishing container is the publisher
   itself. It fails as the same silent handshake timeout as a wrong `webrtcAdditionalHosts`,
   from a completely different cause.
-- **`bun test --shard`/`--parallel` is unsafe for this suite, today.** `test/stack.test.ts`,
-  `test/page.test.ts`, and `test/page-ui.test.ts` share one Docker Compose project
-  (`mediastreaming-test`), the same container names, and ports `18080`/`18443`. `bun:test`
-  runs every file serially in one process by default, which is what keeps those three from
-  colliding — sharding or parallelizing files could put two of them on the same ports at
-  once. Do not reach for either flag on this suite without first making the Compose
-  lifecycle shard-safe (a distinct project/ports per shard, at minimum).
+- **Each automated test stack runs in its own isolated Compose project on ephemeral loopback
+  ports, so concurrent worktrees and `--shard`/`--parallel` runs are Docker-safe.**
+  `test/docker-compose.test.yml` resets `container_name` so Compose auto-names every service
+  under its project prefix, parameterizes Caddy's published ports via
+  `TEST_LISTEN_BIND` / `TEST_BROADCAST_BIND` (defaulting to `18080` and `18443` so manual
+  local-preview runs work unchanged), and labels every test service, network, and volume
+  with `mediastreaming.test=true`, `mediastreaming.test.worktree`, and
+  `mediastreaming.test.pid` (empty owner PID for manual overlay runs). Automated tests use
+  `createTestStack()` in `test/helpers.ts`, which gives each stack a unique project
+  (`ms-test-<worktree-hash>-<pid>-<seq>`), binds Caddy and Chrome DevTools to
+  `127.0.0.1:0`, discovers (and re-resolves after Caddy recreate or stop/start) the assigned
+  ports at runtime, and tags every ad-hoc container (tones, Chrome, config checks, probes)
+  with the same metadata labels. Note that `test/page-ui.test.ts` still runs in its own
+  `bun test` invocation (as `package.json`'s `"test"` script does) because HappyDOM registers
+  browser globals on `globalThis`, not because of Docker contention.
 
 ## Working on this
 
@@ -200,10 +208,13 @@ bun test
 
 (`package.json`'s `"test"` script — `bun run test` works too.)
 
-`test/stack.test.ts` and `test/page.test.ts` publish on `18080` and `18443`, and suffix
-their container names, so they run beside a stack left up for a service. `bun:test` runs
-every file serially in one process by default, so they never contend for those ports —
-see the `--shard`/`--parallel` gotcha above before reaching for either flag on this suite.
+Automated test stacks run in isolated per-stack Compose projects (`ms-test-<hash>-<pid>-<seq>`)
+with auto-named containers, OS-assigned ephemeral loopback ports (`127.0.0.1:0` for both
+Caddy and Chrome DevTools), and `mediastreaming.test=true` metadata labels, so they run
+safely beside a live service stack, across concurrent git worktrees, and under
+`--shard`/`--parallel` (keeping `test/page-ui.test.ts` in its own `bun test` process for
+HappyDOM global isolation). Manual `docker compose ... -f test/docker-compose.test.yml up -d`
+preview runs keep defaulting Caddy to host ports `18080` and `18443`.
 
 Five seams, all `bun:test` files, in the order `package.json`'s `"test"` script runs them:
 
@@ -383,8 +394,8 @@ Four things about it are worth knowing before changing it:
   recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
   and is not a management panel. One poll every two seconds reads all six playlists, and
   it keeps running while the Interpreter is Live, so a colleague's dropped Channel shows.
-  The banner is tested against a real `502`, by stopping `mediamtx-test` (and always
-  starting it again).
+  The banner is tested against a real `502`, by stopping the stack's `mediamtx` service
+  (and always starting it again).
 - **An occupied Channel cannot be taken.** `overridePublisher: false` is set in
   `mediamtx.yml`, so MediaMTX refuses a second publisher outright. The page matches that:
   on an occupied Channel the go-live button is disabled and the page says *"Someone is
