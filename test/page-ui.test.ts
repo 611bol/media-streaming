@@ -315,6 +315,11 @@ async function waitFor(condition: () => boolean, timeoutMs: number, what: string
 	if (!condition()) throw new Error(`waited ${timeoutMs}ms and never saw: ${what}`);
 }
 
+// The absolute address of what a page passed to fetch().
+function askedUrl(input: RequestInfo | URL): URL {
+	return new URL(input instanceof Request ? input.url : input, location.href);
+}
+
 // Every URL a page instance asked for, resolved to an absolute URL exactly as
 // a real Network panel would show it — the page itself only ever calls fetch
 // with a path relative to its own origin. Needed for the one assertion that
@@ -323,8 +328,7 @@ function trackFetches(): { requests: string[]; restore: () => void } {
 	const requests: string[] = [];
 	const real = globalThis.fetch;
 	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		requests.push(new URL(raw, location.href).href);
+		requests.push(askedUrl(input).href);
 		return real(input as any, init);
 	}) as typeof fetch;
 	return {
@@ -381,9 +385,9 @@ async function openListenPage(search = "", { remembered = false } = {}): Promise
 	);
 }
 
-async function openBroadcastPage(): Promise<void> {
+async function openBroadcastPage(options?: { idlePollMs?: number }): Promise<void> {
 	window.happyDOM.setURL(`${broadcastOrigin()}/`);
-	unmountPage = mountBroadcastPage(newContainer());
+	unmountPage = mountBroadcastPage(newContainer(), options);
 	await waitFor(
 		() => (document.querySelectorAll("#channel option").length > 0),
 		15000,
@@ -866,13 +870,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 				resolveWhipPost = resolve;
 			});
 			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-				const url = new URL(raw, location.href);
+				const url = askedUrl(input);
 				const method = init?.method ?? "GET";
 				calls.push({ url: url.href, method, keepalive: init?.keepalive === true });
 				if (url.pathname === `/${WHIP_CHANNEL}/whip` && method === "POST") {
 					await whipGate;
-					return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+					return whipAccepted();
 				}
 				if (url.pathname.startsWith(`/${WHIP_CHANNEL}/whip/`)) return new Response(null, { status: 200 });
 				return real(input as any, init);
@@ -957,6 +960,9 @@ describe("the Listen Page and the Broadcast Page", () => {
 		60000,
 	);
 
+	const whipAccepted = () =>
+		new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+
 	// --- an expired sign-in (issue #52) ----------------------------------------
 	//
 	// oauth2-proxy is stood in for: once `expired` is set, it refuses what the
@@ -973,8 +979,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			},
 		};
 		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-			const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-			const { pathname } = new URL(raw, location.href);
+			const { pathname } = askedUrl(input);
 			const method = init?.method ?? "GET";
 			const isWhip = pathname.startsWith(`/${WHIP_CHANNEL}/whip`);
 			if (isWhip) proxy.whip.push(`${method} ${proxy.expired ? "refused" : "accepted"}`);
@@ -984,7 +989,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 				return { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as Response;
 			}
 			if (isWhip && method === "POST") {
-				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+				return whipAccepted();
 			}
 			if (isWhip) return new Response(null, { status: 200 });
 			if (pathname.startsWith("/hls/")) return new Response("", { status: 404 });
@@ -998,16 +1003,20 @@ describe("the Listen Page and the Broadcast Page", () => {
 	const EXPIRED = "Your sign-in has expired.";
 	const EXPIRED_LIVE = "Your sign-in has expired. Your audio is still live.";
 
+	async function readyToGoLive(options?: { idlePollMs?: number }): Promise<void> {
+		await openBroadcastPage(options);
+		await choose("#language", "en");
+		await choose("#channel", WHIP_CHANNEL);
+		await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+	}
+
 	for (const how of ["401", "redirect"] as const) {
 		test(
 			`a sign-in that expires while nobody is Live (${how}) stops Go Live and offers a sign-in, and never blames the media server`,
 			async () => {
 				const proxy = standInSignIn();
 				try {
-					await openBroadcastPage();
-					await choose("#language", "en");
-					await choose("#channel", WHIP_CHANNEL);
-					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					await readyToGoLive();
 					expect(banner()).toBeNull();
 
 					proxy.expired = how;
@@ -1038,10 +1047,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			async () => {
 				const proxy = standInSignIn();
 				try {
-					await openBroadcastPage();
-					await choose("#language", "en");
-					await choose("#channel", WHIP_CHANNEL);
-					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					await readyToGoLive();
 					await click("#golive");
 					await waitFor(() => !button("#stop").hidden, 15000, "the page to be Live");
 					expect(button("#stop").disabled).toBe(false);
@@ -1095,10 +1101,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 		async () => {
 			const proxy = standInSignIn();
 			try {
-				await openBroadcastPage();
-				await choose("#language", "en");
-				await choose("#channel", WHIP_CHANNEL);
-				await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+				await readyToGoLive();
 
 				// Go Live is refused: nothing is Live, and it is not a failed connection.
 				proxy.expired = "401";
@@ -1149,8 +1152,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			let most = 0;
 			let asked = 0;
 			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-				if (!new URL(raw, location.href).pathname.startsWith("/hls/")) return real(input as any, init);
+				if (!askedUrl(input).pathname.startsWith("/hls/")) return real(input as any, init);
 				asked += 1;
 				most = Math.max(most, ++now);
 				await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1177,8 +1179,11 @@ describe("the Listen Page and the Broadcast Page", () => {
 		const real = globalThis.fetch;
 		const holds: Array<{ kind: string; arrived: (held: Held) => void }> = [];
 		const log: string[] = [];
+		const asked: string[] = [];
 		let now = 0;
 		const server = {
+			// The Channel each poll request was about, in order.
+			asked,
 			// What the page asked for, in order: "poll", "POST" or "DELETE".
 			log,
 			most: 0,
@@ -1188,12 +1193,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 			},
 		};
 		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-			const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-			const { pathname } = new URL(raw, location.href);
+			const { pathname } = askedUrl(input);
 			const method = init?.method ?? "GET";
 			const kind = pathname.startsWith("/hls/") ? "poll" : pathname.startsWith(`/${WHIP_CHANNEL}/whip`) ? method : null;
 			if (!kind) return real(input as any, init);
 			log.push(kind);
+			if (kind === "poll") asked.push(pathname.split("/")[2]);
 			server.most = Math.max(server.most, ++now);
 			try {
 				let answer: Response | undefined;
@@ -1208,18 +1213,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 				if (answer) return answer;
 				if (kind === "poll") return new Response("", { status: 404 });
 				if (kind === "DELETE") return new Response(null, { status: 200 });
-				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+				return whipAccepted();
 			} finally {
 				now -= 1;
 			}
 		}) as typeof fetch;
 		return server;
-	}
-	async function readyToGoLive(): Promise<void> {
-		await openBroadcastPage();
-		await choose("#language", "en");
-		await choose("#channel", WHIP_CHANNEL);
-		await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
 	}
 	async function goLiveAndUnmute(): Promise<void> {
 		await readyToGoLive();
@@ -1235,7 +1234,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 		["after Stop, which the sign-in refuses", "after", 401],
 		["just before Stop, which the sign-in refuses", "before", 401],
 	])(
-		"an audio input changed %s, never puts the Interpreter back on air",
+		"an audio input changed %s, never unmutes the Interpreter",
 		async (_, when, answer) => {
 			const server = standInServer();
 			let swap = () => {};
@@ -1359,8 +1358,99 @@ describe("the Listen Page and the Broadcast Page", () => {
 		40000,
 	);
 
+	test(
+		"a poll that nobody waits for is never given up: the page says it does not know, and takes the late answer",
+		async () => {
+			// It may be renewing the sign-in, or be holding the browser's own password
+			// prompt open. An abort loses the first and closes the second.
+			const server = standInServer();
+			try {
+				await goLiveAndUnmute();
+				const slow = await server.hold("poll");
+				const asked = server.log.length;
+				await waitFor(() => panelStatus(WHIP_CHANNEL) === "unknown", 11500, "the panel to stop showing old answers");
+				await pause(3000);
+				expect(slow.aborted()).toBe(false);
+				expect(server.log.length).toBe(asked);
+				expect(clones.at(-1)!.enabled).toBe(true);
+
+				// The access token ran out while the provider was silent, and
+				// oauth2-proxy now says so.
+				slow.release(new Response("", { status: 401 }));
+				await waitFor(() => banner() !== null, 1500, "the page to say the sign-in has expired");
+				expect(text("#sign-in-message")).toBe(EXPIRED_LIVE);
+			} finally {
+				server.restore();
+			}
+		},
+		40000,
+	);
+
+	test(
+		"Go Live gives up a poll that has had its ten seconds, and is itself given as long as a slow renewal takes",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive();
+				const stuck = await server.hold("poll");
+				await pause(10500);
+				expect(stuck.aborted()).toBe(false);
+				const posting = server.hold("POST");
+				await click("#golive");
+				const post = await Promise.race([posting, pause(1000).then(() => null)]);
+				expect(post).not.toBeNull();
+				expect(stuck.aborted()).toBe(true);
+
+				await pause(11000);
+				expect(post!.aborted()).toBe(false);
+				post!.release();
+				await waitFor(() => !button("#stop").hidden, 1500, "the page to be Live");
+				expect(server.most).toBe(1);
+			} finally {
+				server.restore();
+			}
+		},
+		50000,
+	);
+
+	test(
+		"Go Live and Stop go ahead of the rest of a poll, and an answer from before Stop says nothing afterwards",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive();
+				let poll = await server.hold("poll");
+				let asked = server.log.length;
+				await click("#golive");
+				poll.release();
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live");
+				// Not after the Channels the poll had still to ask about.
+				expect(server.log[asked]).toBe("POST");
+
+				// This Interpreter's own Channel, answered while they were still Live.
+				do {
+					poll = await server.hold("poll");
+					if (server.asked.at(-1) === WHIP_CHANNEL) break;
+					poll.release();
+				} while (true);
+				asked = server.log.length;
+				await click("#stop");
+				await waitFor(() => !button("#golive").hidden, 5000, "the page to stop");
+				poll.release(new Response("", { status: 200 }));
+				await waitFor(() => server.log.length > asked, 5000, "the DELETE");
+				expect(server.log[asked]).toBe("DELETE");
+				await settle();
+				expect(button("#golive").disabled).toBe(false);
+				expect(text("#status")).toBe("You are not live.");
+			} finally {
+				server.restore();
+			}
+		},
+		30000,
+	);
+
 	test.each(["poll", "DELETE"] as const)(
-		"a %s that is never answered holds Stop for three seconds, and the page recovers on its own",
+		"a %s that is never answered holds Stop for three seconds, and Go Live for no more than ten",
 		async (kind) => {
 			const server = standInServer();
 			try {
@@ -1373,20 +1463,168 @@ describe("the Listen Page and the Broadcast Page", () => {
 				await waitFor(() => !button("#golive").hidden, 5000, "the page to stop");
 				expect(Date.now() - started).toBeGreaterThan(2500);
 				expect(connections.at(-1)!.connectionState).toBe("closed");
+				expect(hung.aborted()).toBe(false);
 
-				// The page gives the request up, and only then asks the next thing.
-				const asked = server.log.length;
-				await waitFor(() => server.log.length > asked, 15000, "the next request");
+				expect(button("#golive").disabled).toBe(false);
+				await click("#golive");
+				await waitFor(() => !button("#stop").hidden, 9000, "the page to be Live again");
 				expect(hung.aborted()).toBe(true);
 				expect(server.most).toBe(1);
-				await waitFor(() => !button("#golive").disabled, 5000, "the go-live button to be enabled");
-				await click("#golive");
-				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live again");
+				// The old session is ended before the new one is asked for.
+				expect(server.log.filter((one) => one !== "poll")).toEqual(["POST", "DELETE", "POST"]);
 			} finally {
 				server.restore();
 			}
 		},
 		40000,
+	);
+
+	test(
+		"a Go Live that is never answered ends after a minute, and says that the connection failed",
+		async () => {
+			const server = standInServer();
+			const real = globalThis.setTimeout;
+			try {
+				await readyToGoLive();
+				const posting = server.hold("POST");
+				// One minute passes in half a second.
+				globalThis.setTimeout = ((run: () => void, ms?: number) => real(run, ms === 60000 ? 500 : ms)) as typeof setTimeout;
+				await click("#golive");
+				const hung = await posting;
+				await waitFor(() => text("#status").includes("connection failed") || !button("#golive").disabled, 3000, "the page to give up");
+				expect(hung.aborted()).toBe(true);
+				expect(button("#golive").hidden).toBe(false);
+			} finally {
+				globalThis.setTimeout = real;
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"closing the Broadcast Page stops an in-progress status poll from sending more Channel requests",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive();
+				const held = await server.hold("poll");
+				const beforeClose = server.asked.length;
+				closePage();
+				held.release();
+				await pause(200);
+				expect(server.asked.length).toBe(beforeClose);
+			} finally {
+				server.restore();
+			}
+		},
+		15000,
+	);
+
+	test(
+		"an idle Broadcast Page pauses polling when this page is not Live, clears stale states, resumes on interaction, and never pauses while Live",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive({ idlePollMs: 300 });
+				expect(panelStatus(WHIP_CHANNEL)).toBe("notLive");
+				// Wait past the 300 ms idle threshold, then verify the next 2 s tick
+				// pauses polling and clears the stale panel state to unknown.
+				await pause(600);
+				const pausedAt = server.asked.length;
+				await pause(2500);
+				expect(server.asked.length).toBe(pausedAt);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+				expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(true);
+
+				// Interaction resumes polling immediately and restores the panel.
+				window.dispatchEvent(new Event("pointerdown"));
+				await waitFor(() => panelStatus(WHIP_CHANNEL) === "notLive", 3000, "polling to resume after interaction");
+				expect(server.asked.length).toBeGreaterThan(pausedAt);
+
+				// While Live, polling never pauses even past the idle threshold.
+				await click("#golive");
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live");
+				await pause(600);
+				const liveAt = server.asked.length;
+				await waitFor(() => server.asked.length > liveAt, 5000, "polling to continue while Live");
+			} finally {
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"pausing for idle discards an in-flight poll and keeps the server-down banner until a fresh poll proves recovery",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive({ idlePollMs: 2500 });
+				// First, a slow poll in flight when the idle pause triggers must not
+				// refill the panel with stale answers once it finishes.
+				const held = await server.hold("poll");
+				await pause(2500);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+				held.release(new Response("", { status: 200 }));
+				await pause(200);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+
+				// Second, if the media server stays down when the page pauses for idle,
+				// the banner stays visible and Go Live stays disabled across the pause.
+				const prevFetch = globalThis.fetch;
+				globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+					if (askedUrl(input).pathname.startsWith("/hls/")) return new Response("", { status: 502 });
+					return prevFetch(input as any, init);
+				}) as typeof fetch;
+				try {
+					window.dispatchEvent(new Event("pointerdown"));
+					await waitFor(() => !document.querySelector<HTMLElement>("#server-banner")!.hidden, 3000, "server banner to show");
+					expect(button("#golive").disabled).toBe(true);
+					await pause(4500);
+					expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(false);
+					expect(button("#golive").disabled).toBe(true);
+				} finally {
+					globalThis.fetch = prevFetch;
+				}
+			} finally {
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"a transient playlist network failure followed by MediaMTX's own cookieCheck 302 does not report an expired sign-in",
+		async () => {
+			const real = globalThis.fetch;
+			let blipOnce = false;
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const { pathname } = askedUrl(input);
+				if (pathname.startsWith("/hls/")) {
+					if (blipOnce) {
+						blipOnce = false;
+						throw new TypeError("transient network blip");
+					}
+					if (init?.redirect === "manual") {
+						// MediaMTX's own cookieCheck 302 on a healthy signed-in playlist.
+						return { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as Response;
+					}
+					return new Response("", { status: 404 });
+				}
+				return real(input as any, init);
+			}) as typeof fetch;
+			try {
+				await readyToGoLive();
+				blipOnce = true;
+				await pause(2600);
+				expect(banner()).toBeNull();
+				expect(button("#golive").disabled).toBe(false);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		20000,
 	);
 
 	test.each(["401", "redirect"] as const)(
@@ -1642,8 +1880,7 @@ function rebuilt(seen: (string | null)[], channel: string): boolean {
 function standInFor(answer: (channel: string) => number | "unreachable" | "real"): () => void {
 	const real = globalThis.fetch;
 	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		const match = new URL(raw, location.href).pathname.match(/^\/hls\/([a-z]+)\/index\.m3u8$/);
+		const match = askedUrl(input).pathname.match(/^\/hls\/([a-z]+)\/index\.m3u8$/);
 		if (match) {
 			const said = answer(match[1]);
 			if (said === "unreachable") throw new TypeError("network request failed (simulated)");
@@ -1660,8 +1897,7 @@ function standInFor(answer: (channel: string) => number | "unreachable" | "real"
 function brandingAnswers(answer: object | number | "unreachable"): () => void {
 	const real = globalThis.fetch;
 	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		if (new URL(raw, location.href).pathname === "/branding.json") {
+		if (askedUrl(input).pathname === "/branding.json") {
 			if (answer === "unreachable") throw new TypeError("network request failed (simulated)");
 			if (typeof answer === "number") return new Response("", { status: answer });
 			return new Response(JSON.stringify(answer), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -1891,8 +2127,7 @@ describe("the Listen Page is a grid of Channel tiles", () => {
 			let asked = 0;
 			const real = globalThis.fetch;
 			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-				const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-				if (new URL(raw, location.href).pathname === "/channels.json") {
+				if (askedUrl(input).pathname === "/channels.json") {
 					asked += 1;
 					if (failuresLeft > 0) {
 						failuresLeft -= 1;

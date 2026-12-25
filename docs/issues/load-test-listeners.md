@@ -62,8 +62,8 @@ The transcode starts only when a Channel is Live. So one Channel must be Live fo
 whole run. Use one of these:
 
 - An Interpreter on the Broadcast Page, on `mandarin`, unmuted, with some sound.
-- The ffmpeg test tone, from any computer that can reach `:8443`. Run on the server
-  itself, this reaches the media server directly over the compose network:
+- The ffmpeg test tone, run **on the server itself** over the private compose network
+  (`:8443` now requires a sign-in, so ffmpeg does not publish through Caddy):
 
   ```sh
   docker run --rm --network media-streaming_default --entrypoint ffmpeg \

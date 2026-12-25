@@ -12,9 +12,9 @@
 // Web Audio graph, the WebRTC session and the status poll must outlive any one
 // render, and a re-render must never restart a poll (ADR 0009). They start
 // once, in start(). dispose() stops only the status poll, the level meter's
-// timer and the `pagehide` listener. It does not end a Live session, close the
-// Web Audio graph or release the microphone: stop() does that. React receives a
-// snapshot (`BroadcastView`) and nothing else.
+// timer, the `pagehide` listener and the idle-activity listeners. It does not
+// end a Live session, close the Web Audio graph or release the microphone:
+// stop() does that. React receives a snapshot (`BroadcastView`) and nothing else.
 
 import type { I18n } from "@lingui/core";
 
@@ -22,6 +22,7 @@ import { bestLanguage, createI18n, isLanguage } from "../shared/i18n";
 import type { Language, MessageKey } from "../shared/i18n";
 import type { Channel, ChannelStatus } from "../shared/channel";
 import { Store } from "../shared/store";
+import { RequestQueue } from "./request-queue";
 import { channelStatusSignedIn, signInRefused } from "./sign-in";
 
 // How often the page asks whether each Channel is Live. Two seconds is short
@@ -31,8 +32,8 @@ import { channelStatusSignedIn, signInRefused } from "./sign-in";
 //
 // The media server logs one line per Channel per ask, and the page keeps asking
 // while its own Interpreter is Live, so the panel stays true. So a Broadcast
-// Page left open all morning is the loudest thing in that log. That is log
-// volume, not load.
+// Page that is Live or in use all morning is the loudest thing in that log
+// (an idle, non-Live page pauses after IDLE_POLL_MS). That is log volume, not load.
 const STATUS_INTERVAL = 2000;
 
 // How often the level meter is read. A meter driven by requestAnimationFrame
@@ -51,11 +52,30 @@ const SPEECH_HOLD = 1500;
 // from this side anyway.
 const STOP_TIMEOUT = 3000;
 
-// How long one turn in the request queue may take before the page gives it up.
-// Without it, one request that is never answered would hold every later one. It
-// is well above STOP_TIMEOUT on purpose: a request that is given up may be the
-// one that is renewing the sign-in, and the renewal is then lost.
-const TURN_TIMEOUT = 10000;
+// How long a turn may go unanswered before:
+//   - the panel stops showing what older answers said (per request), and
+//   - a waiting Go Live or Stop press aborts the turn in progress (from when
+//     that turn started — the whole poll turn, or an earlier press).
+// With nobody waiting, a poll is NEVER given up. It may be renewing the sign-in
+// while the provider is silent, and oauth2-proxy then stops the renewal too: the
+// page would never hear the 401 that says the sign-in has expired. It may also be
+// holding the browser's password prompt open, after Staff turned the fallback on,
+// and an abort can close that prompt.
+const UNANSWERED = 10000;
+
+// How long the page's own Go Live or Stop request may take in the end. Far more
+// than oauth2-proxy needs to give up a silent provider (docker-compose.yml).
+const PRESS_TIMEOUT = 60000;
+
+// How long an idle, non-Live Broadcast Page keeps polling before pausing. A
+// tab left open on an awake Mac would otherwise poll every 2 seconds and renew
+// the sign-in forever (ADR 0008 / story 5). While Live, polling never pauses.
+const IDLE_POLL_MS = 30 * 60 * 1000;
+
+export interface BroadcastControllerOptions {
+	// Test override; production always uses IDLE_POLL_MS.
+	idlePollMs?: number;
+}
 
 // What this machine remembers, and where. Client-side only: ADR 0001 is about
 // server-side state, and a desk that is always the Mandarin desk should not
@@ -195,14 +215,19 @@ export class BroadcastController extends Store<BroadcastView> {
 	#sessionUrl: string | null = null;
 	// True while Stop waits for the server's answer.
 	#stopping = false;
-	// The last turn in the request queue. See #inTurn().
-	#lastTurn: Promise<unknown> = Promise.resolve();
+	// Serializes polls, WHIP POST and WHIP DELETE so two requests never spend
+	// the same single-use refresh token at once (ADR 0008).
+	#queue = new RequestQueue({ unansweredMs: UNANSWERED, pressTimeoutMs: PRESS_TIMEOUT });
 	// The poll now waiting or in flight, if any. A caller that arrives meanwhile
-	// shares it, so a slow server never makes a line of polls.
+	// shares it, so a slow server never makes a line of polls. Go Live, Stop,
+	// dispose() or the idle pause clears it so a late answer is discarded.
 	#statusPoll: Promise<void> | null = null;
+	readonly #idlePollMs: number;
+	#lastActivityAt = Date.now();
+	#pollPausedForIdle = false;
 	#disposed = false;
 
-	constructor() {
+	constructor(options: BroadcastControllerOptions = {}) {
 		const language = startingLanguage();
 		super({
 			language,
@@ -221,6 +246,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			signInExpired: false,
 			message: "statusIdle",
 		});
+		this.#idlePollMs = options.idlePollMs ?? IDLE_POLL_MS;
 		this.i18n = createI18n(language);
 	}
 
@@ -248,6 +274,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// set once.
 	chooseLanguage(language: string): void {
 		if (!isLanguage(language)) return;
+		this.#noteActivity();
 		remember(REMEMBERED_LANGUAGE, language);
 		this.i18n.activate(language);
 		this.set({ language });
@@ -256,9 +283,14 @@ export class BroadcastController extends Store<BroadcastView> {
 	// --- start and stop ---------------------------------------------------
 
 	async start(): Promise<void> {
+		this.#resetIdle();
 		// Closing the page ends the session too. Otherwise the Channel stays held
 		// until the session times out, and the Interpreter cannot come back to it.
 		window.addEventListener("pagehide", this.#onPageHide);
+		window.addEventListener("pointerdown", this.#onActivity);
+		window.addEventListener("keydown", this.#onActivity);
+		window.addEventListener("focus", this.#onActivity);
+		document.addEventListener("visibilitychange", this.#onVisibilityChange);
 
 		try {
 			await this.#fillChannels();
@@ -279,16 +311,63 @@ export class BroadcastController extends Store<BroadcastView> {
 		this.#say("statusIdle");
 		await this.refreshStatuses();
 		if (this.#disposed) return;
-		this.#statusTimer = setInterval(() => this.refreshStatuses(), STATUS_INTERVAL);
+		this.#statusTimer = setInterval(() => this.#scheduledPoll(), STATUS_INTERVAL);
 	}
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#statusPoll = null;
 		window.removeEventListener("pagehide", this.#onPageHide);
+		window.removeEventListener("pointerdown", this.#onActivity);
+		window.removeEventListener("keydown", this.#onActivity);
+		window.removeEventListener("focus", this.#onActivity);
+		document.removeEventListener("visibilitychange", this.#onVisibilityChange);
 		if (this.#statusTimer) clearInterval(this.#statusTimer);
 		if (this.#levelTimer) clearInterval(this.#levelTimer);
 		this.#statusTimer = null;
 		this.#levelTimer = null;
+	}
+
+	#onActivity = (): void => {
+		this.#noteActivity();
+	};
+
+	#onVisibilityChange = (): void => {
+		if (document.visibilityState === "visible") this.#noteActivity();
+	};
+
+	#resetIdle(): void {
+		this.#lastActivityAt = Date.now();
+		this.#pollPausedForIdle = false;
+	}
+
+	#noteActivity(): void {
+		const wasPaused = this.#pollPausedForIdle;
+		this.#resetIdle();
+		if (wasPaused && !this.#disposed) {
+			this.refreshStatuses();
+		}
+	}
+
+	#scheduledPoll(): void {
+		if (this.#disposed) return;
+		if (this.state.live || this.state.starting) {
+			this.#resetIdle();
+			this.refreshStatuses();
+			return;
+		}
+		if (Date.now() - this.#lastActivityAt >= this.#idlePollMs) {
+			if (!this.#pollPausedForIdle) {
+				this.#pollPausedForIdle = true;
+				// Drop any poll still in flight so late answers cannot refill the panel.
+				this.#statusPoll = null;
+				// Clear stale Channel states while paused, but keep `serverDown` so
+				// Go Live stays disabled until a fresh poll proves recovery.
+				this.#showStatuses({}, this.state.serverDown);
+			}
+			return;
+		}
+		this.refreshStatuses();
 	}
 
 	// `keepalive` is what lets the request outlive the page.
@@ -300,17 +379,11 @@ export class BroadcastController extends Store<BroadcastView> {
 
 	// --- one request at a time --------------------------------------------
 
-	// The status poll, the WHIP POST and the WHIP DELETE each take a turn here.
-	// When the sign-in is due to be renewed, the next request to arrive renews it,
-	// and the provider may take each refresh token only once. Two requests that
-	// arrive together would bring the same token, and the Interpreter would be
-	// signed out (ADR 0008). `request` must pass the signal to each fetch().
-	//
-	// Only the DELETE of a page that is closing skips the queue: there is no later.
-	#inTurn<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
-		const turn = this.#lastTurn.then(() => request(AbortSignal.timeout(TURN_TIMEOUT)));
-		this.#lastTurn = turn.catch(() => {});
-		return turn;
+	// Two requests skip the queue. #fillChannels() runs before the first poll, so
+	// it is alone. The DELETE of a page that is closing has no later turn to take.
+	#pressInTurn(request: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+		this.#statusPoll = null;
+		return this.#queue.enqueuePress(request);
 	}
 
 	// --- the Channels -----------------------------------------------------
@@ -329,6 +402,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	}
 
 	chooseChannel(channel: string): void {
+		this.#resetIdle();
 		remember(REMEMBERED_CHANNEL, channel);
 		this.#occupancyKnown = false;
 		this.set({ channel, message: "statusIdle" });
@@ -378,6 +452,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	}
 
 	chooseInput(deviceId: string): void {
+		this.#noteActivity();
 		this.set({ input: deviceId });
 		this.#useInput(deviceId).catch(() => this.#say("noMicrophone"));
 	}
@@ -451,19 +526,32 @@ export class BroadcastController extends Store<BroadcastView> {
 	// one is the Channel whose answer decides whether the go-live button is
 	// enabled.
 	refreshStatuses(): Promise<void> {
-		this.#statusPoll ??= this.#inTurn((signal) => this.#pollStatuses(signal)).finally(() => {
-			this.#statusPoll = null;
-		});
-		return this.#statusPoll;
+		if (this.#disposed) return Promise.resolve();
+		if (this.#statusPoll) return this.#statusPoll;
+		const poll: Promise<void> = this.#queue
+			.enqueue((signal) => this.#pollStatuses(signal, () => !this.#disposed && this.#statusPoll === poll))
+			.finally(() => {
+				if (this.#statusPoll === poll) this.#statusPoll = null;
+			});
+		this.#statusPoll = poll;
+		return poll;
 	}
 
-	async #pollStatuses(signal: AbortSignal): Promise<void> {
-		// One Channel after another, never together, for the reason #inTurn() gives.
+	// `wanted` turns false when Go Live, Stop, dispose() or the idle pause runs.
+	// What this poll has learned is then out of date and must not be shown after it.
+	async #pollStatuses(signal: AbortSignal, wanted: () => boolean): Promise<void> {
+		// One Channel after another, never together, for the reason RequestQueue gives.
 		// A renewal can become due between any two of these, so to send the first
 		// one ahead of the others is not enough.
 		let statuses: Record<string, ChannelStatus> = {};
 		for (const { id } of this.state.channels) {
+			if (!wanted()) return;
+			const unanswered = setTimeout(() => {
+				if (wanted()) this.#showStatuses({}, this.state.serverDown);
+			}, UNANSWERED);
 			const answer = await channelStatusSignedIn(id, signal);
+			clearTimeout(unanswered);
+			if (!wanted()) return;
 			// About the sign-in, not about a Channel: the others would say the same.
 			if (answer === "signInExpired") {
 				this.#markSignInExpired();
@@ -471,6 +559,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			}
 			statuses[id] = answer;
 		}
+		if (!wanted()) return;
 		const answers = Object.values(statuses);
 
 		// Only an answer from the media server shows that the sign-in is good
@@ -484,6 +573,11 @@ export class BroadcastController extends Store<BroadcastView> {
 		// The server may have stopped in the middle of this poll. The answers from
 		// before that are out of date, and must not call a Channel free.
 		if (serverDown) statuses = {};
+		this.#showStatuses(statuses, serverDown);
+	}
+
+	// A Channel that `statuses` does not name is one the page knows nothing about.
+	#showStatuses(statuses: Record<string, ChannelStatus>, serverDown = false): void {
 		if (this.state.live || this.state.starting) {
 			this.set({ statuses, serverDown });
 			return;
@@ -531,6 +625,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	goLive = async (): Promise<void> => {
 		const stream = this.#stream;
 		if (this.state.live || this.state.starting || !stream) return;
+		this.#resetIdle();
 		this.set({ starting: true, message: "statusStarting" });
 
 		const channel = this.state.channel;
@@ -558,7 +653,7 @@ export class BroadcastController extends Store<BroadcastView> {
 			await connection.setLocalDescription(await connection.createOffer());
 			await gathered(connection);
 
-			const response = await this.#inTurn((signal) =>
+			const response = await this.#pressInTurn((signal) =>
 				fetch(`/${channel}/whip`, {
 					method: "POST",
 					redirect: "manual",
@@ -633,6 +728,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// congregation stops hearing the Interpreter at once in every case.
 	stop = async (): Promise<void> => {
 		if (!this.state.live || this.#stopping) return;
+		this.#resetIdle();
 		this.#stopping = true;
 		const connection = this.#connection;
 		// Muted in the state too, not only on the track: a change of input during
@@ -649,10 +745,8 @@ export class BroadcastController extends Store<BroadcastView> {
 		}
 
 		if (refused) {
+			// Still Live, and still Muted: nothing unmutes while #stopping is true.
 			this.#stopping = false;
-			// Muted already. Said again, because an Interpreter who pressed Stop and
-			// is still Live must never be heard.
-			if (this.#sendTrack) this.#sendTrack.enabled = false;
 			this.#markSignInExpired();
 			return;
 		}
@@ -674,7 +768,7 @@ export class BroadcastController extends Store<BroadcastView> {
 		const timeout = new Promise<null>((resolve) => {
 			timer = setTimeout(() => resolve(null), STOP_TIMEOUT);
 		});
-		const answer = this.#inTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
+		const answer = this.#pressInTurn((signal) => fetch(url, { method: "DELETE", redirect: "manual", signal })).catch(() => null);
 		const response = await Promise.race([answer, timeout]);
 		clearTimeout(timer);
 		return response !== null && signInRefused(response);

@@ -259,6 +259,13 @@ test("the host ports default to 8080 and 8443", async () => {
   expect(ports).toContainEqual(["8443", 8443]);
 });
 
+test("production Compose publishes neither Caddy :8081 nor oauth2-proxy", async () => {
+  const result = await composeConfig(envFileWithout());
+  const targets = result.json.services.caddy.ports.map((p: { target: number }) => p.target).sort((a: number, b: number) => a - b);
+  expect(targets).toEqual([8080, 8443]);
+  expect(result.json.services["oauth2-proxy"].ports).toBeUndefined();
+});
+
 test("the media server advertises the LAN_IP from .env", async () => {
   const result = await composeConfig(envFileWithout("LAN_IP", ["LAN_IP=10.1.2.3"]));
   expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("10.1.2.3");
@@ -366,8 +373,8 @@ describe.each([
   { name: "Authentik", files: AUTHENTIK_COMPOSE_FILES, published: { authentik: [9000], caddy: [8080, 8443], "mock-oidc": [9000] } },
 ])("an automated stack with $name", ({ files, published }) => {
   type Service = { container_name?: string; labels?: object; ports?: { host_ip?: string; published?: string; target: number }[] };
-  type Labeled = Record<string, { labels?: object }>;
-  let config: { services: Record<string, Service>; networks: Labeled; volumes: Labeled };
+  type Labeled = Record<string, { name?: string; labels?: object }>;
+  let config: { name: string; services: Record<string, Service>; networks: Labeled; volumes: Labeled };
 
   beforeAll(async () => {
     const { stdout, stderr, status } = await dockerStreams(["compose", ...files, "config", "--format", "json"], composeEnv());
@@ -381,7 +388,7 @@ describe.each([
     }
   });
 
-  test("names no container, and publishes ephemeral loopback ports only", () => {
+  test("names no container, network or volume fixedly, and publishes ephemeral loopback ports only", () => {
     const seen: Record<string, number[]> = {};
     for (const [name, service] of Object.entries(config.services)) {
       expect([name, service.container_name]).toEqual([name, undefined]);
@@ -389,6 +396,9 @@ describe.each([
         expect([name, port.host_ip, port.published]).toEqual([name, "127.0.0.1", "0"]);
         (seen[name] ??= []).push(port.target);
       }
+    }
+    for (const [key, entry] of Object.entries({ ...config.networks, ...config.volumes })) {
+      expect([key, entry.name]).toEqual([key, `${config.name}_${key}`]);
     }
     expect(seen as object).toEqual(published);
   });

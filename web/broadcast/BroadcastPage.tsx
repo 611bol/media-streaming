@@ -23,7 +23,7 @@ import { Button, buttonVariants } from "../shared/ui/button";
 import { Label } from "../shared/ui/label";
 import { NativeSelect } from "../shared/ui/native-select";
 import { BroadcastController, panelStatusOf, startingLanguage } from "./broadcast-controller";
-import type { PanelStatus } from "./broadcast-controller";
+import type { BroadcastControllerOptions, PanelStatus } from "./broadcast-controller";
 import { REAUTH_PATH, isReauthTab } from "./sign-in";
 import { SignedInPage } from "./SignedInPage";
 
@@ -294,8 +294,8 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 				    the sign-in opens in a new tab: this tab holds the broadcast, and
 				    to leave it would end the audio. */}
 				{view.signInExpired ? (
-					<div id="sign-in-banner" role="alert" className="mt-3 rounded-xl border-2 border-[#b91c1c] bg-[#b91c1c] px-4 py-3 text-white">
-						<p id="sign-in-message" className="font-bold">
+					<div id="sign-in-banner" role="alert" className={cn("mt-3 px-4 py-3 text-white", SOLID_ALERT)}>
+						<p id="sign-in-message">
 							{t(view.live ? "signInExpiredLive" : "signInExpired")}
 						</p>
 						<a
@@ -372,14 +372,14 @@ export function BroadcastPage({ controller }: { controller: BroadcastController 
 // own Lingui instance. In the tab a new sign-in opened, draws the signed-in
 // view alone instead, with no controller. Returns the function that takes it
 // down again.
-export function mountBroadcastPage(container: Element): () => void {
+export function mountBroadcastPage(container: Element, options?: BroadcastControllerOptions): () => void {
 	const root = createRoot(container);
-	root.render(isReauthTab(window.location.search) ? <SignedInRoot /> : <Root />);
+	root.render(isReauthTab(window.location.search) ? <SignedInRoot /> : <Root options={options} />);
 	return () => root.unmount();
 }
 
-function Root() {
-	const controller = useMemo(() => new BroadcastController(), []);
+function Root({ options }: { options?: BroadcastControllerOptions }) {
+	const controller = useMemo(() => new BroadcastController(options), []);
 	return (
 		<I18nProvider i18n={controller.i18n}>
 			<BroadcastPage controller={controller} />

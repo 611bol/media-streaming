@@ -956,8 +956,9 @@ async function playlistOnListenOrigin(path: string, want: boolean, timeoutMs: nu
 
 // --- an Interpreter signs in, and goes Live through the sign-in (issue #55) --
 //
-// On a stack of its own, behind oauth2-proxy and a mock provider, with a browser
-// of its own on that stack's private network. Needs a real browser: WHIP needs
+// This test and every one below it use the sign-in stack: a stack of their own,
+// behind oauth2-proxy and a mock provider, with a browser of its own on that
+// stack's private network. Needs a real browser: WHIP needs
 // WebRTC, and only a browser's own cookie store shows what happens when the
 // page's own requests meet a renewal at the same time.
 const auth = new SignInStack();
@@ -972,6 +973,30 @@ function bringUpSignIn(): Promise<{ wsUrl: string; hostPort: number }> {
 		return { wsUrl: await webSocketDebuggerUrl(hostPort), hostPort };
 	})();
 	return signInBrowser;
+}
+
+async function signInThroughBrowser(view: Bun.WebView): Promise<void> {
+	await view.navigate(SIGN_IN_ORIGIN + "/");
+	await waitFor(
+		view,
+		`location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`,
+		15000,
+		"the provider's sign-in page",
+	);
+	await view.click("#sign-in");
+	await waitFor(
+		view,
+		`location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`,
+		30000,
+		"the Broadcast Page after the sign-in",
+	);
+}
+
+async function goLiveOn(view: Bun.WebView, channel: string): Promise<void> {
+	await choose(view, "#channel", channel);
+	await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
+	await untrustedClick(view, "#golive");
+	await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
 }
 
 test(
@@ -1002,15 +1027,8 @@ test(
 			});
 
 			// The page's own address leads to the provider, and back to the page.
-			await view.navigate(SIGN_IN_ORIGIN + "/");
-			await waitFor(view, `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`, 15000, "the provider's sign-in page");
-			await view.click("#sign-in");
-			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
-
-			await choose(view, "#channel", FREE_CHANNEL);
-			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
-			await untrustedClick(view, "#golive");
-			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await signInThroughBrowser(view);
+			await goLiveOn(view, FREE_CHANNEL);
 			await playlistOnListenOrigin(`/hls/${FREE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "Listeners to be served the Interpreter");
 
 			const [post] = whip;
@@ -1134,15 +1152,9 @@ test(
 				if (deleteIds.has(requestId)) deletes.push(response.status);
 			});
 
-			await view.navigate(SIGN_IN_ORIGIN + "/");
-			await waitFor(view, "document.querySelector('#sign-in') !== null", 15000, "the provider's sign-in page");
-			await view.click("#sign-in");
-			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+			await signInThroughBrowser(view);
 			await view.evaluate("window.__sameVisit = true");
-			await choose(view, "#channel", MUTE_CHANNEL);
-			await waitFor(view, `${disabled("#golive")} === false`, 30000, "the go-live button to be enabled");
-			await untrustedClick(view, "#golive");
-			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await goLiveOn(view, MUTE_CHANNEL);
 			await untrustedClick(view, "#mute");
 			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "the AAC encoding to appear");
 			// A healthy sign-in shows no banner, though every playlist redirects once.
@@ -1155,7 +1167,10 @@ test(
 			await listener.evaluate(LEVEL_PROBE);
 			await waitFor(listener, "window.__level.peak() > 0.1", 30000, "the Listener to hear the Interpreter");
 
-			// Staff end the sign-in. It holds until the access token runs out.
+			// Staff revoke the refresh token. On the next renewal attempt, the
+			// provider answers `invalid_grant`, which makes oauth2-proxy end the
+			// session immediately (unlike a network outage, which keeps the session
+			// until the access token expires).
 			await auth.revokeEverySignIn();
 			await waitFor(view, "document.querySelector('#sign-in-banner') !== null", 30000, "the page to say the sign-in has expired");
 			expect(await view.evaluate<string>("document.querySelector('#sign-in-message').textContent")).toBe(
@@ -1222,4 +1237,38 @@ test(
 		}
 	},
 	240000,
+);
+
+// --- the provider goes silent while Live (review of #34) ---------------------
+//
+// An internet link that drops every packet. oauth2-proxy then holds each request
+// while it tries to renew, and only a page that waits for it hears of the end.
+test(
+	"a provider that goes silent while an Interpreter is Live: the page still says when the sign-in has expired, and the audio goes on",
+	async () => {
+		const { wsUrl } = await bringUpSignIn();
+		const view = newView(wsUrl);
+		let restore = async () => {};
+		try {
+			await view.navigate("about:blank");
+			// The tests share one browser profile.
+			await view.cdp("Network.enable");
+			await view.cdp("Network.clearBrowserCookies");
+			await signInThroughBrowser(view);
+			await goLiveOn(view, MUTE_CHANNEL);
+			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}/index.m3u8`, true, PLAYLIST_APPEARS, "the Channel to be Live");
+
+			restore = await auth.silenceProvider();
+			await waitFor(view, "document.querySelector('#sign-in-banner') !== null", 60000, "the page to say the sign-in has expired");
+			expect(await view.evaluate<string>("document.querySelector('#sign-in-message').textContent")).toBe(
+				"Your sign-in has expired. Your audio is still live.",
+			);
+			expect(await view.evaluate<boolean>("document.querySelector('#server-banner').hidden")).toBe(true);
+			expect(await servedPlaylist(`${auth.listenUrl}/hls/${MUTE_CHANNEL}/index.m3u8`)).toBe(true);
+		} finally {
+			await restore();
+			view.close();
+		}
+	},
+	180000,
 );

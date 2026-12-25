@@ -21,7 +21,7 @@ const ISSUER = process.env.ISSUER!;
 const CLIENT_ID = process.env.CLIENT_ID!;
 const CLIENT_SECRET = process.env.CLIENT_SECRET!;
 const REDIRECT_URI = process.env.REDIRECT_URI!;
-const ACCESS_TOKEN_SECONDS = Number(process.env.ACCESS_TOKEN_SECONDS);
+let accessTokenSeconds = Number(process.env.ACCESS_TOKEN_SECONDS);
 
 // The one test account. test/sign-in.ts holds the same values, and the tests
 // search every log for them.
@@ -47,7 +47,7 @@ function idToken(signIn: SignIn): string {
 	const now = Math.floor(Date.now() / 1000);
 	const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "mock" }));
 	const claims = base64url(
-		JSON.stringify({ iss: ISSUER, aud: CLIENT_ID, iat: now, exp: now + ACCESS_TOKEN_SECONDS, nonce: signIn.nonce, ...PERSON }),
+		JSON.stringify({ iss: ISSUER, aud: CLIENT_ID, iat: now, exp: now + accessTokenSeconds, nonce: signIn.nonce, ...PERSON }),
 	);
 	return `${header}.${claims}.${sign("RSA-SHA256", Buffer.from(`${header}.${claims}`), privateKey).toString("base64url")}`;
 }
@@ -56,7 +56,7 @@ function issue(signIn: SignIn): Response {
 	const body: Record<string, unknown> = {
 		access_token: randomToken(2400),
 		token_type: "Bearer",
-		expires_in: ACCESS_TOKEN_SECONDS,
+		expires_in: accessTokenSeconds,
 		id_token: idToken(signIn),
 	};
 	if (signIn.offline) {
@@ -157,6 +157,9 @@ Bun.serve({
 			case "/test/revoke":
 				// Ends every sign-in, as Staff removing a person does.
 				for (const held of refreshTokens.values()) held.signIn.revoked = true;
+				return new Response(null, { status: 204 });
+			case "/test/access-token-seconds":
+				accessTokenSeconds = Number(url.search.slice(1));
 				return new Response(null, { status: 204 });
 			default:
 				return new Response(null, { status: 404 });
