@@ -9,8 +9,8 @@
     "dev": "vite",
     "test": "bun test test/typecheck.test.ts test/config.test.ts test/teardown.test.ts test/clean.test.ts test/stack.test.ts test/page.test.ts && bun test test/page-ui.test.ts",
     "test:clean": "bun scripts/test-clean.ts",
-    "sandbox": "docker compose --project-directory . --env-file test/test.env -f test/docker-compose.authentik.yml run --rm sandbox || { docker compose --project-directory . --env-file test/test.env -f test/docker-compose.authentik.yml logs --no-log-prefix --tail 30 authentik-blueprint; exit 1; }",
-    "sandbox:down": "docker compose --project-directory . --env-file test/test.env -f test/docker-compose.authentik.yml --profile sandbox down -v"
+    "sandbox": "bash scripts/sandbox.sh up",
+    "sandbox:down": "bash scripts/sandbox.sh down"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^20.14.5",

@@ -303,9 +303,10 @@ privately.
    `test/authentik/broadcast-page.yaml` is a working example of these settings. Its access
    token lives for 10 seconds, for the tests only. Do not copy that value.
 
-   An open Broadcast Page asks the server for news every 2 seconds, and that is use. So the
-   24 hours start when the Interpreter closes the tab, or when the Mac sleeps. A tab that stays
-   open on an awake Mac keeps the sign-in alive.
+   While an Interpreter is Live or actively using the Broadcast Page, the 2-second status poll
+   keeps the sign-in renewed. If the page is left open with nobody Live and no interaction for
+   30 minutes, polling pauses so a forgotten Mac stops renewing and signs out after 24 hours
+   without use; clicking, typing, or focusing the tab resumes polling immediately.
 2. Staff: allow only the Interpreters to use the application. Everybody that Authentik admits
    may go Live.
 3. Put the issuer URL, the client ID and the client secret in `OIDC_ISSUER_URL`,

@@ -158,7 +158,7 @@ http://:8080 {
 	}
 
 	# Vite's shared build chunk. See the note on the matching route in the
-	# broadcast site above.
+	# `(broadcast_routes)` snippet above.
 	handle /assets/* {
 		root * /srv
 		file_server

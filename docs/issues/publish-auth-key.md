@@ -1,3 +1,5 @@
+> **Superseded by ADR 0008.** Interpreters now sign in through the church's existing Authentik via `oauth2-proxy` (with a Caddy `basic_auth` emergency fallback), and `Authorization` headers are stripped before MediaMTX. Kept as historical context only.
+
 # Broadcast Page: require a publish key, entered once and kept client-side
 
 **Labels:** security, broadcast-page

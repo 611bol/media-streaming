@@ -975,6 +975,21 @@ function bringUpSignIn(): Promise<{ wsUrl: string; hostPort: number }> {
 	return signInBrowser;
 }
 
+async function signInThroughBrowser(view: Bun.WebView, requireProviderOrigin = false): Promise<void> {
+	await view.navigate(SIGN_IN_ORIGIN + "/");
+	const onProvider = requireProviderOrigin
+		? `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`
+		: "document.querySelector('#sign-in') !== null";
+	await waitFor(view, onProvider, 15000, "the provider's sign-in page");
+	await view.click("#sign-in");
+	await waitFor(
+		view,
+		`location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`,
+		30000,
+		"the Broadcast Page after the sign-in",
+	);
+}
+
 test(
 	"an Interpreter signs in, goes Live, stays signed in past several access tokens, and stops",
 	async () => {
@@ -1003,10 +1018,7 @@ test(
 			});
 
 			// The page's own address leads to the provider, and back to the page.
-			await view.navigate(SIGN_IN_ORIGIN + "/");
-			await waitFor(view, `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`, 15000, "the provider's sign-in page");
-			await view.click("#sign-in");
-			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+			await signInThroughBrowser(view, true);
 
 			await choose(view, "#channel", FREE_CHANNEL);
 			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
@@ -1135,10 +1147,7 @@ test(
 				if (deleteIds.has(requestId)) deletes.push(response.status);
 			});
 
-			await view.navigate(SIGN_IN_ORIGIN + "/");
-			await waitFor(view, "document.querySelector('#sign-in') !== null", 15000, "the provider's sign-in page");
-			await view.click("#sign-in");
-			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+			await signInThroughBrowser(view);
 			await view.evaluate("window.__sameVisit = true");
 			await choose(view, "#channel", MUTE_CHANNEL);
 			await waitFor(view, `${disabled("#golive")} === false`, 30000, "the go-live button to be enabled");
@@ -1156,7 +1165,10 @@ test(
 			await listener.evaluate(LEVEL_PROBE);
 			await waitFor(listener, "window.__level.peak() > 0.1", 30000, "the Listener to hear the Interpreter");
 
-			// Staff end the sign-in. It holds until the access token runs out.
+			// Staff revoke the refresh token. On the next renewal attempt, the
+			// provider answers `invalid_grant`, which makes oauth2-proxy end the
+			// session immediately (unlike a network outage, which keeps the session
+			// until the access token expires).
 			await auth.revokeEverySignIn();
 			await waitFor(view, "document.querySelector('#sign-in-banner') !== null", 30000, "the page to say the sign-in has expired");
 			expect(await view.evaluate<string>("document.querySelector('#sign-in-message').textContent")).toBe(
@@ -1240,10 +1252,7 @@ test(
 			// The tests share one browser profile.
 			await view.cdp("Network.enable");
 			await view.cdp("Network.clearBrowserCookies");
-			await view.navigate(SIGN_IN_ORIGIN + "/");
-			await waitFor(view, "document.querySelector('#sign-in') !== null", 15000, "the provider's sign-in page");
-			await view.click("#sign-in");
-			await waitFor(view, `location.href === '${SIGN_IN_ORIGIN}/' && document.querySelectorAll('#channel option').length > 0`, 30000, "the Broadcast Page after the sign-in");
+			await signInThroughBrowser(view);
 			await choose(view, "#channel", MUTE_CHANNEL);
 			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
 			await untrustedClick(view, "#golive");

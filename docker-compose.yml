@@ -120,10 +120,11 @@ services:
       OAUTH2_PROXY_REDIRECT_URL: https://${BROADCAST_HOST}:${BROADCAST_PORT:-8443}/oauth2/callback
       # How old a session is when the next request renews it with the provider.
       # Keep it shorter than the access token's life in Authentik. When a renewal
-      # fails, oauth2-proxy accepts the session until its access token expires. So
-      # an outage can last at least the time between the two: 56 minutes with
-      # `hours=1`, which Staff must set. Authentik's form starts at `minutes=5`,
-      # which leaves one minute.
+      # fails due to an outage or network error, oauth2-proxy accepts the session
+      # until its access token expires (`invalid_grant` and `invalid_client` end
+      # the session at once). So an outage can last at least the time between the
+      # two: 56 minutes with `hours=1`, which Staff must set. Authentik's form
+      # starts at `minutes=5`, which leaves one minute.
       #
       # Each request during an outage tries the renewal first, and waits for it.
       # That is instant when Authentik refuses the connection or answers an error,

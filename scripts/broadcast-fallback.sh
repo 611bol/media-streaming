@@ -62,18 +62,26 @@ compose() {
 	docker compose --env-file "$ENV_FILE" ${OPTIONS[@]+"${OPTIONS[@]}"} "$@"
 }
 
+# Script-scoped so the EXIT trap can clean up under `set -u` in bash 5.2 as
+# well as macOS bash 3.2 (`local` variables fall out of scope before EXIT runs
+# when `set -e` aborts a function in bash 5.2).
+TMP_ENV=""
+cleanup_tmp() {
+	[ -z "$TMP_ENV" ] || rm -f "$TMP_ENV"
+}
+trap cleanup_tmp EXIT
+
 # set_mode MODE HASH
 #
 # Writes both keys in one step, so .env never holds one without the other. The
 # copy keeps the file's permissions. Single quotes stop Docker Compose from
 # reading each `$` in the hash as the start of a variable.
 set_mode() {
-	local file new quoted=""
+	local file quoted=""
 	[ -z "$2" ] || quoted="'$2'"
 	file=$(readlink -f "$ENV_FILE")
-	new=$(mktemp "$file.XXXXXX")
-	trap 'rm -f "$new"' EXIT
-	cp -p "$file" "$new"
+	TMP_ENV=$(mktemp "$file.XXXXXX")
+	cp -p "$file" "$TMP_ENV"
 	awk -v mode="$1" -v hash="$quoted" '
 		function put(key, value) {
 			if (!done[key]++) print key "=" value
@@ -85,9 +93,9 @@ set_mode() {
 			put("BROADCAST_AUTH", mode)
 			put("BROADCAST_FALLBACK_HASH", hash)
 		}
-	' "$file" >"$new"
-	mv -f "$new" "$file"
-	trap - EXIT
+	' "$file" >"$TMP_ENV"
+	mv -f "$TMP_ENV" "$file"
+	TMP_ENV=""
 }
 
 # Recreates Caddy and nothing else, and waits until it answers. `--no-deps`

@@ -148,7 +148,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   replaces the token at each use. Two parallel requests at renewal time send the same token,
   which can sign the Interpreter out. That is why the status poll reads the six
   playlists in turn, and why the poll, the WHIP `POST` and the WHIP `DELETE` share one queue,
-  `BroadcastController.#inTurn()`. Send any new request from that page through it.
+  `RequestQueue` (`web/broadcast/request-queue.ts`). Send any new request from that page through it.
 - **Never put a plain timeout on the status poll.** A poll may be waiting for a renewal, and an
   abort stops the renewal: the page then never gets the `401` that says the sign-in has
   expired. A poll may also hold the browser's password prompt open, and an abort can close it.
@@ -172,9 +172,12 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   account, stays signed in for as long as a tab stays open. Staff must also delete that
   person's refresh tokens, or deactivate the account. The next renewal then ends the sign-in.
   The README has the steps.
-- **The 24 hours without use start when the Broadcast Page closes.** An open page polls every
-  2 seconds, which renews the sign-in. So the time counts from when the tab is closed or the
-  Mac sleeps. A tab left open on an awake Mac stays signed in.
+- **An idle, non-Live Broadcast Page pauses polling after 30 minutes.** While an Interpreter
+  is Live or interacting with the page, the 2-second poll keeps renewing the sign-in. After
+  30 minutes with nobody Live and no interaction, the page stops polling so a forgotten tab
+  on an awake Mac stops renewing the sign-in and Authentik's 24-hour refresh token expires as
+  intended; clicking, typing, focusing the window, or returning to the tab resumes polling at
+  once.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
@@ -204,7 +207,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
   steps.
 - **`channels.json` is served on both origins from its one copy**, by a `handle` route in
-  the broadcast site of the `Caddyfile`. The words both pages show have one copy too: the
+  the `(broadcast_routes)` snippet of the `Caddyfile`. The words both pages show have one copy too: the
   Lingui catalogues in `web/shared/locales/`, which Vite bundles once into a chunk both
   pages share. Copying either into `web/broadcast/` would create a second list to keep in
   sync, which is the cost ADR 0004 exists to avoid.

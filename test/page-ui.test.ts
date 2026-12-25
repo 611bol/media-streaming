@@ -385,9 +385,9 @@ async function openListenPage(search = "", { remembered = false } = {}): Promise
 	);
 }
 
-async function openBroadcastPage(): Promise<void> {
+async function openBroadcastPage(options?: { idlePollMs?: number }): Promise<void> {
 	window.happyDOM.setURL(`${broadcastOrigin()}/`);
-	unmountPage = mountBroadcastPage(newContainer());
+	unmountPage = mountBroadcastPage(newContainer(), options);
 	await waitFor(
 		() => (document.querySelectorAll("#channel option").length > 0),
 		15000,
@@ -875,7 +875,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 				calls.push({ url: url.href, method, keepalive: init?.keepalive === true });
 				if (url.pathname === `/${WHIP_CHANNEL}/whip` && method === "POST") {
 					await whipGate;
-					return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+					return whipAccepted();
 				}
 				if (url.pathname.startsWith(`/${WHIP_CHANNEL}/whip/`)) return new Response(null, { status: 200 });
 				return real(input as any, init);
@@ -960,6 +960,9 @@ describe("the Listen Page and the Broadcast Page", () => {
 		60000,
 	);
 
+	const whipAccepted = () =>
+		new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+
 	// --- an expired sign-in (issue #52) ----------------------------------------
 	//
 	// oauth2-proxy is stood in for: once `expired` is set, it refuses what the
@@ -986,7 +989,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 				return { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as Response;
 			}
 			if (isWhip && method === "POST") {
-				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+				return whipAccepted();
 			}
 			if (isWhip) return new Response(null, { status: 200 });
 			if (pathname.startsWith("/hls/")) return new Response("", { status: 404 });
@@ -1000,16 +1003,20 @@ describe("the Listen Page and the Broadcast Page", () => {
 	const EXPIRED = "Your sign-in has expired.";
 	const EXPIRED_LIVE = "Your sign-in has expired. Your audio is still live.";
 
+	async function readyToGoLive(options?: { idlePollMs?: number }): Promise<void> {
+		await openBroadcastPage(options);
+		await choose("#language", "en");
+		await choose("#channel", WHIP_CHANNEL);
+		await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+	}
+
 	for (const how of ["401", "redirect"] as const) {
 		test(
 			`a sign-in that expires while nobody is Live (${how}) stops Go Live and offers a sign-in, and never blames the media server`,
 			async () => {
 				const proxy = standInSignIn();
 				try {
-					await openBroadcastPage();
-					await choose("#language", "en");
-					await choose("#channel", WHIP_CHANNEL);
-					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					await readyToGoLive();
 					expect(banner()).toBeNull();
 
 					proxy.expired = how;
@@ -1040,10 +1047,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 			async () => {
 				const proxy = standInSignIn();
 				try {
-					await openBroadcastPage();
-					await choose("#language", "en");
-					await choose("#channel", WHIP_CHANNEL);
-					await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+					await readyToGoLive();
 					await click("#golive");
 					await waitFor(() => !button("#stop").hidden, 15000, "the page to be Live");
 					expect(button("#stop").disabled).toBe(false);
@@ -1097,10 +1101,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 		async () => {
 			const proxy = standInSignIn();
 			try {
-				await openBroadcastPage();
-				await choose("#language", "en");
-				await choose("#channel", WHIP_CHANNEL);
-				await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
+				await readyToGoLive();
 
 				// Go Live is refused: nothing is Live, and it is not a failed connection.
 				proxy.expired = "401";
@@ -1212,18 +1213,12 @@ describe("the Listen Page and the Broadcast Page", () => {
 				if (answer) return answer;
 				if (kind === "poll") return new Response("", { status: 404 });
 				if (kind === "DELETE") return new Response(null, { status: 200 });
-				return new Response("v=0 fake answer", { status: 201, headers: { Location: `/${WHIP_CHANNEL}/whip/session-1` } });
+				return whipAccepted();
 			} finally {
 				now -= 1;
 			}
 		}) as typeof fetch;
 		return server;
-	}
-	async function readyToGoLive(): Promise<void> {
-		await openBroadcastPage();
-		await choose("#language", "en");
-		await choose("#channel", WHIP_CHANNEL);
-		await waitFor(() => !button("#golive").disabled, 15000, "the go-live button to be enabled");
 	}
 	async function goLiveAndUnmute(): Promise<void> {
 		await readyToGoLive();
@@ -1239,7 +1234,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 		["after Stop, which the sign-in refuses", "after", 401],
 		["just before Stop, which the sign-in refuses", "before", 401],
 	])(
-		"an audio input changed %s, never puts the Interpreter back on air",
+		"an audio input changed %s, never unmutes the Interpreter",
 		async (_, when, answer) => {
 			const server = standInServer();
 			let swap = () => {};
@@ -1501,6 +1496,54 @@ describe("the Listen Page and the Broadcast Page", () => {
 				expect(button("#golive").hidden).toBe(false);
 			} finally {
 				globalThis.setTimeout = real;
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"closing the Broadcast Page stops an in-progress status poll from sending more Channel requests",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive();
+				const held = await server.hold("poll");
+				const beforeClose = server.asked.length;
+				closePage();
+				held.release();
+				await pause(200);
+				expect(server.asked.length).toBe(beforeClose);
+			} finally {
+				server.restore();
+			}
+		},
+		15000,
+	);
+
+	test(
+		"an idle Broadcast Page pauses polling when nobody is Live, resumes on interaction, and never pauses while Live",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive({ idlePollMs: 300 });
+				// Wait past the 300 ms idle threshold plus one full 2 s poll interval.
+				await pause(600);
+				const pausedAt = server.asked.length;
+				await pause(2500);
+				expect(server.asked.length).toBe(pausedAt);
+
+				// Interaction resumes polling immediately.
+				window.dispatchEvent(new Event("pointerdown"));
+				await waitFor(() => server.asked.length > pausedAt, 3000, "polling to resume after interaction");
+
+				// While Live, polling never pauses even past the idle threshold.
+				await click("#golive");
+				await waitFor(() => !button("#stop").hidden, 5000, "the page to be Live");
+				await pause(600);
+				const liveAt = server.asked.length;
+				await waitFor(() => server.asked.length > liveAt, 5000, "polling to continue while Live");
+			} finally {
 				server.restore();
 			}
 		},
