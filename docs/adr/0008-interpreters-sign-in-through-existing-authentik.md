@@ -63,7 +63,10 @@ The sign-in is added on top of the network restriction, not instead of it. The `
 - **"24 hours without use" is the refresh token's doing.** `oauth2-proxy` refreshes the
   access token as it is used, and the refresh token, which Staff set to 24
   hours and renews on use, is what ends an idle sign-in. Authentik is called at sign-in
-  and at refresh, not on every request.
+  and at refresh, not on every request. To stop a forgotten open tab on an awake Mac from
+  renewing indefinitely, the Broadcast Page pauses its status poll after 30 minutes of
+  inactivity while not Live, and resumes immediately on interaction (while Live, polling
+  never pauses).
 - **A refresh can fail during a broadcast.** WebRTC media on `8189/udp` is not HTTP, so
   `oauth2-proxy` never sees it: the audio continues. For API requests (`/hls/*`, WHIP,
   `/channels.json`), `oauth2-proxy` returns `401` instead of redirecting to Authentik
