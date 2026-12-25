@@ -358,8 +358,11 @@ export class BroadcastController extends Store<BroadcastView> {
 		if (Date.now() - this.#lastActivityAt >= this.#idlePollMs) {
 			if (!this.#pollPausedForIdle) {
 				this.#pollPausedForIdle = true;
-				// Clear stale Channel and server-down states while paused.
-				this.#showStatuses({});
+				// Drop any poll still in flight so late answers cannot refill the panel.
+				this.#statusPoll = null;
+				// Clear stale Channel states while paused, but keep `serverDown` so
+				// Go Live stays disabled until a fresh poll proves recovery.
+				this.#showStatuses({}, this.state.serverDown);
 			}
 			return;
 		}
@@ -701,7 +704,6 @@ export class BroadcastController extends Store<BroadcastView> {
 	// instant and nobody waits for a reconnect.
 	toggleMute = (): void => {
 		if (!this.state.live || !this.#sendTrack || this.#stopping) return;
-		this.#lastActivityAt = Date.now();
 		const muted = !this.state.muted;
 		this.#sendTrack.enabled = !muted;
 		this.set({ muted, message: muted ? "broadcastStatusMuted" : "statusLive" });

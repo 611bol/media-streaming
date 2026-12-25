@@ -69,13 +69,16 @@
 }
 
 ################################################################
-# THE SESSION COOKIE GOES NO FURTHER
+# AUTH CREDENTIALS GO NO FURTHER
 #
 # A snippet, because it has two users: the internal site below, and
-# caddy/auth-password.caddy. The cookie is encrypted, but the media server has
-# no use for it, and at debug level it writes request headers to its log.
+# caddy/auth-password.caddy. Neither the encrypted session cookie nor a Basic
+# Authorization header (including one a browser keeps sending after fallback
+# mode turns off) has any business reaching MediaMTX, which logs request
+# headers at debug level.
 ################################################################
 (strip_session_cookie) {
+	request_header -Authorization
 	request_header Cookie "_oauth2_proxy[^;]*(; *)?" ""
 }
 

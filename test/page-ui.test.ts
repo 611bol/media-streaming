@@ -1555,6 +1555,78 @@ describe("the Listen Page and the Broadcast Page", () => {
 		30000,
 	);
 
+	test(
+		"pausing for idle cancels an in-flight poll and keeps the server-down banner until a fresh poll proves recovery",
+		async () => {
+			const server = standInServer();
+			try {
+				await readyToGoLive({ idlePollMs: 2500 });
+				// First, a slow poll in flight when the idle pause triggers must not
+				// refill the panel with stale answers once it finishes.
+				const held = await server.hold("poll");
+				await pause(2500);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+				held.release(new Response("", { status: 200 }));
+				await pause(200);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+
+				// Second, if the media server stays down when the page pauses for idle,
+				// the banner stays visible and Go Live stays disabled across the pause.
+				const prevFetch = globalThis.fetch;
+				globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+					if (askedUrl(input).pathname.startsWith("/hls/")) return new Response("", { status: 502 });
+					return prevFetch(input as any, init);
+				}) as typeof fetch;
+				try {
+					window.dispatchEvent(new Event("pointerdown"));
+					await waitFor(() => !document.querySelector<HTMLElement>("#server-banner")!.hidden, 3000, "server banner to show");
+					expect(button("#golive").disabled).toBe(true);
+					await pause(4500);
+					expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(false);
+					expect(button("#golive").disabled).toBe(true);
+				} finally {
+					globalThis.fetch = prevFetch;
+				}
+			} finally {
+				server.restore();
+			}
+		},
+		30000,
+	);
+
+	test(
+		"a transient playlist network failure followed by MediaMTX's own cookieCheck 302 does not report an expired sign-in",
+		async () => {
+			const real = globalThis.fetch;
+			let blipOnce = false;
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const { pathname } = askedUrl(input);
+				if (pathname.startsWith("/hls/")) {
+					if (blipOnce) {
+						blipOnce = false;
+						throw new TypeError("transient network blip");
+					}
+					if (init?.redirect === "manual") {
+						// MediaMTX's own cookieCheck 302 on a healthy signed-in playlist.
+						return { type: "opaqueredirect", status: 0, ok: false, headers: new Headers() } as Response;
+					}
+					return new Response("", { status: 404 });
+				}
+				return real(input as any, init);
+			}) as typeof fetch;
+			try {
+				await readyToGoLive();
+				blipOnce = true;
+				await pause(2600);
+				expect(banner()).toBeNull();
+				expect(button("#golive").disabled).toBe(false);
+			} finally {
+				globalThis.fetch = real;
+			}
+		},
+		20000,
+	);
+
 	test.each(["401", "redirect"] as const)(
 		"a sign-in that has already expired when the page opens (%s) offers a sign-in, not a broken Channel List",
 		async (how) => {
