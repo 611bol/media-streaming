@@ -69,11 +69,11 @@ RTCP listener as well, and the only reader is a process inside this very contain
 
 ## Amendment: Publish sign-in lives at Caddy, not MediaMTX (2026-12)
 
-[ADR 0008](0008-interpreters-sign-in-through-existing-authentik.md) added Interpreter
-sign-in in front of Caddy's `:8443` Broadcast site via a third runtime container,
-`oauth2-proxy` (superseding the "two containers" assumption above while keeping recovery
-as "reboot the box"). Because sign-in happens at the Caddy/OAuth2 layer rather than
-inside MediaMTX, internal RTSP on `:8554` remains unauthenticated and **unpublished** on
-the private Compose network — reachable only by processes inside the stack, with no LAN
-or host exposure. The rule above that `:8554` must never appear in `docker-compose.yml`
-therefore remains load-bearing.
+This amendment **replaces** the "Publish authentication, when it arrives, must cover this
+port too" consequence above (and updates the "two containers" count to three runtime
+containers, keeping recovery as "reboot the box"). [ADR 0008](0008-interpreters-sign-in-through-existing-authentik.md)
+places Interpreter sign-in in front of Caddy's `:8443` Broadcast site via `oauth2-proxy`
+rather than inside MediaMTX, so internal RTSP on `:8554` intentionally remains
+unauthenticated and **unpublished** on the private Compose network — reachable only by
+processes inside the stack, with no LAN or host exposure. The rule above that `:8554` must
+never appear in `docker-compose.yml` therefore remains load-bearing.

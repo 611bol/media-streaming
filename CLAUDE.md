@@ -140,7 +140,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   its own flag.
 - **Nothing in this stack records or forwards who the Interpreter is.** `oauth2-proxy`'s
   request, sign-in and standard logs are all off, because each names the person; it sends no
-  user headers, and Caddy removes `GAP-Auth` and the session cookie. So `oauth2-proxy` does
+  user headers, and Caddy removes `GAP-Auth`, `Authorization`, and the session cookie. So `oauth2-proxy` does
   not say why it fails. To see why it does not start, run
   `docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-proxy`.
   For a failed sign-in, look in Authentik's log.
@@ -152,9 +152,10 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **Never put a plain timeout on the status poll.** A poll may be waiting for a renewal, and an
   abort stops the renewal: the page then never gets the `401` that says the sign-in has
   expired. A poll may also hold the browser's password prompt open, and an abort can close it.
-  After 10 seconds with no answer the panel says Unknown, and the poll waits on. Only a press
-  of Go Live or Stop gives it up, once it has had those 10 seconds. The page's own WHIP
-  requests end after 60 seconds. Stop never waits more than 3.
+  After 10 seconds with no answer the panel says Unknown (preserving `serverDown`), and the
+  poll waits on. Only a press of Go Live or Stop aborts it, once it has had those 10 seconds;
+  the idle pause and `dispose()` discard any late answer without aborting the in-flight
+  request. The page's own WHIP requests end after 60 seconds. Stop never waits more than 3.
 - **An Authentik outage ends a sign-in when its access token expires, and slows the page
   before that.** `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than the access token's
   life. Staff must set that life to `hours=1` themselves: Authentik 2026.11's admin form starts

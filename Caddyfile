@@ -77,7 +77,7 @@
 # mode turns off) has any business reaching MediaMTX, which logs request
 # headers at debug level.
 ################################################################
-(strip_session_cookie) {
+(strip_credentials) {
 	request_header -Authorization
 	request_header Cookie "_oauth2_proxy[^;]*(; *)?" ""
 }
@@ -108,7 +108,7 @@ https://{$BROADCAST_HOST}:8443 {
 # its own, so it must never be published in docker-compose.yml.
 ################################################################
 http://:8081 {
-	import strip_session_cookie
+	import strip_credentials
 	import broadcast_routes
 }
 

@@ -282,8 +282,8 @@ server keeps no accounts and no record of who signed in. See `docs/adr/0008`.
 The questionnaire `to-questionnaire-interpreter-sign-in.md` asks Staff for the issuer URL, the
 client ID and the client secret. It also asks for these settings: a confidential client, the
 redirect URI, `offline_access`, `hours=1` for access tokens, 24 hours for refresh tokens, and
-implicit consent. It does not name the grant types or the refresh token threshold, so check
-those two in the table. Send it to the Staff member who runs Authentik. Get the client secret
+implicit consent. It does not name the refresh-token grant or the refresh token threshold, so
+check those two in the table. Send it to the Staff member who runs Authentik. Get the client secret
 privately.
 
 1. Staff: in Authentik, create an OAuth2/OpenID provider with these settings, and an

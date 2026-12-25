@@ -218,8 +218,8 @@ export class BroadcastController extends Store<BroadcastView> {
 	// the same single-use refresh token at once (ADR 0008).
 	#queue = new RequestQueue({ unansweredMs: UNANSWERED, pressTimeoutMs: PRESS_TIMEOUT });
 	// The poll now waiting or in flight, if any. A caller that arrives meanwhile
-	// shares it, so a slow server never makes a line of polls. A press of Go Live
-	// or Stop (or dispose) clears it, and that poll then ends early.
+	// shares it, so a slow server never makes a line of polls. Go Live, Stop,
+	// dispose() or the idle pause clears it so a late answer is discarded.
 	#statusPoll: Promise<void> | null = null;
 	readonly #idlePollMs: number;
 	#lastActivityAt = Date.now();
@@ -536,8 +536,8 @@ export class BroadcastController extends Store<BroadcastView> {
 		return poll;
 	}
 
-	// `wanted` turns false when Go Live, Stop or dispose() runs. What this poll
-	// has learned is then out of date and must not be shown after it.
+	// `wanted` turns false when Go Live, Stop, dispose() or the idle pause runs.
+	// What this poll has learned is then out of date and must not be shown after it.
 	async #pollStatuses(signal: AbortSignal, wanted: () => boolean): Promise<void> {
 		// One Channel after another, never together, for the reason RequestQueue gives.
 		// A renewal can become due between any two of these, so to send the first
@@ -546,7 +546,7 @@ export class BroadcastController extends Store<BroadcastView> {
 		for (const { id } of this.state.channels) {
 			if (!wanted()) return;
 			const unanswered = setTimeout(() => {
-				if (wanted()) this.#showStatuses({});
+				if (wanted()) this.#showStatuses({}, this.state.serverDown);
 			}, UNANSWERED);
 			const answer = await channelStatusSignedIn(id, signal);
 			clearTimeout(unanswered);
