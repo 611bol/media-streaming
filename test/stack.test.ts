@@ -1158,8 +1158,9 @@ describe.each([MOCK, AUTHENTIK])("the Broadcast Page's sign-in, with $name", (pr
     const client = auth.client();
     await client.signIn();
     const marker = `probe-${Date.now()}`;
-    await client.request(`/hls/${CHANNEL}/index.m3u8?${marker}`);
-    await client.request(`/${CHANNEL}/whip/${marker}`, { method: "DELETE" });
+    const staleAuth = { headers: { Authorization: `Basic ${btoa("interpreter:stale-fallback-secret")}` } };
+    await client.request(`/hls/${CHANNEL}/index.m3u8?${marker}`, staleAuth);
+    await client.request(`/${CHANNEL}/whip/${marker}`, { method: "DELETE", ...staleAuth });
 
     // The overlay puts the media server's log at the level that shows each
     // request it receives, with its headers.
@@ -1172,7 +1173,7 @@ describe.each([MOCK, AUTHENTIK])("the Broadcast Page's sign-in, with $name", (pr
     expect(seen.length).toBeGreaterThanOrEqual(2);
     for (const request of seen) {
       expect(request).toMatch(/X-Forwarded-For/i); // so the headers are really there
-      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:/i);
+      expect(request).not.toMatch(/X-Forwarded-(User|Email|Groups|Preferred-Username|Access-Token)|X-Auth-Request|GAP-|Authorization:|_oauth2_proxy/i);
       for (const name of await auth.identity()) expect(request).not.toContain(name);
     }
   }, 30000);

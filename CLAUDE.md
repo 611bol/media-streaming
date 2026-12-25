@@ -152,10 +152,12 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **Never put a plain timeout on the status poll.** A poll may be waiting for a renewal, and an
   abort stops the renewal: the page then never gets the `401` that says the sign-in has
   expired. A poll may also hold the browser's password prompt open, and an abort can close it.
-  After 10 seconds with no answer the panel says Unknown (preserving `serverDown`), and the
-  poll waits on. Only a press of Go Live or Stop aborts it, once it has had those 10 seconds;
-  the idle pause and `dispose()` discard any late answer without aborting the in-flight
-  request. The page's own WHIP requests end after 60 seconds. Stop never waits more than 3.
+  After 10 seconds with no answer on a request the panel says Unknown (preserving
+  `serverDown`), and the poll waits on. Only a waiting press of Go Live or Stop aborts the
+  turn in progress, once that turn (the whole poll turn, or an earlier press such as a
+  `DELETE`) has run for 10 seconds; the idle pause and `dispose()` discard any late answer
+  without aborting the in-flight request. The page's own WHIP requests end after 60 seconds
+  (or 10 seconds when another press waits behind them). Stop never waits more than 3.
 - **An Authentik outage ends a sign-in when its access token expires, and slows the page
   before that.** `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than the access token's
   life. Staff must set that life to `hours=1` themselves: Authentik 2026.11's admin form starts

@@ -7,9 +7,10 @@
 // running takes a turn here.
 
 export interface RequestQueueOptions {
-	// How long an unanswered poll turn may hold up a waiting Go Live or Stop press.
+	// How long the turn in progress (a poll turn, or an earlier press) may hold
+	// up a waiting Go Live or Stop press.
 	unansweredMs: number;
-	// Upper bound on a Go Live or Stop turn itself.
+	// Upper bound on a Go Live or Stop turn itself when no later press waits.
 	pressTimeoutMs: number;
 }
 
@@ -32,9 +33,9 @@ export class RequestQueue {
 		return this.#run(request, false);
 	}
 
-	// A turn for Go Live or Stop. A person is waiting for it, so a background
-	// turn in progress is given at most `unansweredMs` to finish, and this turn
-	// itself is capped at `pressTimeoutMs`.
+	// A turn for Go Live or Stop. A person is waiting for it, so the turn in
+	// progress (poll or earlier press) is given at most `unansweredMs` from when
+	// it started, and this turn itself is capped at `pressTimeoutMs`.
 	enqueuePress<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
 		this.#turn?.giveUpAfter(this.#unansweredMs);
 		this.#pressesWaiting += 1;

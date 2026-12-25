@@ -259,6 +259,13 @@ test("the host ports default to 8080 and 8443", async () => {
   expect(ports).toContainEqual(["8443", 8443]);
 });
 
+test("production Compose publishes neither Caddy :8081 nor oauth2-proxy", async () => {
+  const result = await composeConfig(envFileWithout());
+  const targets = result.json.services.caddy.ports.map((p: { target: number }) => p.target).sort((a: number, b: number) => a - b);
+  expect(targets).toEqual([8080, 8443]);
+  expect(result.json.services["oauth2-proxy"].ports).toBeUndefined();
+});
+
 test("the media server advertises the LAN_IP from .env", async () => {
   const result = await composeConfig(envFileWithout("LAN_IP", ["LAN_IP=10.1.2.3"]));
   expect(result.json.services.mediamtx.environment.MTX_WEBRTCADDITIONALHOSTS).toBe("10.1.2.3");

@@ -52,9 +52,10 @@ const SPEECH_HOLD = 1500;
 // from this side anyway.
 const STOP_TIMEOUT = 3000;
 
-// How long a request may go unanswered before the page stops waiting for it:
-//   - the panel stops showing what older answers said, and
-//   - a Go Live or a Stop that waits behind it takes its place.
+// How long a turn may go unanswered before:
+//   - the panel stops showing what older answers said (per request), and
+//   - a waiting Go Live or Stop press aborts the turn in progress (from when
+//     that turn started — the whole poll turn, or an earlier press).
 // With nobody waiting, a poll is NEVER given up. It may be renewing the sign-in
 // while the provider is silent, and oauth2-proxy then stops the renewal too: the
 // page would never hear the 401 that says the sign-in has expired. It may also be
@@ -69,7 +70,7 @@ const PRESS_TIMEOUT = 60000;
 // How long an idle, non-Live Broadcast Page keeps polling before pausing. A
 // tab left open on an awake Mac would otherwise poll every 2 seconds and renew
 // the sign-in forever (ADR 0008 / story 5). While Live, polling never pauses.
-export const IDLE_POLL_MS = 30 * 60 * 1000;
+const IDLE_POLL_MS = 30 * 60 * 1000;
 
 export interface BroadcastControllerOptions {
 	// Test override; production always uses IDLE_POLL_MS.

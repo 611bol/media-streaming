@@ -1556,7 +1556,7 @@ describe("the Listen Page and the Broadcast Page", () => {
 	);
 
 	test(
-		"pausing for idle cancels an in-flight poll and keeps the server-down banner until a fresh poll proves recovery",
+		"pausing for idle discards an in-flight poll and keeps the server-down banner until a fresh poll proves recovery",
 		async () => {
 			const server = standInServer();
 			try {
