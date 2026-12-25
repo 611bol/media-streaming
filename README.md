@@ -296,17 +296,18 @@ privately.
    | Authorization flow | `default-provider-authorization-implicit-consent` | An Interpreter who already has an Authentik session comes back with no click. |
    | Grant types | Authorization code and refresh token, if your version has this setting | The second one renews the sign-in. |
    | Scopes | `openid` and `offline_access` | Without `offline_access`, each sign-in ends with its first access token. |
-   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. If Authentik is down then, the sign-in lasts until its access token expires. That is at least 56 minutes with `hours=1`, and about one minute with `minutes=5`. |
+   | Access token validity | `hours=1`. Set it yourself: the form in Authentik 2026.11 starts at `minutes=5` | This server renews a sign-in after 4 minutes. If Authentik is down while a page is actively polling (Live, or used in the last 30 minutes), the sign-in lasts until its access token expires: at least 56 minutes with `hours=1`, and about one minute with `minutes=5`. |
    | Refresh token validity | `hours=24` | The sign-in ends after 24 hours without use. The default is 30 days. |
    | Refresh token threshold | `seconds=0`, the default | Each use gives a new refresh token, so the 24 hours start again. |
 
    `test/authentik/broadcast-page.yaml` is a working example of these settings. Its access
    token lives for 10 seconds, for the tests only. Do not copy that value.
 
-   While an Interpreter is Live or actively using the Broadcast Page, the 2-second status poll
-   keeps the sign-in renewed. If the page is left open with nobody Live and no interaction for
-   30 minutes, polling pauses so a forgotten Mac stops renewing and signs out after 24 hours
-   without use; clicking, typing, or focusing the tab resumes polling immediately.
+   While this page is Live or an Interpreter is actively using it, the 2-second status poll
+   keeps the sign-in renewed. If this page is left open while not Live with no interaction for
+   30 minutes, it clears the Channel panel to Unknown and pauses polling so a forgotten Mac
+   stops renewing and signs out after 24 hours without use; clicking, typing, or focusing the
+   tab resumes polling immediately.
 2. Staff: allow only the Interpreters to use the application. Everybody that Authentik admits
    may go Live.
 3. Put the issuer URL, the client ID and the client secret in `OIDC_ISSUER_URL`,
@@ -353,8 +354,10 @@ do both steps in Authentik:
 
 If the person leaves the church, deactivate the account instead. That stops the renewal too.
 
-An open page then loses its sign-in at its next renewal, which is about 4 minutes away at most.
-A broadcast that is already Live continues after that. To end it, close the page on that Mac.
+An actively polling page (Live, or used in the last 30 minutes) then loses its sign-in at its
+next renewal, which is about 4 minutes away at most. A paused idle page loses it on the next
+interaction. A broadcast that is already Live continues after that. To end it, close the page
+on that Mac.
 
 ### Check the deployment
 
@@ -454,9 +457,10 @@ Use this procedure when Authentik, Microsoft or the internet is down before or d
 service. It replaces the normal sign-in with a temporary password. A Staff member runs it
 **on the server**, in the `media-streaming` folder. The script needs no internet.
 
-A Broadcast Page that was open and signed in when the outage began stays signed in for 56
-minutes or more. But it can be slow, and can show its Channels as Unknown. If it does not
-respond, do not wait: use this procedure.
+A Broadcast Page that was Live or used within the last 30 minutes when the outage began stays
+signed in for 56 minutes or more, though it can be slow and can show its Channels as Unknown.
+A page that had been idle for more than 30 minutes may already have an expired access token.
+If a page does not respond or says the sign-in expired, do not wait: use this procedure.
 
 1. Turn the fallback on:
 

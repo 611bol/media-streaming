@@ -1522,20 +1522,25 @@ describe("the Listen Page and the Broadcast Page", () => {
 	);
 
 	test(
-		"an idle Broadcast Page pauses polling when nobody is Live, resumes on interaction, and never pauses while Live",
+		"an idle Broadcast Page pauses polling when this page is not Live, clears stale states, resumes on interaction, and never pauses while Live",
 		async () => {
 			const server = standInServer();
 			try {
 				await readyToGoLive({ idlePollMs: 300 });
-				// Wait past the 300 ms idle threshold plus one full 2 s poll interval.
+				expect(panelStatus(WHIP_CHANNEL)).toBe("notLive");
+				// Wait past the 300 ms idle threshold, then verify the next 2 s tick
+				// pauses polling and clears the stale panel state to unknown.
 				await pause(600);
 				const pausedAt = server.asked.length;
 				await pause(2500);
 				expect(server.asked.length).toBe(pausedAt);
+				expect(panelStatus(WHIP_CHANNEL)).toBe("unknown");
+				expect(document.querySelector<HTMLElement>("#server-banner")!.hidden).toBe(true);
 
-				// Interaction resumes polling immediately.
+				// Interaction resumes polling immediately and restores the panel.
 				window.dispatchEvent(new Event("pointerdown"));
-				await waitFor(() => server.asked.length > pausedAt, 3000, "polling to resume after interaction");
+				await waitFor(() => panelStatus(WHIP_CHANNEL) === "notLive", 3000, "polling to resume after interaction");
+				expect(server.asked.length).toBeGreaterThan(pausedAt);
 
 				// While Live, polling never pauses even past the idle threshold.
 				await click("#golive");

@@ -122,8 +122,9 @@ services:
       # Keep it shorter than the access token's life in Authentik. When a renewal
       # fails due to an outage or network error, oauth2-proxy accepts the session
       # until its access token expires (`invalid_grant` and `invalid_client` end
-      # the session at once). So an outage can last at least the time between the
-      # two: 56 minutes with `hours=1`, which Staff must set. Authentik's form
+      # the session at once). So while the page is actively polling (Live, or used
+      # within the last 30 minutes), an outage can last at least the time between
+      # the two: 56 minutes with `hours=1`, which Staff must set. Authentik's form
       # starts at `minutes=5`, which leaves one minute.
       #
       # Each request during an outage tries the renewal first, and waits for it.

@@ -975,12 +975,14 @@ function bringUpSignIn(): Promise<{ wsUrl: string; hostPort: number }> {
 	return signInBrowser;
 }
 
-async function signInThroughBrowser(view: Bun.WebView, requireProviderOrigin = false): Promise<void> {
+async function signInThroughBrowser(view: Bun.WebView): Promise<void> {
 	await view.navigate(SIGN_IN_ORIGIN + "/");
-	const onProvider = requireProviderOrigin
-		? `location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`
-		: "document.querySelector('#sign-in') !== null";
-	await waitFor(view, onProvider, 15000, "the provider's sign-in page");
+	await waitFor(
+		view,
+		`location.origin === '${PROVIDER_ORIGIN}' && document.querySelector('#sign-in') !== null`,
+		15000,
+		"the provider's sign-in page",
+	);
 	await view.click("#sign-in");
 	await waitFor(
 		view,
@@ -988,6 +990,13 @@ async function signInThroughBrowser(view: Bun.WebView, requireProviderOrigin = f
 		30000,
 		"the Broadcast Page after the sign-in",
 	);
+}
+
+async function goLiveOn(view: Bun.WebView, channel: string): Promise<void> {
+	await choose(view, "#channel", channel);
+	await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
+	await untrustedClick(view, "#golive");
+	await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
 }
 
 test(
@@ -1018,12 +1027,8 @@ test(
 			});
 
 			// The page's own address leads to the provider, and back to the page.
-			await signInThroughBrowser(view, true);
-
-			await choose(view, "#channel", FREE_CHANNEL);
-			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
-			await untrustedClick(view, "#golive");
-			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await signInThroughBrowser(view);
+			await goLiveOn(view, FREE_CHANNEL);
 			await playlistOnListenOrigin(`/hls/${FREE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "Listeners to be served the Interpreter");
 
 			const [post] = whip;
@@ -1149,10 +1154,7 @@ test(
 
 			await signInThroughBrowser(view);
 			await view.evaluate("window.__sameVisit = true");
-			await choose(view, "#channel", MUTE_CHANNEL);
-			await waitFor(view, `${disabled("#golive")} === false`, 30000, "the go-live button to be enabled");
-			await untrustedClick(view, "#golive");
-			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await goLiveOn(view, MUTE_CHANNEL);
 			await untrustedClick(view, "#mute");
 			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}-aac/index.m3u8`, true, PLAYLIST_APPEARS, "the AAC encoding to appear");
 			// A healthy sign-in shows no banner, though every playlist redirects once.
@@ -1253,10 +1255,7 @@ test(
 			await view.cdp("Network.enable");
 			await view.cdp("Network.clearBrowserCookies");
 			await signInThroughBrowser(view);
-			await choose(view, "#channel", MUTE_CHANNEL);
-			await waitFor(view, "document.querySelector('#golive').disabled === false", 30000, "the go-live button to be enabled");
-			await untrustedClick(view, "#golive");
-			await waitFor(view, "document.querySelector('#stop').hidden === false", 30000, "the page to show that the Interpreter is Live");
+			await goLiveOn(view, MUTE_CHANNEL);
 			await playlistOnListenOrigin(`/hls/${MUTE_CHANNEL}/index.m3u8`, true, PLAYLIST_APPEARS, "the Channel to be Live");
 
 			restore = await auth.silenceProvider();

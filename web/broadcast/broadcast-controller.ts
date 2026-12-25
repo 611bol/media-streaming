@@ -12,9 +12,9 @@
 // Web Audio graph, the WebRTC session and the status poll must outlive any one
 // render, and a re-render must never restart a poll (ADR 0009). They start
 // once, in start(). dispose() stops only the status poll, the level meter's
-// timer and the `pagehide` listener. It does not end a Live session, close the
-// Web Audio graph or release the microphone: stop() does that. React receives a
-// snapshot (`BroadcastView`) and nothing else.
+// timer, the `pagehide` listener and the idle-activity listeners. It does not
+// end a Live session, close the Web Audio graph or release the microphone:
+// stop() does that. React receives a snapshot (`BroadcastView`) and nothing else.
 
 import type { I18n } from "@lingui/core";
 
@@ -32,8 +32,8 @@ import { channelStatusSignedIn, signInRefused } from "./sign-in";
 //
 // The media server logs one line per Channel per ask, and the page keeps asking
 // while its own Interpreter is Live, so the panel stays true. So a Broadcast
-// Page left open all morning is the loudest thing in that log. That is log
-// volume, not load.
+// Page that is Live or in use all morning is the loudest thing in that log
+// (an idle, non-Live page pauses after IDLE_POLL_MS). That is log volume, not load.
 const STATUS_INTERVAL = 2000;
 
 // How often the level meter is read. A meter driven by requestAnimationFrame
@@ -72,6 +72,7 @@ const PRESS_TIMEOUT = 60000;
 export const IDLE_POLL_MS = 30 * 60 * 1000;
 
 export interface BroadcastControllerOptions {
+	// Test override; production always uses IDLE_POLL_MS.
 	idlePollMs?: number;
 }
 
@@ -281,8 +282,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// --- start and stop ---------------------------------------------------
 
 	async start(): Promise<void> {
-		this.#lastActivityAt = Date.now();
-		this.#pollPausedForIdle = false;
+		this.#resetIdle();
 		// Closing the page ends the session too. Otherwise the Channel stays held
 		// until the session times out, and the Interpreter cannot come back to it.
 		window.addEventListener("pagehide", this.#onPageHide);
@@ -335,10 +335,15 @@ export class BroadcastController extends Store<BroadcastView> {
 		if (document.visibilityState === "visible") this.#noteActivity();
 	};
 
-	#noteActivity(): void {
+	#resetIdle(): void {
 		this.#lastActivityAt = Date.now();
-		if (this.#pollPausedForIdle && !this.#disposed) {
-			this.#pollPausedForIdle = false;
+		this.#pollPausedForIdle = false;
+	}
+
+	#noteActivity(): void {
+		const wasPaused = this.#pollPausedForIdle;
+		this.#resetIdle();
+		if (wasPaused && !this.#disposed) {
 			this.refreshStatuses();
 		}
 	}
@@ -346,13 +351,16 @@ export class BroadcastController extends Store<BroadcastView> {
 	#scheduledPoll(): void {
 		if (this.#disposed) return;
 		if (this.state.live || this.state.starting) {
-			this.#lastActivityAt = Date.now();
-			this.#pollPausedForIdle = false;
+			this.#resetIdle();
 			this.refreshStatuses();
 			return;
 		}
 		if (Date.now() - this.#lastActivityAt >= this.#idlePollMs) {
-			this.#pollPausedForIdle = true;
+			if (!this.#pollPausedForIdle) {
+				this.#pollPausedForIdle = true;
+				// Clear stale Channel and server-down states while paused.
+				this.#showStatuses({});
+			}
 			return;
 		}
 		this.refreshStatuses();
@@ -390,8 +398,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	}
 
 	chooseChannel(channel: string): void {
-		this.#lastActivityAt = Date.now();
-		this.#pollPausedForIdle = false;
+		this.#resetIdle();
 		remember(REMEMBERED_CHANNEL, channel);
 		this.#occupancyKnown = false;
 		this.set({ channel, message: "statusIdle" });
@@ -614,8 +621,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	goLive = async (): Promise<void> => {
 		const stream = this.#stream;
 		if (this.state.live || this.state.starting || !stream) return;
-		this.#lastActivityAt = Date.now();
-		this.#pollPausedForIdle = false;
+		this.#resetIdle();
 		this.set({ starting: true, message: "statusStarting" });
 
 		const channel = this.state.channel;
@@ -719,8 +725,7 @@ export class BroadcastController extends Store<BroadcastView> {
 	// congregation stops hearing the Interpreter at once in every case.
 	stop = async (): Promise<void> => {
 		if (!this.state.live || this.#stopping) return;
-		this.#lastActivityAt = Date.now();
-		this.#pollPausedForIdle = false;
+		this.#resetIdle();
 		this.#stopping = true;
 		const connection = this.#connection;
 		// Muted in the state too, not only on the track: a change of input during

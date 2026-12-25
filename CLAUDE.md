@@ -158,8 +158,10 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **An Authentik outage ends a sign-in when its access token expires, and slows the page
   before that.** `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than the access token's
   life. Staff must set that life to `hours=1` themselves: Authentik 2026.11's admin form starts
-  at `minutes=5`, and only its database model says `hours=1`. A sign-in then outlasts at least
-  56 minutes of outage. But once a renewal is due, `oauth2-proxy` tries it on every request,
+  at `minutes=5`, and only its database model says `hours=1`. While the page is actively
+  polling (Live, or used within the last 30 minutes), a sign-in outlasts at least 56 minutes
+  of outage; an idle paused page may already have an expired access token. Once a renewal is
+  due, `oauth2-proxy` tries it on every request,
   and the request waits. A refused connection or an error costs nothing. For a silent network,
   the `sysctls` and `dns_opt` in `docker-compose.yml` limit the wait: 16 seconds for the first
   request and 6 for each later one, measured. Without them it is 60 or more, because
@@ -169,15 +171,15 @@ names its Channel, while a Channel ending normally says `command stopped` instea
 - **To remove an Interpreter, Staff must also end the sign-in they already have.** Authentik
   checks the application's groups when somebody signs in. At a renewal, 2026.11.0 checks only
   that the account is active. So a person who left the Interpreters group, but keeps a church
-  account, stays signed in for as long as a tab stays open. Staff must also delete that
+  account, stays signed in for as long as the page keeps polling. Staff must also delete that
   person's refresh tokens, or deactivate the account. The next renewal then ends the sign-in.
   The README has the steps.
-- **An idle, non-Live Broadcast Page pauses polling after 30 minutes.** While an Interpreter
-  is Live or interacting with the page, the 2-second poll keeps renewing the sign-in. After
-  30 minutes with nobody Live and no interaction, the page stops polling so a forgotten tab
-  on an awake Mac stops renewing the sign-in and Authentik's 24-hour refresh token expires as
-  intended; clicking, typing, focusing the window, or returning to the tab resumes polling at
-  once.
+- **An idle, non-Live Broadcast Page pauses polling after 30 minutes.** While this page is
+  Live or an Interpreter is interacting with it, the 2-second poll keeps renewing the sign-in.
+  After 30 minutes when this page is not Live and has had no interaction, it clears the
+  Channel panel to Unknown and stops polling so a forgotten tab on an awake Mac stops
+  renewing the sign-in and Authentik's 24-hour refresh token expires as intended; clicking,
+  typing, focusing the window, or returning to the tab resumes polling at once.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
