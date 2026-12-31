@@ -5,7 +5,12 @@
 # serves the hostname's private A record (split-horizon DNS) often cannot see
 # the new TXT record, so the check would never pass. The cost: the server needs
 # outbound DNS (port 53) to 1.1.1.1 and 1.0.0.1.
+# `propagation_timeout` is longer than the TXT record's 300 s TTL. A proxy or
+# firewall that answers port 53 itself can serve the old TXT answer from its
+# cache until that TTL ends. With Caddy's default of 2 minutes, the check then
+# never sees the new record and the certificate fails.
 tls {
 	dns cloudflare {env.CF_API_TOKEN}
 	resolvers 1.1.1.1 1.0.0.1
+	propagation_timeout 10m
 }
