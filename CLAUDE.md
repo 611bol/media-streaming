@@ -140,7 +140,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   its own flag.
 - **Nothing in this stack records or forwards who the Interpreter is.** `oauth2-proxy`'s
   request, sign-in and standard logs are all off, because each names the person; it sends no
-  user headers, and Caddy removes `GAP-Auth` and the session cookie. So `oauth2-proxy` does
+  user headers, and Caddy removes `GAP-Auth`, `Authorization`, and the session cookie. So `oauth2-proxy` does
   not say why it fails. To see why it does not start, run
   `docker compose run --rm --no-deps -e OAUTH2_PROXY_STANDARD_LOGGING=true oauth2-proxy`.
   For a failed sign-in, look in Authentik's log.
@@ -148,14 +148,41 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   replaces the token at each use. Two parallel requests at renewal time send the same token,
   which can sign the Interpreter out. That is why the status poll reads the six
   playlists in turn, and why the poll, the WHIP `POST` and the WHIP `DELETE` share one queue,
-  `BroadcastController.#inTurn()`. Send any new request from that page through it. A turn is
-  given up after 10 seconds, and Stop never waits more than 3.
-  `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than Authentik's access-token life.
-  Staff must set that to `hours=1` themselves: Authentik 2026.11's admin form starts at
-  `minutes=5`, and only its database model says `hours=1`.
-- **The 24 hours without use start when the Broadcast Page closes.** An open page polls every
-  2 seconds, which renews the sign-in. So the time counts from when the tab is closed or the
-  Mac sleeps. A tab left open on an awake Mac stays signed in.
+  `RequestQueue` (`web/broadcast/request-queue.ts`). Send any new request from that page through it.
+- **Never put a plain timeout on the status poll.** A poll may be waiting for a renewal, and an
+  abort stops the renewal: the page then never gets the `401` that says the sign-in has
+  expired. A poll may also hold the browser's password prompt open, and an abort can close it.
+  After 10 seconds with no answer on a request the panel says Unknown (preserving
+  `serverDown`), and the poll waits on. Only a waiting press of Go Live or Stop aborts the
+  turn in progress, once that turn (the whole poll turn, or an earlier press such as a
+  `DELETE`) has run for 10 seconds; the idle pause and `dispose()` discard any late answer
+  without aborting the in-flight request. The page's own WHIP requests end after 60 seconds
+  (or 10 seconds when another press waits behind them). Stop never waits more than 3.
+- **An Authentik outage ends a sign-in when its access token expires, and slows the page
+  before that.** `OAUTH2_PROXY_COOKIE_REFRESH` (`4m`) must stay shorter than the access token's
+  life. Staff must set that life to `hours=1` themselves: Authentik 2026.11's admin form starts
+  at `minutes=5`, and only its database model says `hours=1`. While the page is actively
+  polling (Live, or used within the last 30 minutes), a sign-in outlasts at least 56 minutes
+  of outage; an idle paused page may already have an expired access token. Once a renewal is
+  due, `oauth2-proxy` tries it on every request,
+  and the request waits. A refused connection or an error costs nothing. For a silent network,
+  the `sysctls` and `dns_opt` in `docker-compose.yml` limit the wait: 16 seconds for the first
+  request and 6 for each later one, measured. Without them it is 60 or more, because
+  `oauth2-proxy` v7.15.6 has no option for it. **An Authentik that accepts the connection and
+  never answers has no limit**: requests hang even with a good access token, and the answer is
+  the fallback password. `test/stack.test.ts` and `test/page.test.ts` test the silent case.
+- **To remove an Interpreter, Staff must also end the sign-in they already have.** Authentik
+  checks the application's groups when somebody signs in. At a renewal, 2026.11.0 checks only
+  that the account is active. So a person who left the Interpreters group, but keeps a church
+  account, stays signed in for as long as the page keeps polling. Staff must also delete that
+  person's refresh tokens, or deactivate the account. The next renewal then ends the sign-in.
+  The README has the steps.
+- **An idle, non-Live Broadcast Page pauses polling after 30 minutes.** While this page is
+  Live or an Interpreter is interacting with it, the 2-second poll keeps renewing the sign-in.
+  After 30 minutes when this page is not Live and has had no interaction, it clears the
+  Channel panel to Unknown and stops polling so a forgotten tab on an awake Mac stops
+  renewing the sign-in and Authentik's 24-hour refresh token expires as intended; clicking,
+  typing, focusing the window, or returning to the tab resumes polling at once.
 - **The Broadcast Page gets a real Let's Encrypt certificate over DNS-01 through
   Cloudflare** (ADR 0002, amended). Caddy is the custom image in `caddy/Dockerfile`
   (xcaddy with `caddy-dns/cloudflare`). The Caddyfile's Broadcast site imports the `tls`
@@ -185,7 +212,7 @@ names its Channel, while a Channel ending normally says `command stopped` instea
   enforces agreement; see ADR 0004 for why, and `docs/issues/adding-languages.md` for the
   steps.
 - **`channels.json` is served on both origins from its one copy**, by a `handle` route in
-  the broadcast site of the `Caddyfile`. The words both pages show have one copy too: the
+  the `(broadcast_routes)` snippet of the `Caddyfile`. The words both pages show have one copy too: the
   Lingui catalogues in `web/shared/locales/`, which Vite bundles once into a chunk both
   pages share. Copying either into `web/broadcast/` would create a second list to keep in
   sync, which is the cost ADR 0004 exists to avoid.
@@ -309,7 +336,7 @@ Seven seams, all `bun:test` files, in the order `package.json`'s `"test"` script
 | `teardown.test.ts` | `TestLifecycle` signal handlers and detached reaper (`test/reaper.ts`) | `SIGINT`, `SIGTERM`, `SIGKILL`, and clean-exit cleanup leave zero leftovers or lingering reapers while keeping sibling stacks and the cached test Caddy image untouched |
 | `clean.test.ts` | `bun run test:clean` (`scripts/test-clean.ts`) | dead-PID reaping, `--worktree`, `--all`, and `--images` safety guarantees |
 | `stack.test.ts` | HLS through Caddy, as a phone reaches it | playlists, codecs, transcode lifetimes, what is not reachable, the logo files and `/branding.json`, 20 concurrent Listeners all answered, the sign-in against both providers, the fallback script |
-| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish, a sign-in that expires while Live |
+| `page.test.ts` | a real browser on both origins, over `Bun.WebView` | what needs real audio decode: `canPlayType`, AAC/Opus playback, a WHIP publish, a sign-in that expires while Live, a provider that goes silent while Live |
 | `page-ui.test.ts` | the same two pages, over HappyDOM | everything else: the Channel grid and its order, each tile's state, the logo band, the retry schedule, the two failure states, address-bar/history behavior, the expired sign-in's messages and buttons |
 
 See ADR 0007 for why the browser-driving seam is two files instead of one, and
@@ -522,7 +549,7 @@ Five things about it are worth knowing before changing it:
   the panel below cannot show another Channel as Muted. That needs the later status service.
 - **The page tells the media server being down apart from a Channel being free.** The
   playlist poll reads `200` as Live, `404` as not Live, `5xx` as *the media server is not
-  responding*, and no answer at all as unknown. A `5xx` is never read as free: a banner
+  responding*, and no answer as unknown. A `5xx` is never read as free: a banner
   says the server is not responding, and the go-live button is disabled until it
   recovers. A panel lists all six Channels as Live, Not live, or Unknown. It is read-only
   and is not a management panel. One poll every two seconds reads all six playlists, and

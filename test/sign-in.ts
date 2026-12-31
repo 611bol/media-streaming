@@ -1,7 +1,7 @@
 // Signing in to the Broadcast Page, for the tests that are about the sign-in
 // (issues #55 and #56, ADR 0008).
 
-import { AUTH_COMPOSE_FILES, AUTHENTIK_COMPOSE_FILES, dockerPort, pollUntil, TestStack, type TestStackOptions } from "./helpers";
+import { AUTH_COMPOSE_FILES, AUTHENTIK_COMPOSE_FILES, docker, dockerPort, pollUntil, testCaddyImage, TestStack, type TestStackOptions } from "./helpers";
 
 // The address of the Broadcast Page as an Interpreter types it, from
 // test/test.env. The provider sends the browser back here. Like the provider's
@@ -211,6 +211,37 @@ export class SignInStack extends TestStack {
 	identity(): Promise<string[]> {
 		return this.provider.identity(this);
 	}
+
+	// Makes the provider silent, as an internet link that drops every packet does:
+	// a connection to it is neither accepted nor refused. Its replies to
+	// oauth2-proxy are what is dropped. Returns what undoes it. Stopping or pausing
+	// the container is not the same: a stopped one is refused at once, and a paused
+	// one still accepts connections.
+	async silenceProvider(): Promise<() => Promise<void>> {
+		const found = await docker(["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", this.serviceContainer("oauth2-proxy")]);
+		const address = found.output.trim();
+		if (found.status !== 0 || !address) throw new Error(`could not read the address of oauth2-proxy:\n${found.output}`);
+		const route = async (what: "add" | "del") => {
+			// Any image with `ip` will do, and this one is already here.
+			const { output, status } = await this.runContainer(
+				`route-${what}`,
+				[
+					"--cap-add", "NET_ADMIN", "--network", `container:${this.serviceContainer(this.provider.service)}`, "--entrypoint", "ip",
+					testCaddyImage(), "route", what, "blackhole", `${address}/32`,
+				],
+				{ removeOnExit: true },
+			);
+			if (status !== 0) throw new Error(`could not ${what} the route that silences the provider:\n${output}`);
+		};
+		await route("add");
+		return () => route("del");
+	}
+
+	// How long the mock provider's access tokens live, from the next one on.
+	async setAccessTokenLife(seconds: number): Promise<void> {
+		const { status } = await fetch(`${this.published(PROVIDER_ORIGIN)}/test/access-token-seconds?${seconds}`, { method: "POST" });
+		if (status !== 204) throw new Error(`the mock provider answered ${status} to a new access token life`);
+	}
 }
 
 // An Interpreter's browser, as far as a sign-in needs one: it keeps cookies per
@@ -240,10 +271,10 @@ export class CookieClient {
 		headers.set("Host", url.host);
 		if (jar.size > 0) headers.set("Cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
 		const res = await fetch(this.#stack.published(url.origin) + url.pathname + url.search, {
+			signal: AbortSignal.timeout(10000),
 			...init,
 			headers,
 			redirect: "manual",
-			signal: AbortSignal.timeout(10000),
 			tls: { rejectUnauthorized: false },
 		} as RequestInit);
 		for (const line of res.headers.getSetCookie()) {

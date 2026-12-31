@@ -34,16 +34,17 @@ export function signInRefused(response: Response): boolean {
 // here, and this request must follow it: with `redirect: "manual"` every
 // healthy Channel would read as an expired sign-in. A redirect to the provider
 // leaves this origin, and the browser refuses to follow it. That failure looks
-// the same as a network that is down, so only then does the page ask again
-// without following. An answer that is a redirect shows that the network is up,
-// and that the redirect leads somewhere this page cannot go.
+// the same as a network that is down, so only then does the page probe
+// `/channels.json` (which Caddy serves directly and never redirects) without
+// following redirects. A redirect or 401 there proves the sign-in expired,
+// while a short network blip followed by MediaMTX's own 302 stays `unknown`.
 export async function channelStatusSignedIn(id: string, signal?: AbortSignal): Promise<SignInAwareStatus> {
 	try {
 		const response = await fetch(playlistUrl(id), { cache: "no-store", signal });
 		return signInRefused(response) ? "signInExpired" : statusOf(response);
 	} catch {
 		try {
-			const response = await fetch(playlistUrl(id), { cache: "no-store", redirect: "manual", signal });
+			const response = await fetch("/channels.json", { cache: "no-store", redirect: "manual", signal });
 			return signInRefused(response) ? "signInExpired" : "unknown";
 		} catch {
 			return "unknown";
