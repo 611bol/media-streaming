@@ -1,0 +1,18 @@
+# Test-only overlay: the Broadcast Page with NO sign-in. test/helpers.ts puts it
+# on top of docker-compose.test.yml for every test that is not about the
+# sign-in, so those tests stay fast and need no provider.
+# test/docker-compose.auth.yml is the other choice. Use one of the two.
+#
+# The file for the `none` mode exists only in this overlay. Production has no
+# such file, so BROADCAST_AUTH=none there stops Caddy and serves nothing.
+
+services:
+  caddy:
+    environment:
+      BROADCAST_AUTH: none
+    volumes:
+      - ./test/auth-none.caddy:/etc/caddy/auth-none.caddy:ro
+
+  # A profile that nothing asks for keeps the container out of this stack.
+  oauth2-proxy:
+    profiles: ["sign-in"]

@@ -1,0 +1,16 @@
+# The normal sign-in (BROADCAST_AUTH=oauth2, the default). ADR 0008.
+#
+# Every request goes THROUGH oauth2-proxy. It answers a request without a
+# sign-in itself, and sends the others to the internal site (:8081) in the
+# Caddyfile, which holds the Broadcast Page's routes.
+#
+# Do not change this to `forward_auth`. Caddy then drops the refreshed session
+# cookie, and each sign-in ends at the first access-token expiry. ADR 0008
+# records the test.
+#
+# If oauth2-proxy is not running, Caddy answers 502 and nothing is served.
+reverse_proxy oauth2-proxy:4180 {
+	# oauth2-proxy names the Interpreter in this header on every response, and
+	# has no option to stop it. Nothing here reads it.
+	header_down -GAP-Auth
+}

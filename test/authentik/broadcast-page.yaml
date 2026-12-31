@@ -1,0 +1,66 @@
+# The church's Authentik, as far as this project needs one: the Broadcast Page's
+# OAuth2 provider and application, and one account to sign in with (issue #56).
+#
+# The authentik-blueprint service in test/docker-compose.authentik.yml applies
+# this file, for the tests and for the sandbox. OIDC_* and OIDC_REDIRECT_URI
+# come from that service's environment.
+#
+# Everything found with !Find is a default that Authentik makes for itself. The
+# service waits for those, then applies this file once. One wrong entry makes the
+# whole file invalid, and the service then prints the error and fails.
+version: 1
+metadata:
+  name: Broadcast Page sign-in (test)
+entries:
+  - model: authentik_providers_oauth2.oauth2provider
+    id: provider
+    identifiers:
+      name: Broadcast Page
+    attrs:
+      # No "do you allow this application?" page. A person who already has an
+      # Authentik session comes back with no click at all.
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      client_type: confidential
+      client_id: !Env OIDC_CLIENT_ID
+      client_secret: !Env OIDC_CLIENT_SECRET
+      grant_types:
+        - authorization_code
+        - refresh_token
+      redirect_uris:
+        - matching_mode: strict
+          url: !Env OIDC_REDIRECT_URI
+          redirect_uri_type: authorization
+      # `offline_access` is what makes Authentik give a refresh token.
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-offline_access]]
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # Short, so that a test sees it expire. The church sets hours=1.
+      # The same life as ACCESS_TOKEN_SECONDS in test/docker-compose.auth.yml.
+      access_token_validity: seconds=10
+      # The sign-in ends after 24 hours without use (ADR 0008), because each use
+      # gives a new refresh token: a threshold of zero means "always renew".
+      refresh_token_validity: hours=24
+      refresh_token_threshold: seconds=0
+      # A replaced refresh token is refused at once. Authentik's default accepts
+      # it for 30 more seconds, which would hide a renewed cookie that got lost.
+      refresh_token_revoke_family_on_reuse: true
+      refresh_token_reuse_grace_period: seconds=0
+
+  - model: authentik_core.application
+    identifiers:
+      slug: broadcast-page
+    attrs:
+      name: Broadcast Page
+      provider: !KeyOf provider
+
+  # A local account, with no Microsoft connection. test/sign-in.ts holds the
+  # same values, and the tests search every log for them.
+  - model: authentik_core.user
+    identifiers:
+      username: test.interpreter
+    attrs:
+      name: Test Interpreter
+      email: test.interpreter@church.invalid
+      password: interpreter-password-for-tests-only

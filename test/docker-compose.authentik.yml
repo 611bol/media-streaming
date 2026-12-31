@@ -1,0 +1,165 @@
+# A real Authentik, set up by test/authentik/broadcast-page.yaml with no clicks
+# (issue #56, ADR 0008). Test and sandbox only: production uses the church's own
+# Authentik, and docker-compose.yml must never contain one.
+#
+# It has two uses, with the same blueprint:
+#
+#   The tests put it on top of docker-compose.auth.yml, and use it in place of
+#   the mock provider. See AUTHENTIK_COMPOSE_FILES in test/helpers.ts.
+#
+#   The sandbox runs it alone, in its own project and on its own port, and leaves
+#   it up. It prints the admin address and password:
+#
+#     bun run sandbox          start it, or apply an edited blueprint
+#     bun run sandbox:down     stop it and delete its data
+#
+# Every password here is public. So the port is on this machine's loopback only.
+#
+# Paths are relative to the root of the repository, as in the other overlays. So
+# to run this file alone, Compose needs `--project-directory .`.
+
+name: mediastreaming-sandbox
+
+# test/authentik.env sets AUTHENTIK_TEST. The sandbox does not, so the test label
+# is `false` there, and `bun run test:clean` never removes a sandbox that somebody
+# is using.
+x-test-labels: &test-labels
+  mediastreaming.test: "${AUTHENTIK_TEST:-false}"
+  mediastreaming.test.worktree: "${TEST_WORKTREE:-}"
+  mediastreaming.test.pid: "${TEST_OWNER_PID:-}"
+
+x-authentik: &authentik
+  labels: *test-labels
+  image: ghcr.io/goauthentik/server:2026.11.0
+  depends_on:
+    authentik-db:
+      condition: service_healthy
+
+x-authentik-environment: &authentik-environment
+  AUTHENTIK_POSTGRESQL__HOST: authentik-db
+  AUTHENTIK_POSTGRESQL__PASSWORD: database-password-for-tests-only
+  AUTHENTIK_SECRET_KEY: secret-key-for-tests-only-0123456789-0123456789-0123456789
+  # Authentik stops at the start without it. It is the address that a browser uses.
+  AUTHENTIK_WEB__BASE_URL: &url ${AUTHENTIK_BASE_URL:-http://localhost:19010}
+  # The administrator, `akadmin`. The worker makes it at the first start.
+  AUTHENTIK_BOOTSTRAP_PASSWORD: &admin-password admin-password-for-tests-only
+  AUTHENTIK_BOOTSTRAP_TOKEN: admin-token-for-tests-only
+  # Nothing leaves this machine.
+  AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+  AUTHENTIK_DISABLE_STARTUP_ANALYTICS: "true"
+  AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+
+services:
+  authentik-db:
+    image: postgres:16-alpine
+    labels: *test-labels
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: database-password-for-tests-only
+    volumes:
+      - authentik_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "authentik", "-h", "127.0.0.1"]
+      interval: 2s
+      retries: 30
+
+  # The browser containers and oauth2-proxy use this service name, so it is part
+  # of OIDC_ISSUER_URL in test/authentik.env.
+  authentik:
+    <<: *authentik
+    command: server
+    environment: *authentik-environment
+    ports:
+      - "${TEST_AUTHENTIK_BIND:-127.0.0.1:${AUTHENTIK_PORT:-19010}}:9000"
+    # Healthy means that a person can sign in: the blueprint is applied, and so
+    # is the sign-in flow that Authentik makes for itself.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from urllib.request import urlopen
+          for path in ("application/o/broadcast-page/.well-known/openid-configuration", "api/v3/flows/executor/default-authentication-flow/"):
+              urlopen("http://localhost:9000/" + path, timeout=5)
+      interval: 5s
+      timeout: 15s
+      retries: 60
+
+  authentik-worker:
+    <<: *authentik
+    command: worker
+    environment: *authentik-environment
+
+  # Applies the blueprint, then exits. It is not left to the worker to find: the
+  # worker applies its files in no fixed order, and tries a file that came too
+  # early again only much later.
+  #
+  # The blueprint builds on Authentik's own, which the worker applies at the first
+  # start. So only that is waited for, for a few minutes at most. The blueprint is
+  # then applied once, and a fault in it prints Authentik's error and fails.
+  authentik-blueprint:
+    <<: *authentik
+    depends_on:
+      authentik-worker:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        attempt=0
+        until ak shell -c "$$AUTHENTIK_IS_READY" >/dev/null 2>&1 || [ $$attempt -ge 60 ]; do
+          attempt=$$((attempt + 1))
+          sleep 2
+        done
+        ak apply_blueprint broadcast-page/broadcast-page.yaml && exit
+        echo "test/authentik/broadcast-page.yaml was not applied. The error is above." >&2
+        exit 1
+    environment:
+      <<: *authentik-environment
+      # Fails until every blueprint that Authentik ships is applied.
+      AUTHENTIK_IS_READY: |
+        from pathlib import Path
+        from authentik.blueprints.models import BlueprintInstance
+        shipped = {f"{folder}/{file.name}" for folder in ("default", "system") for file in Path("/blueprints", folder).glob("*.yaml")}
+        applied = set(BlueprintInstance.objects.filter(status="successful").values_list("path", flat=True))
+        raise SystemExit(0 if shipped <= applied else 1)
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      OIDC_REDIRECT_URI: https://${BROADCAST_HOST}:${BROADCAST_PORT}/oauth2/callback
+    volumes:
+      - ./test/authentik:/blueprints/broadcast-page:ro
+
+  # Only in the sandbox. It prints how to get in, then exits.
+  sandbox:
+    <<: *authentik
+    profiles: [sandbox]
+    depends_on:
+      authentik-blueprint:
+        condition: service_completed_successfully
+      authentik:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    environment:
+      ADMIN_PASSWORD: *admin-password
+      URL: *url
+    command:
+      - |
+        cat <<END
+
+        The Authentik sandbox is running, on this machine only.
+
+          Admin page:      $$URL/if/admin/
+          Admin user:      akadmin
+          Admin password:  $$ADMIN_PASSWORD
+
+          Test account:    test.interpreter
+          Its password:    interpreter-password-for-tests-only
+
+        Stop it and delete its data with: bun run sandbox:down
+
+        END
+
+volumes:
+  authentik_db:
+    labels: *test-labels

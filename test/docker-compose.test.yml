@@ -3,7 +3,8 @@
 # or its Let's Encrypt `caddy_data` volume:
 #
 #   docker compose -p mediastreaming-test --env-file test/test.env \
-#     -f docker-compose.yml -f test/docker-compose.test.yml ...
+#     -f docker-compose.yml -f test/docker-compose.test.yml \
+#     -f test/docker-compose.no-auth.yml ...
 #
 # It changes WebRTC candidate gathering, and nothing else that matters.
 # Production
@@ -97,6 +98,12 @@ services:
     ports: !override
       - "${TEST_LISTEN_BIND:-18080}:8080"
       - "${TEST_BROADCAST_BIND:-18443}:8443"
+
+  # On top of this file goes one of two: docker-compose.no-auth.yml, which keeps
+  # this container out, or docker-compose.auth.yml, which gives it a provider.
+  oauth2-proxy:
+    container_name: !reset null
+    labels: *test-labels
 
 networks:
   default:

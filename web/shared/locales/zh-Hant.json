@@ -27,5 +27,11 @@
   "broadcastMuteHeard": "正在播出聲音。按一下靜音。",
   "broadcastStatusMuted": "你正在廣播，但已靜音。會眾暫時聽唔到你。按一下個掣取消靜音。",
   "broadcastMutedSpeech": "你已靜音，會眾聽唔到你講嘢。",
+  "signInExpired": "你嘅登入已經過期。",
+  "signInExpiredLive": "你嘅登入已經過期。你嘅聲音仍然廣播緊。",
+  "signIn": "登入",
+  "signInAgain": "重新登入",
+  "signedInHeading": "你已經登入。",
+  "signedInCloseTab": "請閂咗呢個分頁，返去你嘅廣播頁面。",
   "phoneOffline": "呢部手機未連接教會嘅 WiFi。請重新連接 WiFi，先可以聽到翻譯。"
 }

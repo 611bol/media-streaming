@@ -27,5 +27,11 @@
   "broadcastMuteHeard": "Naririnig ka. Pindutin para i-mute.",
   "broadcastStatusMuted": "Live ka pero naka-mute. Hindi ka pa naririnig ng kongregasyon. Pindutin ang button para i-unmute.",
   "broadcastMutedSpeech": "Naka-mute ka. Hindi ka naririnig ng kongregasyon.",
+  "signInExpired": "Nag-expire na ang iyong pag-sign in.",
+  "signInExpiredLive": "Nag-expire na ang iyong pag-sign in. Live pa rin ang iyong audio.",
+  "signIn": "Mag-sign in",
+  "signInAgain": "Mag-sign in muli",
+  "signedInHeading": "Naka-sign in ka na.",
+  "signedInCloseTab": "Isara ang tab na ito at bumalik sa iyong broadcast.",
   "phoneOffline": "Hindi nakakonekta ang teleponong ito sa WiFi ng simbahan. Kumonekta muli sa WiFi upang marinig ang pagsasalin."
 }

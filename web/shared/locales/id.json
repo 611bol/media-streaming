@@ -27,5 +27,11 @@
   "broadcastMuteHeard": "Anda terdengar. Ketuk untuk membisukan.",
   "broadcastStatusMuted": "Anda sedang siaran tetapi dibisukan. Jemaat belum dapat mendengar Anda. Ketuk tombol untuk menyuarakan.",
   "broadcastMutedSpeech": "Anda dibisukan. Jemaat tidak dapat mendengar Anda.",
+  "signInExpired": "Sesi masuk Anda telah berakhir.",
+  "signInExpiredLive": "Sesi masuk Anda telah berakhir. Audio Anda masih disiarkan.",
+  "signIn": "Masuk",
+  "signInAgain": "Masuk lagi",
+  "signedInHeading": "Anda sudah masuk.",
+  "signedInCloseTab": "Tutup tab ini dan kembali ke siaran Anda.",
   "phoneOffline": "Ponsel ini tidak terhubung ke WiFi gereja. Sambungkan kembali ke WiFi untuk mendengar terjemahan."
 }
