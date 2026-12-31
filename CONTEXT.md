@@ -57,11 +57,21 @@ than a contradiction — and it is why liveness is determined from the Interpret
 path rather than from whichever path a Listener happens to play.
 _Avoid_: online, active, broadcasting, up
 
+**Muted**:
+A Live Channel whose Interpreter has silenced their own microphone without leaving. The
+Interpreter still holds the Channel, so nobody else can take it, and Listeners attached to
+it hear silence until the Interpreter unmutes. **Muted is a kind of Live, not its
+opposite**: an Interpreter who connects early and waits muted for the service to start has
+made the Channel Live from the moment they connected. The same word names the action:
+an Interpreter mutes and unmutes.
+_Avoid_: standby, ready, paused, off air, idle, on hold
+
 ### The people
 
 **Interpreter**:
 The person speaking a translation into a Channel. Publishes from a dedicated machine at
-the sound desk, fed a line signal from the mixer.
+the sound desk, fed a line signal from the mixer. Signs in before going Live — the one
+person in the system who is ever identified.
 _Avoid_: broadcaster, publisher, speaker, host, translator
 
 **Listener**:
@@ -71,8 +81,10 @@ _Avoid_: viewer, subscriber, client, audience member, user
 
 **Staff** (同工):
 A church worker who runs the church's accounts and decides who may be an Interpreter.
-Interpreting does not make someone Staff, but a Staff member may also interpret. The system
-itself has no Staff role and no accounts.
+Interpreting does not make someone Staff, but a Staff member may also interpret. Staff run the
+church's Authentik, which decides who may sign in, and switch Interpreters to the fallback
+password when that sign-in is unavailable. They are not needed during a normal service.
+The system itself has no Staff role and no accounts of its own.
 _Avoid_: Administrator, admin, coworker, operator
 
 ### The two pages

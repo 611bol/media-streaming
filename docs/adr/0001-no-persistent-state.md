@@ -20,6 +20,17 @@ interchangeable instances behind a load balancer. That was considered and reject
 sessions are inherently sticky to the process forwarding their packets, and with one room,
 one LAN and ~50 Listeners it would add real complexity for no benefit.
 
+## Amendment: Interpreters sign in (2026-12-08)
+
+[0008](./0008-interpreters-sign-in-through-existing-authentik.md) gives **Interpreters**
+accounts: they sign in through the church's existing Authentik before they can go Live.
+The accounts live in that Authentik, outside this stack, so this stack still has no
+database and no user accounts of its own, and MediaMTX never learns who is publishing.
+**"No sessions" still holds for the server.** The `oauth2-proxy` container keeps each
+Interpreter's session, with its tokens, encrypted in the Interpreter's own browser cookie,
+and stores nothing itself; restarting the stack signs nobody out. **Listeners are
+unchanged**: anonymous, never identified, counted or recorded.
+
 ## Consequences
 
 - A Listener is anonymous. There is no attendance count, no analytics, and no way to
